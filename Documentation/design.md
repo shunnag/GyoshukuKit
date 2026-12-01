@@ -32,8 +32,8 @@ GyoshukuKit ──依存──> KaitoKit
 書庫の**更新**(追加・削除・改名)は、生き残る entry を再圧縮せずに運ぶために
 既存書庫を読む必要がある。その堅い parser は KaitoKit が既に持っているので、
 二つ目の ZIP parser は書かない。開発中は `.package(path: "../KaitoKit")`、
-release では `.upToNextMinor(from: "0.23.0")` の tag 参照を使う。
-GyoshukuKit 0.19.0 は KaitoKit 0.23.x に依存する。`@_spi` は SemVer の保証外で、
+release では `.upToNextMinor(from: "0.24.0")` の tag 参照を使う。
+GyoshukuKit 0.20.0 は KaitoKit 0.24.x に依存する。`@_spi` は SemVer の保証外で、
 `public import KaitoKit` により公開 API にも KaitoKit の型を含むため、次の minor は再検証が必要。
 隣接 checkout の自動選択と、SwiftPM / Xcode の `checkouts/` 内では tag を使う規則は維持する。
 
@@ -133,8 +133,9 @@ directory の子孫は commit で探索する。`.beginning` は従来の add �
 | 1 | ZIP / ZIP64 | ○ | ○(旧 CD の byte をそのまま運ぶ) | ○(段階 3、KaitoKit 0.4.0 の rawRecord を使用) |
 | 2 | tar | ○ | ○(TarUpdater、終端の手前へ) | ○(TarUpdater、変更 header と位置の動く範囲だけ) |
 | 2 | tar.gz / .bz2 / .xz | ○ | ○(CompressedTarUpdater) | ○(変更を含む区切りだけ再符号化) |
-| 2 | tar.zst / .lzma / .lz / .lz4 / .br / .Z | ○ | ○(ArchiveRewriter) | ○(全体再符号化) |
-| 2 | 単独 gzip / bzip2 / XZ / Zstandard / LZMA / lzip / LZ4 / Brotli / compress | ○(SingleStreamCompressor) | 対象外 | 対象外 |
+| 2 | tar.zst / .lzma / .lz / .lz4 / .br / .lzfse / .Z | ○ | ○(ArchiveRewriter) | ○(全体再符号化) |
+| 2 | 単独 gzip / bzip2 / XZ / Zstandard / LZMA / lzip / LZ4 / Brotli / LZFSE / compress | ○(SingleStreamCompressor) | 対象外 | 対象外 |
+| — | Apple Archive（.aar / .yaa） | ○(並列 LZFSE、pbze) | × | × |
 | 3 | 7z | ○(solid・BCJ / ARM64 / Delta・AES-256 / header 暗号化を選択可能) | ○(SevenZipUpdater、末尾へ) | ○(header・移動 pack、solid の一部削除はその folder だけ再圧縮) |
 | 4 | LHA / LZH | ○(`-lh5-` / `-lh6-` / `-lh7-` / `-lh0-`) | ○(LHAUpdater、末尾へ) | ○(header と位置の動く member だけ) |
 | — | RAR | × license が禁じる | × | × |
@@ -1732,7 +1733,7 @@ KaitoKitのsplice地図がある形式は引き続きgzip / bzip2 / XZだけ。
 
 ### 単独ファイルの圧縮 API（2026-10-06）
 
-`SingleStreamFormat: Sendable, CaseIterable` はgzip / bzip2 / xz / zstd / lzma / lzip / lz4 / brotli / compress。
+`SingleStreamFormat: Sendable, CaseIterable` はgzip / bzip2 / xz / zstd / lzma / lzip / lz4 / brotli / lzfse / compress。
 `SingleStreamCompressor.compress(file:to:format:options:progress:)` は通常ファイル一つから圧縮ファイル一つを新規作成する。
 編集・複数source・メタデータ保存は扱わず、複数sourceは呼出側がtar.Xを作る。
 公開の型は `API/SingleStreamCompressor.swift`、fileの寿命と公開は `Writer/SingleStreamWriter.swift`。
@@ -2612,3 +2613,11 @@ scalar 経路を維持する。圧縮結果は逐次 libbz2 と全 byte を照�
 
 いずれも Metal / Core ML の本番依存を追加しない。両機の測定、外部 decoder、大規模境界、ASan、全948 testsは
 [encoder の性能・安定性検証](verification/2026-11-05-encoder-performance.md) と KaitoAccelLab に記録する。
+
+## Apple Archive と LZFSE（0.20.0）
+
+`AppleArchiveWriter` は AppleArchive.framework の `ArchiveStream.encodeStream` で header と本文を書き、`ArchiveByteStream.compressionStream(using: .lzfse, …)` で pbze に包む。両 stream に `WriterOptions` が解決した並列数を渡す。通常ファイルの DAT は 256 KiB ずつ送り、ディレクトリと symlink は header だけで表す。
+
+記録する欄は種別 TYP、POSIX パス PAT、symlink の LNK、権限 MOD、秒単位の更新日時 MTM、通常ファイルの DAT と、指定時の UID / GID。`aa archive` が付ける FLG・CTM・XAT・ACL・HLC を復元できないため、`ArchiveRewriter.open` は入力が Apple Archive なら reader の索引を作る前に拒否する。`probe(reader:format:)` も同じ入力形式の制限を適用する。新規作成や他形式からの変換では、`probe(entries:format: .appleArchive)` で出力する名前・種別を検査できる。空の一覧も受理する。
+
+単独 .lzfse と tar.lzfse は `LZFSEStreamEncoder` が Apple Compression の `COMPRESSION_LZFSE` で逐次符号化する。tar.lzfse の編集は `ArchiveRewriter` が tar の member を運び、stream 全体を再圧縮する。

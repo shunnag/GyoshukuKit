@@ -79,6 +79,7 @@ final class CompressedTarNewFormatTests: XCTestCase {
     }
     func testTarLZ4() throws { try verifyTree(.tarLZ4, level: nil, label: "tar-lz4-tree") }
     func testTarBrotli() throws { try verifyTree(.tarBrotli, level: nil, label: "tar-brotli-tree") }
+    func testTarLZFSE() throws { try verifyTree(.tarLZFSE, level: nil, label: "tar-lzfse-tree") }
     func testTarCompress() throws { try verifyTree(.tarCompress, level: nil, label: "tar-compress-tree") }
 
     func testSpliceRoutesRequireRewriteWithoutCreatingFiles() throws {

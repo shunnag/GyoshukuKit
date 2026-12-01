@@ -3,6 +3,8 @@ private import Darwin
 public import KaitoKit
 
 public enum RewriterError: Error, Sendable, Equatable {
+    /// 再構築できない入力形式。既存の Apple Archive（.aar / .yaa）の編集・変換時に返す。
+    case unsupportedFormat(reason: String)
     /// 出力を作る前に、最初の表現できない entry を報告する。
     case unrepresentable(entry: String, reason: String)
     /// header の復号失敗は nil、entry の復号失敗は open 時の名前。
@@ -92,6 +94,7 @@ public final class ArchiveRewriter: ArchiveEditing {
 
     /// output が nil なら同じ volume 上の一時出力で原本を置換し、指定時は新規作成する。
     /// 全 entry の表現可能性を検証するまで、出力や作業ディレクトリを作らない。
+    /// 入力が Apple Archive なら RewriterError.unsupportedFormat を返す。他形式から Apple Archive への変換は可能。
     /// password は入力の復号用、options.password は出力の暗号化用として独立に指定する。
     public static func open(url: URL, password: String? = nil, output: URL? = nil,
                             format: ArchiveFormat, options: WriterOptions = WriterOptions()) throws -> ArchiveRewriter {
@@ -101,12 +104,16 @@ public final class ArchiveRewriter: ArchiveEditing {
         let reader: ArchiveReader
         do {
             source = try ArchiveFileSource(url: url)
-            // sidecar を保持し、index の詰め直しと resource fork の擬似 entry を編集に持ち込まない。
-            reader = try ArchiveReader.open(
-                url: url,
-                options: EditingReaderOptions.make(limits: options.editingReadLimits, expansion: options.editingExpansionLimit, password: password)
+            let readerOptions = EditingReaderOptions.make(
+                limits: options.editingReadLimits, expansion: options.editingExpansionLimit, password: password
             )
+            let sourceFormat = try FormatDetector.detect(url: url, options: readerOptions)
+            try ArchiveRepresentability.validateRewriteFormat(source: sourceFormat)
+            // sidecar を保持し、index の詰め直しと resource fork の擬似 entry を編集に持ち込まない。
+            reader = try ArchiveReader.open(url: url, options: readerOptions)
             try source.checkUnchanged(at: url)
+        } catch let error as RewriterError {
+            throw error
         } catch let error as KaitoError {
             throw ArchiveRepresentability.map(error, entry: nil)
         } catch let error as CancellationError {
@@ -122,6 +129,8 @@ public final class ArchiveRewriter: ArchiveEditing {
     }
 
     /// 全 entry を出力形式で表現できるかを、書庫を開かずに検査する。
+    /// 新しい Apple Archive の名前・種別の検査にも使える。空の一覧も受理する。
+    /// symlink の参照先が本文にある場合、一覧だけでは宣言サイズまでを検査する。
     /// 未対応の LHA method・7z coder と、出力名・種別・日時・サイズの表現範囲を検査する。
     /// 一覧だけでは MacBinary envelope を検出できない。MacLHA の m member も受理する。
     /// 既存書庫の編集では、開いた reader に `probe(reader:format:)` を別途実行すること。
@@ -132,7 +141,9 @@ public final class ArchiveRewriter: ArchiveEditing {
     }
 
     /// `open` と同じ検査。reader は appleDoublePolicy .expose で開くこと。
-    /// MacLHA の候補だけ stream の初期長を調べ、envelope を失う entry を拒否する。
+    /// reader の入力形式が Apple Archive なら、出力形式によらず RewriterError.unsupportedFormat を返す。
+    /// MacLHA の候補は stream の初期長を調べ、envelope を失う entry を拒否する。
+    /// Apple Archive 出力では本文にある symlink の参照先を最大 PATH_MAX + 1 byte 読んで検査する。
     /// 全本文の復号・CRC、password、WriterOptions、原本の同一性は検査しない。
     public static func probe(reader: ArchiveReader, format: ArchiveFormat) throws {
         _ = try ArchiveRepresentability.validateRepresentability(entries: reader.entries, format: format, reader: reader)

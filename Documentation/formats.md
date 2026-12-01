@@ -153,6 +153,14 @@ spoolを閉じ、未完成出力を無効化して削除します。256 MiB入�
 方式の辞書サイズと最大一致長は [LHa for UNIX header.doc](https://github.com/jca02266/lha/blob/master/header.doc.md)、
 methodの対応と検査・抽出コマンドは [Lhasa 利用者文書](https://github.com/fragglet/lhasa/blob/master/doc/lha.1) を参照します。
 
+## Apple Archive
+
+`ArchiveWriter.create(url:format:options:)` に `.appleArchive` を指定すると、AppleArchive.framework の並列 LZFSE（pbze）で .aar / .yaa を作成します。通常ファイル・ディレクトリ・symlink に対応し、権限と秒単位の更新日時を記録します。UID / GID はディスク入力の `preserveOwnerIDs` が true の場合、または `ownerIDs` を明示した場合に書き込みます。ディスク上の hard link は各パスに通常ファイルとして格納します。
+
+`ArchiveRewriter` は ZIP や tar などの対応形式から新しい Apple Archive へ変換できます。tar から運ぶ項目の UID / GID は、`preserveOwnerIDs` の値にかかわらず省略します。この設定はディスクから追加する項目に適用されます。tar の hard link は参照先と同じ内容を持つ独立した通常ファイルになります。
+
+既存の Apple Archive は、ファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を再現できないため、編集・形式変換の入力に指定すると `RewriterError.unsupportedFormat(reason:)` を返します。GyoshukuKit が作成した Apple Archive にもこの制限が適用されます。
+
 ## 圧縮 tar
 
 tar.xz はレベル未指定時に Apple Compression、tar.bz2 は macOS の libbz2 をプロセス内で使います。
@@ -175,7 +183,7 @@ tar.xz は header 群・本文・詰め物を合わせて4 MiB以下の member �
 nil レベルは最大16 MiB、自前 encoder は[LZMA の片サイズ](options.md#lzma-のレベルとメモリ予算)です。
 tar の終端は独立した block です。既存書庫の編集では、変更した区間だけにこの規則を使います。
 
-`ArchiveFormat` の `.tarZstd` / `.tarLZMA` / `.tarLzip` / `.tarLZ4` / `.tarBrotli` / `.tarCompress` は、
+`ArchiveFormat` の `.tarZstd` / `.tarLZMA` / `.tarLzip` / `.tarLZ4` / `.tarBrotli` / `.tarLZFSE` / `.tarCompress` は、
 通常の `TarWriter` の出力を次の framing で包みます。拡張子はライブラリが決めず、呼出側が指定します。
 
 | 形式 | framing と分割 | レベル |
@@ -185,6 +193,7 @@ tar の終端は独立した block です。既存書庫の編集では、変更
 | tar.lz | lzip v1 の独立 member。tar member 境界を優先し、最大 `max(16 MiB, 3 × 辞書)`、終端は独立 member。CRC32・入力長・member 長を照合できる | `lzmaLevel` 0...9、nil は6、extreme 対応 |
 | tar.lz4 | content checksum 付き単一 LZ4 frame、4 MiB の独立 block を並列化 | 単一レベル |
 | tar.br | Apple Brotli の逐次単一 stream | Apple の固定 level 2、指定なし |
+| tar.lzfse | Apple Compression の逐次単一 LZFSE stream | 指定なし |
 | tar.Z | block mode LZW、maxbits 16、逐次単一 stream | 指定なし |
 
 lzip の member 上限・メモリ予算は[設定リファレンス](options.md#lzip-と-lz4)、区間更新と全体再構築の選択は[編集経路](usage.md#新しい圧縮-tar-の更新経路)を参照してください。
@@ -193,6 +202,7 @@ lzip の member 上限・メモリ予算は[設定リファレンス](options.md
 
 gzip は1 MiB block、bzip2 は `5 × level × 100,000` byte の独立 stream、XZ は通常16 MiBの block
 （自前の大辞書では3 × 辞書）、Zstandard は固定 `max(4 MiB, window)` の独立 frame、lzip は圧縮 tar と同じ独立 member、LZ4 は4 MiB blockを並列化します。
+単独 .lzfse は Apple Compression の逐次単一 stream で、レベル指定はありません。
 レベルは tar の対応形式と同じ設定を使います。単独 gzip も tar.gz と同じく FNAME なし、MTIME 0、OS=3です。
 ファイル名や日時を stream に保存しません。空 .Z は仕様上 header のみで、BSD uncompress / gzip が拒否する
 既知の制限があります。KaitoKit と7zzは空を復元できます。
@@ -225,7 +235,7 @@ EmptyStream として保存します。header 暗号化は名前も隠します�
 主な作業メモリは最大 16 MiB の入力とその圧縮出力です。
 この buffer の説明は codec state を含みません。Apple LZMA2 の codec 作業メモリは[設定リファレンス](options.md#並列処理と出力の待機)を参照してください。
 
-tar（全9圧縮形式を含む）/ LHA のパスワード指定は `unsupportedOption("password")`、
+tar（全10圧縮形式を含む）/ LHA / Apple Archive のパスワード指定は `unsupportedOption("password")`、
 パスワードなしの header 暗号化指定は `invalidOption("encryptsSevenZipHeaders")` です。
 
 ## 名前とメタデータの制限
@@ -236,7 +246,7 @@ UTF-8 で 65,535 byte を超える出力名・NFC 正規化後の重複・file �
 `/` 区切りの成分が1,024個を超える出力名も拒否します。KaitoKit の reader の既定
 `ReadLimits.maxPathComponentCount` に合わせた固定上限で、`WriterOptions` では変えられません。
 `\` / `:` は Windows 向けの ZIP / 7z / LHA 出力で拒否します。
-tar（全9圧縮形式を含む）では両文字を名前の一部として許可します。
+tar（全10圧縮形式を含む）と Apple Archive では両文字を名前の一部として許可します。
 `ArchiveRewriter` の既存名の検査にも、出力形式の規則を適用します。
 
 macOS metadata の保存は今後の段階です。[設計書](design.md)と

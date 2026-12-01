@@ -2,17 +2,17 @@ import Foundation
 private import Darwin
 internal import KaitoKit
 
-/// ZIP / ZIP64、tar（9種の stream 圧縮を含む）、7z、LHA を新規作成する。既存の出力先は上書きしない。
+/// ZIP / ZIP64、tar（10 種の stream 圧縮を含む）、7z、LHA、Apple Archive を新規作成する。既存の出力先は上書きしない。
 ///
 /// thread-safe ではない。同じ instance の操作は呼出側が直列化する。
 /// finish() が成功して初めて書庫が完成する。deinit は自動 finish しない。
 /// add / finish が失敗した instance は再利用できない（追加を閉じた後の誤った add を除く）。
-/// ZIP / tar（圧縮tar含む）/ 7z / LHA の add は出力完了前に戻ることがあり、失敗は後続の add / finish で通知する。
+/// add は出力完了前に戻ることがあり、失敗は後続の add / finish で通知する。
 /// add(contentsOf:) / 一括追加は、通常ファイルの読取と署名検査を済ませてから戻る。
-/// ZIP の部分出力は呼出側で削除する。tar（圧縮tarを含む）/ 7z / LHA は失敗・未完了の破棄時に削除する。
+/// ZIP の部分出力は呼出側で削除する。tar（圧縮 tar を含む）/ 7z / LHA / Apple Archive は失敗・未完了の破棄時に削除する。
 ///
 /// 名前の検証・衝突検査・ディスク探索・一括追加の先読みをここで行い、record の直列化は形式ごとの
-/// writer（ZipWriter / TarWriter / SevenZipWriter / LHAWriter）のうち format に対応する一つに渡す。
+/// writer（ZipWriter / TarWriter / SevenZipWriter / LHAWriter / AppleArchiveWriter）に委ねる。
 public final class ArchiveWriter {
     public let format: ArchiveFormat
     private let options: WriterOptions
@@ -78,7 +78,6 @@ public final class ArchiveWriter {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    /// create と同じ新規作成 API。既存書庫を更新する操作ではない。
     /// options を検証してから O_EXCL で出力を新規作成する。
     public static func create(
         url: URL, format: ArchiveFormat = .zip, options: WriterOptions = WriterOptions()
@@ -202,7 +201,7 @@ public final class ArchiveWriter {
     }
 
     /// メモリ上の内容を追加する。mode の既定は 0644。日付は秒単位に切り捨てる。
-    /// ZIP は符号付き 32 bit 秒、tar は符号付き 64 bit 秒に収まらない日付を拒否する。
+    /// ZIP は符号付き 32 bit 秒、tar と Apple Archive は符号付き 64 bit 秒に収まらない日付を拒否する。
     /// 7z は Windows FILETIME に収まらない日付を拒否する。
     /// LHA は符号なし 32 bit Unix 秒に収まらない日付と CP932 に往復できない名前を拒否する。
     public func add(
@@ -296,7 +295,7 @@ public final class ArchiveWriter {
         try finish(existingCount: 0, comment: Data()) { _ in }
     }
 
-    // tar / 7z / LHA の終端は各 writer が書く。成功後の再呼出しは何もしない。
+    // tar / 7z / LHA / Apple Archive の終端は各 writer が書く。成功後の再呼出しは何もしない。
     private func finishSubWriter(_ finish: () throws -> Void) throws {
         if state == .finished { return }
         try perform {
@@ -634,9 +633,9 @@ public final class ArchiveWriter {
         if directory && !name.hasSuffix("/") { name += "/" }
         let body = directory ? String(name.dropLast()) : name
         let components = pathComponents(body, omittingEmptySubsequences: false)
-        // tar は名前中の \ と : を許す。ZIP / 7z / LHA は Windows 向けの制約を保つ。
+        // tar と Apple Archive は POSIX のパスを使う。ZIP / 7z / LHA は Windows 向けの制約を保つ。
         guard !body.isEmpty, !body.utf8.contains(0),
-              format.isTar || (!body.utf8.contains(92) && !body.utf8.contains(58)),
+              format.isTar || format == .appleArchive || (!body.utf8.contains(92) && !body.utf8.contains(58)),
               components.count <= ReadLimits().maxPathComponentCount,
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
               name.utf8.count <= Int(UInt16.max) else { throw WriterError.invalidPath(path) }

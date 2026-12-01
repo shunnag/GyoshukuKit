@@ -36,7 +36,9 @@ public enum ArchiveFormat: Sendable {
     case tarLZFSE
     /// restricted pax tar を UNIX compress の block mode LZW（maxbits 16）で包む。逐次単一 stream。
     case tarCompress
-    /// Apple Archive（`.aar`、LZFSE 並列圧縮 `pbze`）。ファイル・ディレクトリ・symlink・権限・日時・所有者 ID を保持する。
+    /// Apple Archive（.aar / .yaa）を並列 LZFSE（pbze）で書き出す。新規作成と他形式からの変換に対応する。
+    /// 通常ファイル・ディレクトリ・symlink の権限と秒単位の更新日時を記録し、所有者 ID は指定時だけ記録する。
+    /// ファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を保持できないため、既存の Apple Archive の編集・変換は拒否する。
     case appleArchive
     /// ファイルごとに Apple LZMA2 を使う non-solid 7z。AES-256 と header 暗号化を選択できる。
     case sevenZip

@@ -28,8 +28,8 @@ try writer.finish()
 設定値の `WriterOptions` は `Sendable` です。
 
 `finish()` の成功で初めて書庫が完成します。成功後の再呼出しは何もしません。
-`add` / `finish` の失敗後は writer を再利用できません。呼出側が部分出力を削除し、
-新しい writer でやり直してください。deinit はファイルを閉じるだけです。
+`add` / `finish` の失敗後は新しい writer でやり直してください。ZIP の部分出力は呼出側で削除します。
+tar（圧縮 tar を含む）/ 7z / LHA / Apple Archive の writer は、失敗時または未完了のまま破棄された時に自分の部分出力を削除します。
 追加中は入力を変更しないでください。通常ファイルの device / inode / size / mode / mtime を
 比較します。Finder tag や LaunchServices の xattr 更新でも変わる ctime は比較しません。
 
@@ -108,7 +108,11 @@ KaitoFinder などが再圧縮による編集・変換の可否を判定する�
 保持できない MacBinary 入りの MacLHA member を `RewriterError.unrepresentable(entry:reason:)` で拒否します。
 MacLHA の level 1/2 だけ stream の初期長を確認し、通常の本文を持つ `m` member は受理します。
 
+ZIP や tar を新しい Apple Archive に変換するには、`ArchiveRewriter.open(url: source, output: destination, format: .appleArchive)` を呼んで `commit()` します。
+既存の Apple Archive（.aar / .yaa）を入力にすると、ファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を保持できないため、`probe(reader:format:)` と `open` は出力形式によらず `RewriterError.unsupportedFormat(reason:)` を返します。作業ファイルや出力は作成しません。
+
 `probe(entries:format:)` は投影済みの entry 一覧や追加予約の検査に使えます。
+新規作成する Apple Archive の名前や種別は `probe(entries: entries, format: .appleArchive)` で検査でき、空の一覧も受理します。symlink の参照先は NUL を含まない UTF-8 で `PATH_MAX` byte 以下に限ります。参照先が本文にある場合、一覧から検査できるのは宣言サイズまでです。`probe(reader:format:)` と `open` はその本文を最大 `PATH_MAX + 1` byte 読み、超過や不正な参照先を `RewriterError.unrepresentable(entry:reason:)` で報告します。
 MacLHA の `m` 印だけでは MacBinary と通常の本文を区別できず、envelope は検出しません。
 既存書庫の編集では、開いた reader に `probe(reader:format:)` を別途実行してください。
 いずれも全本文の復号・CRC、パスワード、`WriterOptions`、原本の同一性を保証する検査ではありません。
@@ -117,8 +121,8 @@ MacLHA の `m` 印だけでは MacBinary と通常の本文を区別できず、
 ### 新しい圧縮 tar の更新経路
 
 `CompressedTarUpdater` の splice は tar.gz / tar.bz2 / tar.xz に限ります。
-tar.zst を含む新しい6形式は `assess(reader:)` が nil、`open` が `UpdaterRouteError.requiresRewrite` を返します。
-`ArchiveRewriter` は読み取れる書庫から各新形式へ変換でき、削除・改名・追加は全体を再符号化して反映します。
+tar.zst / tar.lzma / tar.lz / tar.lz4 / tar.br / tar.lzfse / tar.Z では `assess(reader:)` が nil、`open` が `UpdaterRouteError.requiresRewrite` を返します。
+`ArchiveRewriter` は対応する入力書庫からこれらの形式へ変換でき、削除・改名・追加は全体を再符号化して反映します。
 
 ```swift
 let editor = try ArchiveRewriter.open(url: archiveURL, format: .tarLzip)
@@ -137,7 +141,7 @@ try SingleStreamCompressor.compress(
 )
 ```
 
-`SingleStreamFormat` は `.gzip` / `.bzip2` / `.xz` / `.zstd` / `.lzma` / `.lzip` / `.lz4` / `.brotli` / `.compress`。
+`SingleStreamFormat` は `.gzip` / `.bzip2` / `.xz` / `.zstd` / `.lzma` / `.lzip` / `.lz4` / `.brotli` / `.lzfse` / `.compress`。
 通常ファイル一つを新規圧縮する create-only API で、directory と symlink は
 `WriterError.unsupportedFileType` で拒否します。複数 source は呼出側で tar.X にまとめ、編集は扱いません。
 宛先と同じ directory の一時 file に圧縮を完了し、排他的 rename で公開します。既存出力は上書きせず、

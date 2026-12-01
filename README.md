@@ -13,17 +13,17 @@ Xcode 26 / Swift 6.3 はビルドできても release で誤動作するため�
 
 ## インストール
 
-Swift Package Manager で GyoshukuKit 0.19.0 を追加します。
+Swift Package Manager で GyoshukuKit 0.20.0 を追加します。
 
 ```swift
 // Package.swift の dependencies
-.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.19.0"))
+.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.20.0"))
 
 // 利用側 target の dependencies
 .product(name: "GyoshukuKit", package: "GyoshukuKit")
 ```
 
-KaitoKit 0.23.x（0.23.0 以上、0.24.0 未満）が依存として自動で解決されます。
+KaitoKit 0.24.x（0.24.0 以上、0.25.0 未満）が依存として自動で解決されます。利用側でも KaitoKit を指定している場合は、この範囲に合わせてください。
 依存解決の仕組みと開発時の配置は[導入の詳細](Documentation/installation.md)を参照してください。
 
 ## クイックスタート
@@ -53,7 +53,7 @@ func createArchives(sourceURL: URL, directory: URL) throws {
 ```
 
 ディレクトリは再帰追加し、symlink は辿らず保存します（LHA は symlink 非対応）。`finish()` の成功で書庫が完成します。
-同じ writer への呼び出しは直列化してください。失敗後は再利用できず、部分出力の削除は呼び出し側で行います。[ライフサイクルと入力の扱い](Documentation/usage.md#新規作成)
+同じ writer への呼び出しは直列化してください。失敗後は新しい writer でやり直し、ZIP の部分出力は呼び出し側で削除します。[ライフサイクルと入力の扱い](Documentation/usage.md#新規作成)
 
 ### パスワード付き 7z を作る
 
@@ -95,7 +95,7 @@ func compressFile(sourceURL: URL, compressedURL: URL) throws {
 }
 ```
 
-`.gz` / `.bz2` / `.xz` / `.zst` / `.lzma` / `.lz` / `.lz4` / `.br` / `.Z` に対応します。拡張子は呼び出し側で指定します。[単独ファイルと進捗](Documentation/usage.md#単独ファイル)
+`.gz` / `.bz2` / `.xz` / `.zst` / `.lzma` / `.lz` / `.lz4` / `.br` / `.lzfse` / `.Z` に対応します。拡張子は呼び出し側で指定します。[単独ファイルと進捗](Documentation/usage.md#単独ファイル)
 必要に応じて `options` で設定、`progress` で読取の進捗を指定できます。
 
 ## 対応機能
@@ -106,8 +106,11 @@ func compressFile(sourceURL: URL, compressedURL: URL) throws {
 | 7z | ○ | `SevenZipUpdater` | AES-256、任意の header 暗号化 | LZMA2 / LZMA / Deflate / BZip2 / PPMd / Copy、solid・BCJ / ARM64 / Delta |
 | tar | ○ | `TarUpdater` | — | 無圧縮 |
 | tar.gz / tar.bz2 / tar.xz | ○ | `CompressedTarUpdater`（変更区間を再圧縮） | — | gzip / BZip2 / XZ |
-| tar.zst / tar.lzma / tar.lz / tar.lz4 / tar.br / tar.Z | ○ | `ArchiveRewriter`（全体再構築） | — | Zstandard / LZMA_Alone / lzip / LZ4 / Brotli / compress |
+| tar.zst / tar.lzma / tar.lz / tar.lz4 / tar.br / tar.lzfse / tar.Z | ○ | `ArchiveRewriter`（全体再構築） | — | Zstandard / LZMA_Alone / lzip / LZ4 / Brotli / LZFSE / compress |
+| Apple Archive（.aar / .yaa） | 新規作成・他形式からの変換 | 不可 | — | AppleArchive.framework の並列 LZFSE（pbze） |
 | LHA | ○ | `LHAUpdater` | — | LH5 / LH6 / LH7 / Stored |
+
+既存の Apple Archive は、再構築時にファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を保持できないため、編集・形式変換の入力に指定するとエラーになります。
 
 ZIP の既定は互換性を重視した Deflate です。BZip2 / LZMA / Zstandard / XZ / PPMd は macOS Archive Utility / ditto / unzip では展開できません。KaitoKit や 7-Zip などの対応 reader が必要です。
 方式 ID、レベル、名前・日時・メタデータの制限は[形式リファレンス](Documentation/formats.md)を参照してください。
@@ -156,14 +159,14 @@ writer / updater は開始時に一度解決し、codec・項目サイズ・メ�
 
 ## English
 
-GyoshukuKit is a pure-Swift archive writer for ZIP, 7z, tar variants and LHA, with ZIP / 7z encryption and single-file compression. It depends on KaitoKit for reading: use KaitoKit alone to read, and add GyoshukuKit to write.
+GyoshukuKit is a pure-Swift archive writer for ZIP, 7z, tar variants, LHA and Apple Archive, with ZIP / 7z encryption and single-file compression. It depends on KaitoKit for reading. You can create Apple Archives or convert other supported formats to .aar. Editing or converting an existing Apple Archive is refused to protect its metadata. Existing tar.lzfse archives can be edited through a full rewrite.
 
 Requirements: macOS 26+ on Apple Silicon at runtime; Xcode 27 / Swift 6.4+ to build. Xcode 26 / Swift 6.3 release builds are unsupported; the manifest does not enforce this requirement.
-KaitoKit 0.23.x (>= 0.23.0, < 0.24.0) is resolved automatically as a dependency.
+KaitoKit 0.24.x (>= 0.24.0, < 0.25.0) is resolved automatically as a dependency.
 
 ```swift
 // Package.swift dependencies
-.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.19.0"))
+.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.20.0"))
 // Target dependencies
 .product(name: "GyoshukuKit", package: "GyoshukuKit")
 ```
@@ -181,7 +184,7 @@ func createZIP(at destination: URL) throws {
 }
 ```
 
-Serialize calls to each writer. A failed add/finish makes it unusable and leaves partial output for you to delete.
+Serialize calls to each writer. After a failed add or finish, discard the writer and delete any partial ZIP output.
 Use `ArchiveUpdater`, `TarUpdater`, `CompressedTarUpdater`, `LHAUpdater` or `SevenZipUpdater` for edits, and `ArchiveRewriter` for recompression or format conversion.
 
 Detailed docs are in Japanese: [Installation and dependencies](Documentation/installation.md), [Usage and guarantees](Documentation/usage.md), [Formats and compatibility](Documentation/formats.md), [WriterOptions and memory](Documentation/options.md), [Development and verification](Documentation/testing.md).
