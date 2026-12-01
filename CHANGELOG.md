@@ -5,7 +5,7 @@
 
 ## [Unreleased]
 
-## [0.20.0] - 2026-12-01
+## [0.20.0] - 2026-12-02
 
 - Apple Archive（.aar / .yaa）の新規作成と、ZIP や tar など他形式から Apple Archive への変換に対応した。AppleArchive.framework で並列 LZFSE（pbze）に圧縮する。名前には tar と同じ POSIX パス規則を使う。
 - 既存の Apple Archive を入力とする編集・形式変換は拒否する。`/usr/bin/aa archive` が記録するファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を再構築時に保持できないため、`ArchiveRewriter` は出力作成前にエラーを返す。
