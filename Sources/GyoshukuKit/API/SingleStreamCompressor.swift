@@ -19,6 +19,8 @@ public enum SingleStreamFormat: Sendable, CaseIterable {
     case lz4
     /// Apple の固定 level 2 による逐次単一 stream。
     case brotli
+    /// Apple Compression による逐次単一 LZFSE stream。
+    case lzfse
     /// UNIX compress の block mode LZW、maxbits 16。逐次単一 stream。
     case compress
 
@@ -32,6 +34,7 @@ public enum SingleStreamFormat: Sendable, CaseIterable {
         case .lzip: .tarLzip
         case .lz4: .tarLZ4
         case .brotli: .tarBrotli
+        case .lzfse: .tarLZFSE
         case .compress: .tarCompress
         }
     }

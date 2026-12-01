@@ -72,7 +72,7 @@ public final class CompressedTarUpdater: ArchiveEditing {
                             options: WriterOptions = WriterOptions()) throws -> CompressedTarUpdater {
         let options = options.resolvingCompressionThreads()
         try options.validate(for: format)
-        if [.tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarCompress].contains(format) {
+        if [.tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarLZFSE, .tarCompress].contains(format) {
             throw TarLayout.refuse("container has no splice layout; use ArchiveRewriter")
         }
         guard [.tarGzip, .tarBzip2, .tarXZ].contains(format) else { throw WriterError.unsupportedOption("format") }

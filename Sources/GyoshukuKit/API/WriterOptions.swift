@@ -429,7 +429,7 @@ public struct WriterOptions: Sendable {
                 return max((maximumThreads + 1) * piece, EntryCompressionConfiguration(options: self, physicalMemory: physicalMemory).maximumPendingInputBytes)
             }
         case .tar: return 0
-        case .tarLZMA, .tarBrotli, .tarCompress: return 0
+        case .tarLZMA, .tarBrotli, .tarLZFSE, .tarCompress, .appleArchive: return 0
         case .tarZstd:
             let configuration = try? ZstdWriterConfiguration(options: self)
             return UInt64(max(1, min(Self.compressionThreadsRange.upperBound, configuration?.threads ?? 1))) * UInt64(configuration?.chunkSize ?? (4 << 20))

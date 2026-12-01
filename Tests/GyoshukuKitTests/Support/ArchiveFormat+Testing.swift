@@ -15,7 +15,9 @@ extension GyoshukuKit.ArchiveFormat {
         case .tarLzip: "tar.lz"
         case .tarLZ4: "tar.lz4"
         case .tarBrotli: "tar.br"
+        case .tarLZFSE: "tar.lzfse"
         case .tarCompress: "tar.Z"
+        case .appleArchive: "aar"
         case .sevenZip: "7z"
         case .lha: "lzh"
         }
