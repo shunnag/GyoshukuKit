@@ -32,8 +32,12 @@ public enum ArchiveFormat: Sendable {
     case tarLZ4
     /// restricted pax tar を Apple Brotli の固定 level 2 で包む。逐次単一 stream、レベル指定なし。
     case tarBrotli
+    /// restricted pax tar を Apple Compression の LZFSE で包む。逐次単一 stream、レベル指定なし。
+    case tarLZFSE
     /// restricted pax tar を UNIX compress の block mode LZW（maxbits 16）で包む。逐次単一 stream。
     case tarCompress
+    /// Apple Archive（`.aar`、LZFSE 並列圧縮 `pbze`）。ファイル・ディレクトリ・symlink・権限・日時・所有者 ID を保持する。
+    case appleArchive
     /// ファイルごとに Apple LZMA2 を使う non-solid 7z。AES-256 と header 暗号化を選択できる。
     case sevenZip
     /// CP932 名の level-2 LHA。既定は -lh5-。-lh6- / -lh7- / -lh0- を選択でき、縮まなければ -lh0-。
@@ -42,7 +46,7 @@ public enum ArchiveFormat: Sendable {
 
     var isTar: Bool {
         switch self {
-        case .tar, .tarGzip, .tarBzip2, .tarXZ, .tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarCompress: true
+        case .tar, .tarGzip, .tarBzip2, .tarXZ, .tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarLZFSE, .tarCompress: true
         default: false
         }
     }

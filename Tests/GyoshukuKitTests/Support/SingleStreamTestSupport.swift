@@ -19,6 +19,7 @@ enum SingleStreamTestSupport {
         case .lzip: "lz"
         case .lz4: "lz4"
         case .brotli: "br"
+        case .lzfse: "lzfse"
         case .compress: "Z"
         }
     }
@@ -33,6 +34,7 @@ enum SingleStreamTestSupport {
         case .lzip: (ReferenceTool.lzip, ["-dc"])
         case .lz4: (StreamEncoderTestSupport.lz4, ["-dc"])
         case .brotli: (StreamEncoderTestSupport.brotli, ["-dc"])
+        case .lzfse: ("/usr/bin/compression_tool", ["-decode", "-a", "lzfse", "-i"])
         case .compress: ("/usr/bin/uncompress", ["-c"])
         }
     }
@@ -48,6 +50,10 @@ enum SingleStreamTestSupport {
         if format == .compress {
             // BSD の空 .Z と制限付き stdout の扱いも既存 codec の実ツール試験と共有する。
             try StreamEncoderTestSupport.assertCompressCLI(url, input: input, in: directory, label: label)
+        } else if format == .lzfse && input.isEmpty {
+            // Apple の /usr/bin/compression_tool は 0 byte 復号結果を buffer mode の失敗と誤認するため、
+            // 空入力だけは compression_tool -encode の出力（bvx- 0 byte + bvx$）と一致することを確認する。
+            XCTAssertEqual(try Data(contentsOf: url), Data([0x62, 0x76, 0x78, 0x2D, 0, 0, 0, 0, 0x62, 0x76, 0x78, 0x24]), label)
         } else {
             let (tool, arguments) = decoder(format)
             try StreamEncoderTestSupport.assertCLI(tool, arguments: arguments, url: url, input: input,

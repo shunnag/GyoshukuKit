@@ -17,6 +17,7 @@ enum StreamCompressor {
         case .tarLzip: return try ParallelLzipCompressor(options: options, size: size)
         case .tarLZ4: return try LZ4TarCompressor(threads: options.resolvedCompressionThreads)
         case .tarBrotli: return try SequentialStreamCompressor(brotli: BrotliStreamEncoder())
+        case .tarLZFSE: return try SequentialStreamCompressor(lzfse: LZFSEStreamEncoder())
         case .tarCompress: return try SequentialStreamCompressor(compress: LZWStreamEncoder(maxbits: 16))
         default: throw WriterError.unsupportedOption("format")
         }
@@ -77,18 +78,21 @@ private final class LZ4TarCompressor: TarCompressor {
 /// 逐次 codec の内部辞書・buffer は pendingInputBytes の対象外。
 private final class SequentialStreamCompressor: TarCompressor {
     private var brotli: BrotliStreamEncoder?
+    private var lzfse: LZFSEStreamEncoder?
     private var compress: LZWStreamEncoder?
     var pendingInputBytes: UInt64 { 0 }
     init(brotli: BrotliStreamEncoder) { self.brotli = brotli }
+    init(lzfse: LZFSEStreamEncoder) { self.lzfse = lzfse }
     init(compress: LZWStreamEncoder) { self.compress = compress }
     func finishAdditions(didEmit: ((UInt64) throws -> Void)?, emit: (Data) throws -> Void) throws {}
     func write(_ input: Data, finish: Bool, emit: (Data) throws -> Void) throws {
-        guard brotli != nil || compress != nil else { throw WriterError.invalidState }
+        guard brotli != nil || lzfse != nil || compress != nil else { throw WriterError.invalidState }
         do {
             if let brotli { try brotli.write(input, finish: finish, emit: emit) }
+            if let lzfse { try lzfse.write(input, finish: finish, emit: emit) }
             if let compress { try compress.write(input, finish: finish, emit: emit) }
             if finish { abandon() }
         } catch { abandon(); throw error }
     }
-    func abandon() { brotli = nil; compress = nil }
+    func abandon() { brotli = nil; lzfse = nil; compress = nil }
 }

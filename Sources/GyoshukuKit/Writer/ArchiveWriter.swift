@@ -22,6 +22,7 @@ public final class ArchiveWriter {
     private let tarWriter: TarWriter?
     private let sevenZipWriter: SevenZipWriter?
     private let lhaWriter: LHAWriter?
+    private let appleArchiveWriter: AppleArchiveWriter?
     private(set) var appendedPaths: [(String, Bool)] = []
     private var pendingBatch: [BatchEntry] = []
     private var names: Set<String> = []
@@ -38,6 +39,7 @@ public final class ArchiveWriter {
 
     init(output: FileHandle, url: URL, format: ArchiveFormat, options: WriterOptions,
          tarWriter: TarWriter? = nil, sevenZipWriter: SevenZipWriter? = nil, lhaWriter: LHAWriter? = nil,
+         appleArchiveWriter: AppleArchiveWriter? = nil,
          deflateBlockSize: Int = DeflateBlock.size,
          deflateEncoder: @escaping DeflateBlock.Encoder = DeflateBlock.encode,
          zipSalt: @escaping () throws -> Data = { try EncryptionPrimitives.random(count: 16) }) {
@@ -49,6 +51,7 @@ public final class ArchiveWriter {
         self.tarWriter = tarWriter
         self.sevenZipWriter = sevenZipWriter
         self.lhaWriter = lhaWriter
+        self.appleArchiveWriter = appleArchiveWriter
         precondition((1...DeflateBlock.size).contains(deflateBlockSize))
         zipWriter = format == .zip
             ? ZipWriter(output: output, url: url, options: options, deflateBlockSize: deflateBlockSize,
@@ -60,6 +63,7 @@ public final class ArchiveWriter {
         tarWriter?.abort()
         sevenZipWriter?.abort()
         lhaWriter?.abort()
+        appleArchiveWriter?.abort()
         try? output.close()
     }
 
@@ -116,7 +120,7 @@ public final class ArchiveWriter {
             compressor = try ParallelXZCompressor(threads: configuration.threads,
                 chunkSize: lzmaChunkSize ?? configuration.pieceSize, packingSize: xzPackingSize, allowsLightChunks: configuration.properties == nil,
                 encoder: lzmaEncoder ?? configuration.encoder)
-        case .tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarCompress:
+        case .tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarLZFSE, .tarCompress:
             compressor = try StreamCompressor.make(format: format, options: options)
         default: compressor = nil
         }
@@ -134,8 +138,11 @@ public final class ArchiveWriter {
         let lha = format == .lha ? LHAWriter(output: handle, url: url,
                                             threads: options.resolvedCompressionThreads,
                                             method: options.lhaMethod, level: options.lhaLevel, encoder: lh5Encoder) : nil
+        let appleArchive = format == .appleArchive
+            ? try AppleArchiveWriter(output: handle, url: url, threads: options.resolvedCompressionThreads) : nil
         return ArchiveWriter(output: handle, url: url, format: format, options: options,
                              tarWriter: tar, sevenZipWriter: sevenZip, lhaWriter: lha,
+                             appleArchiveWriter: appleArchive,
                              deflateBlockSize: deflateBlockSize, deflateEncoder: deflateEncoder, zipSalt: zipSalt)
     }
 
@@ -222,6 +229,7 @@ public final class ArchiveWriter {
     var pendingInputBytes: UInt64 {
         (zipWriter?.pendingInputBytes ?? 0) + (tarWriter?.pendingInputBytes ?? 0)
             + (sevenZipWriter?.pendingInputBytes ?? 0) + (lhaWriter?.pendingInputBytes ?? 0)
+            + (appleArchiveWriter?.pendingInputBytes ?? 0)
     }
 
     /// 受取済みの入力を出力し、追加を閉じる。終端は finish() が書く。
@@ -245,6 +253,7 @@ public final class ArchiveWriter {
             try tarWriter?.finishAdditions(didEmit: advance)
             try sevenZipWriter?.finishAdditions(didEmit: advance)
             try lhaWriter?.finishAdditions(didEmit: advance)
+            try appleArchiveWriter?.finishAdditions(didEmit: advance)
         }
     }
 
@@ -280,6 +289,7 @@ public final class ArchiveWriter {
 
     /// 形式ごとの終端 record を書き、出力を閉じる。成功後の再呼出しは何もしない。
     public func finish() throws {
+        if let appleArchiveWriter { return try finishSubWriter { try appleArchiveWriter.finish() } }
         if let lhaWriter { return try finishSubWriter { try lhaWriter.finish() } }
         if let sevenZipWriter { return try finishSubWriter { try sevenZipWriter.finish() } }
         if let tarWriter { return try finishSubWriter { try tarWriter.finish() } }
@@ -387,6 +397,7 @@ public final class ArchiveWriter {
             tarWriter?.abort()
             sevenZipWriter?.abort()
             lhaWriter?.abort()
+            appleArchiveWriter?.abort()
             try? output.close()
             throw error
         }
@@ -593,6 +604,8 @@ public final class ArchiveWriter {
                                   owners: (UInt32, UInt32)?, hardLink: String?, read: (Int) throws -> Data) throws {
         if let tarWriter {
             try tarWriter.add(name: name, mode: mode, size: size, date: date, owners: owners, hardLink: hardLink, read: read)
+        } else if let appleArchiveWriter {
+            try appleArchiveWriter.add(name: name, mode: mode, size: size, date: date, owners: owners, read: read)
         } else if let sevenZipWriter {
             try sevenZipWriter.add(name: name, mode: mode, size: size, date: date, read: read)
         } else if let lhaWriter {
