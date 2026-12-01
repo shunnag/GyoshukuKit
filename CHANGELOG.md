@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-01
+
+- Apple Archive（.aar / .yaa）の新規作成に対応した。AppleArchive.framework で並列 LZFSE（pbze）に圧縮する。名前には tar と同じ POSIX パス規則を使う。
+- 既存の Apple Archive は編集を拒否する。`/usr/bin/aa archive` が記録するファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、hard link の関係（HLC）を再構築時に保持できないため、`ArchiveRewriter` は出力作成前にエラーを返す。
+- 単独ファイルの .lzfse 圧縮と .tar.lzfse の作成に対応した。既存の .tar.lzfse は `ArchiveRewriter` の全体再構築で追加・削除・改名できる。
+- 読み取り依存を KaitoKit 0.24.x に更新した。アプリ側でも KaitoKit の版を指定している場合は 0.24.0 以上、0.25.0 未満に合わせる。
+
 ## [0.19.0] - 2026-11-28
 
 - `WriterOptions.editingReadLimits` と `editingExpansionLimit` を追加した。編集・再構築のために既存書庫を開くとき、呼び出し元で項目サイズ、展開総量、入力サイズに対する倍率を指定できる。ZIP と LHA の追記部分の自己検査には絶対上限を適用する。

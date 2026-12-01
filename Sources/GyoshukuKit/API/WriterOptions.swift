@@ -170,8 +170,8 @@ public struct WriterOptions: Sendable {
     /// false なら指定方式を使う。判定は拡張子だけで内容や並列数に依存しない。
     /// ZIP の空ファイル、ディレクトリ、symlink は常に stored。
     public var useCompressionHeuristic: Bool
-    /// ディスク由来の uid/gid を保存する。ZIP は Info-ZIP 0x7875、tar は数値欄を使う。
-    /// 既定の ZIP は省略、tar は 0。tar の uname / gname は常に空。7z / LHA は true を拒否する。
+    /// ディスク由来の uid/gid を保存する。ZIP は Info-ZIP 0x7875、tar は数値欄、Apple Archive は UID / GID を使う。
+    /// 既定の ZIP と Apple Archive は省略、tar は 0。tar の uname / gname は常に空。7z / LHA は true を拒否する。
     public var preserveOwnerIDs: Bool
     /// この段階では true を指定すると unsupportedOption を返す。
     public var preserveMacOSMetadata: Bool
@@ -181,9 +181,9 @@ public struct WriterOptions: Sendable {
     public var zipEncryption: ZipEncryption
     /// 7z の header（ファイル名を含む）も暗号化する。パスワードが必要。
     public var encryptsSevenZipHeaders: Bool
-    /// ZIP / 圧縮tar / 7z / LHA の圧縮並列数（compressionThreadsRange: 1...1024）。
+    /// ZIP / 圧縮 tar / 7z / LHA / Apple Archive の圧縮並列数（compressionThreadsRange: 1...1024）。
     /// tar.zst / 単独 Zstandard は max(4 MiB, level の window) の独立 frame を同じ並列数で処理する。
-    /// 単独 gzip / bzip2 / XZ / lzip / LZ4 も同じ設定。LZMA_Alone / Brotli / compress は逐次。
+    /// 単独 gzip / bzip2 / XZ / lzip / LZ4 も同じ設定。LZMA_Alone / Brotli / LZFSE（単独・tar）/ compress は逐次。
     /// ZIP LZMA・XZ・Zstandard・PPMd と非solid 7z LZMA・PPMd は16 MiB以下の項目を並列化する。
     /// ZIP / 7z BZip2は約5 block分以下を項目間、それより大きい項目内はblockを並列化し単一streamへspliceする。
     /// 要求4以上の一括追加は、対応する単一streamの最長ファイル一件を先行符号化し、元の順に出力する。

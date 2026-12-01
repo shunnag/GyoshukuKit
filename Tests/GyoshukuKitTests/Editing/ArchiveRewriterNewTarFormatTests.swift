@@ -39,8 +39,8 @@ final class ArchiveRewriterNewTarFormatTests: XCTestCase {
         }
     }
 
-    func testDeleteRenameAddOnTarLZ4AndLzip() throws {
-        for format in [GyoshukuKit.ArchiveFormat.tarLZ4, .tarLzip] {
+    func testDeleteRenameAddOnTarLZ4LzipAndLZFSE() throws {
+        for format in [GyoshukuKit.ArchiveFormat.tarLZ4, .tarLzip, .tarLZFSE] {
             let directory = try TestSupport.directory("rewriter-new-tar-edit-\(format)")
             let zip = try fixture(directory)
             let source = directory.appendingPathComponent("source." + format.testFileExtension)

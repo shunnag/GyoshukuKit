@@ -11,7 +11,7 @@ private import Darwin
 /// session reader の復号済み tar と地図を使い、変更を含む区切りだけを符号化する。
 /// 原本のパスは開かない。追加は末尾、運ぶ member は所有者と名前の byte を保つ。
 /// 従来の設定（.beginning / .reset）は open で requiresRewrite を返す。
-/// splice は tar.gz / tar.bz2 / tar.xz のみ。tar.lzma / tar.lz / tar.lz4 / tar.br / tar.Z は
+/// splice は tar.gz / tar.bz2 / tar.xz のみ。tar.zst / tar.lzma / tar.lz / tar.lz4 / tar.br / tar.lzfse / tar.Z は
 /// assess が nil、open が requiresRewrite を返すので ArchiveRewriter で全体を再符号化する。
 /// 公開前に KaitoKit.openSplicedCompressedTar で検証すること。
 /// 全体の open による検証へ戻してよいのは K5 が baseNotSpliceable を返した場合だけ。
@@ -70,6 +70,7 @@ public final class CompressedTarUpdater: ArchiveEditing {
     /// reader は recordsTarEditLayout を立てて開く。open は出力も一時ファイルも作らない。
     public static func open(reader: sending ArchiveReader, output: URL, format: ArchiveFormat,
                             options: WriterOptions = WriterOptions()) throws -> CompressedTarUpdater {
+        try ArchiveRepresentability.validateRewriteFormat(format, source: reader.format)
         let options = options.resolvingCompressionThreads()
         try options.validate(for: format)
         if [.tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarLZFSE, .tarCompress].contains(format) {

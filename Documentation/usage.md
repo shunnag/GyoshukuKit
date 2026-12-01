@@ -28,8 +28,8 @@ try writer.finish()
 設定値の `WriterOptions` は `Sendable` です。
 
 `finish()` の成功で初めて書庫が完成します。成功後の再呼出しは何もしません。
-`add` / `finish` の失敗後は writer を再利用できません。呼出側が部分出力を削除し、
-新しい writer でやり直してください。deinit はファイルを閉じるだけです。
+`add` / `finish` の失敗後は新しい writer でやり直してください。ZIP の部分出力は呼出側で削除します。
+tar（圧縮 tar を含む）/ 7z / LHA / Apple Archive の writer は、失敗時または未完了のまま破棄された時に自分の部分出力を削除します。
 追加中は入力を変更しないでください。通常ファイルの device / inode / size / mode / mtime を
 比較します。Finder tag や LaunchServices の xattr 更新でも変わる ctime は比較しません。
 
@@ -106,6 +106,7 @@ KaitoFinder などが再圧縮による編集・変換の可否を判定する�
 `appleDoublePolicy: .expose` の reader を渡して `ArchiveRewriter.probe(reader:format:)` を呼びます。
 `open` も同じ検査を行い、未対応の LHA method / 7z coder と、envelope・resource fork を
 保持できない MacBinary 入りの MacLHA member を `RewriterError.unrepresentable(entry:reason:)` で拒否します。
+Apple Archive（.aar / .yaa）は新規作成専用です。入力または出力が Apple Archive なら、拡張属性や hard link の情報を保持できないため、作業ファイルや出力を作る前に `RewriterError.unsupportedFormat(reason:)` を返します。
 MacLHA の level 1/2 だけ stream の初期長を確認し、通常の本文を持つ `m` member は受理します。
 
 `probe(entries:format:)` は投影済みの entry 一覧や追加予約の検査に使えます。
@@ -117,8 +118,8 @@ MacLHA の `m` 印だけでは MacBinary と通常の本文を区別できず、
 ### 新しい圧縮 tar の更新経路
 
 `CompressedTarUpdater` の splice は tar.gz / tar.bz2 / tar.xz に限ります。
-tar.zst を含む新しい6形式は `assess(reader:)` が nil、`open` が `UpdaterRouteError.requiresRewrite` を返します。
-`ArchiveRewriter` は読み取れる書庫から各新形式へ変換でき、削除・改名・追加は全体を再符号化して反映します。
+tar.zst / tar.lzma / tar.lz / tar.lz4 / tar.br / tar.lzfse / tar.Z では `assess(reader:)` が nil、`open` が `UpdaterRouteError.requiresRewrite` を返します。
+`ArchiveRewriter` は対応する入力書庫からこれらの形式へ変換でき、削除・改名・追加は全体を再符号化して反映します。
 
 ```swift
 let editor = try ArchiveRewriter.open(url: archiveURL, format: .tarLzip)
@@ -137,7 +138,7 @@ try SingleStreamCompressor.compress(
 )
 ```
 
-`SingleStreamFormat` は `.gzip` / `.bzip2` / `.xz` / `.zstd` / `.lzma` / `.lzip` / `.lz4` / `.brotli` / `.compress`。
+`SingleStreamFormat` は `.gzip` / `.bzip2` / `.xz` / `.zstd` / `.lzma` / `.lzip` / `.lz4` / `.brotli` / `.lzfse` / `.compress`。
 通常ファイル一つを新規圧縮する create-only API で、directory と symlink は
 `WriterError.unsupportedFileType` で拒否します。複数 source は呼出側で tar.X にまとめ、編集は扱いません。
 宛先と同じ directory の一時 file に圧縮を完了し、排他的 rename で公開します。既存出力は上書きせず、

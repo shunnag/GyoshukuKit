@@ -23,12 +23,12 @@
 | `prefersSpeed` | `false` | 速さ優先。既知サイズの XZ / LZMA2・lzip の片を小さくし、7z solid の既定上限を16 MiB、ZIP Zstandard の大項目を独立 frame 連結にする。[分割規則](#速さ優先) |
 | `memoryLimit` | `nil` | 自前 LZMA / Zstandard と ZIP / 7z BZip2 の圧縮予約の予算（byte）。物理メモリの50%との小さい方を使い、nil は50%。自前 LZMA / Zstandard は一つも入らなければ `invalidOption("memoryLimit")`。BZip2 は逐次へ戻す。新しい LZMA / XZ 項目・folder窓は Apple codec の見積りも含めるが、2枠未満なら従来経路へ戻す。Apple の既存 block 経路と他の codec には適用しない |
 | `useCompressionHeuristic` | `true` | 圧縮済み拡張子を ZIP Stored、既定7z Copy、既定tar.xz raw LZMA2 にする。7zの明示method/filterと7z/tar.xzの明示level/extremeは優先。[詳細](formats.md) |
-| `preserveOwnerIDs` | `false` | ディスク由来の uid/gid を保存。ZIP は 0x7875、tar は数値欄（既定0、uname/gname は常に空）。7z / LHA は true を拒否 |
+| `preserveOwnerIDs` | `false` | ディスク由来の uid/gid を保存。ZIP は 0x7875、tar は数値欄（既定0、uname/gname は常に空）。Apple Archive は UID / GID を書き込む（既定は省略）。7z / LHA は true を拒否 |
 | `preserveMacOSMetadata` | `false` | true はこの段階では `unsupportedOption` |
 | `password` | `nil` | ZIP / 7z の暗号化出力。空文字列は `invalidOption("password")` |
 | `zipEncryption` | `.aes256` | WinZip AES-256。`.zipCrypto` は従来の PKWARE 暗号 |
 | `encryptsSevenZipHeaders` | `false` | 7z のファイル名を含む header も暗号化。パスワードが必要 |
-| `compressionThreads` | `nil` | ZIP / 7z / LHA の項目・folder・memberと、圧縮 tar / 単独 gzip・bzip2・XZ・Zstandard・lzip・LZ4 の並列数 `1...1024`。項目窓は GCD constrained pool の1/4以下、メモリ予算でも制限する。ZIP / 7z BZip2 は大項目内を単一 stream spliceで並列化する。LZMA1 / PPMd の一つの stream と LZMA_Alone / Brotli / compress は逐次。ZIP 再暗号化の鍵導出にも使用。自動は有効 logical CPU 数・物理メモリ GiB の最小値（最低1）、powerPolicy に従い削減 |
+| `compressionThreads` | `nil` | ZIP / 7z / LHA の項目・folder・member、Apple Archive の pbze、および圧縮 tar / 単独 gzip・bzip2・XZ・Zstandard・lzip・LZ4 の並列数 `1...1024`。項目窓は GCD constrained pool の1/4以下、メモリ予算でも制限する。ZIP / 7z BZip2 は大項目内を単一 stream spliceで並列化する。LZMA1 / PPMd の一つの stream と LZMA_Alone / Brotli / LZFSE（単独・tar）/ compress は逐次。ZIP 再暗号化の鍵導出にも使用。自動は有効 logical CPU 数・物理メモリ GiB の最小値（最低1）、powerPolicy に従い削減 |
 | `powerPolicy` | `.reduceInLowPowerMode` | 自動時だけ適用。Low Power Mode で削減、`.reduceInLowPowerModeOrThermalPressure` は serious / critical でも削減、`.alwaysUseAllCores` は削減なし |
 | `additionPlacement` | `.end` | rewriter の追加位置。`.beginning` で従来の先頭追加 |
 | `carriedTarOwnerIDs` | `.keep` | rewriter で運ぶ tar の uid/gid を維持。`.reset` で 0 にする。ディスクからの追加には `preserveOwnerIDs` を使用 |
@@ -133,7 +133,7 @@ ZIP / 7z BZip2 は片を常に5 block相当の固定目標幅でまとめ、8 Mi
 | ZIP LZMA / Zstandard / PPMd | `e`（速さ優先の Zstandard は `max(e, frame 並列数 × frame 幅)`） |
 | ZIP BZip2 | `max(e, b)` |
 | ZIP XZ | `max(e, (t + 1) × p)` |
-| tar / LZMA_Alone / Brotli / compress | 0 |
+| tar / LZMA_Alone / Brotli / LZFSE / compress / Apple Archive | 0 |
 | tar.gz / tar.bz2 | `(compressionThreads（自動解決後）+ 1) × chunk size` |
 | tar.xz（自前） | `t × p + 4 MiB` |
 | tar.xz（Apple） | `t × 16 MiB + 4 MiB`、tが2以上ならさらに `(t + 1) × 64 KiB` |
@@ -193,7 +193,7 @@ lzip の並列数は `t × (raw LZMA1 encoder memory + 2 × member 上限)` が
 既存の LZMA 経路と同じく、辞書を縮めず、一つも入らなければ `invalidOption("memoryLimit")` を返します。
 level 0 / 6 / 9 の member 上限は16 / 24 / 192 MiBです。
 `maximumPendingInputBytes(for:)` の入力上界は lzip が `t × member 上限`、LZ4 が `t × 4 MiB`、
-LZMA_Alone / Brotli / compress は0です。codec 内部の辞書・bufferと出力はこの値に含みません。
+LZMA_Alone / Brotli / LZFSE / compress は0です。Apple Archive は圧縮を framework に委ねるため、この上界も0です。codec 内部の辞書・bufferと出力はこの値に含みません。
 
 ## Zstandard のメモリ予算
 

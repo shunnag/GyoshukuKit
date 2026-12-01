@@ -3,7 +3,7 @@ import XCTest
 @testable import GyoshukuKit
 
 enum SingleStreamTestSupport {
-    static let newTarFormats: [GyoshukuKit.ArchiveFormat] = [.tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarCompress]
+    static let newTarFormats: [GyoshukuKit.ArchiveFormat] = [.tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarLZFSE, .tarCompress]
 
     static func format(_ tar: GyoshukuKit.ArchiveFormat) throws -> SingleStreamFormat {
         try XCTUnwrap(SingleStreamFormat.allCases.first { $0.archiveFormat == tar })

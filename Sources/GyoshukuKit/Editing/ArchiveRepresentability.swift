@@ -6,12 +6,20 @@ internal import KaitoKit
 /// 未対応の LHA method・7z coder と、出力名・種別・日時・サイズの表現範囲を検査し、
 /// 復号可否（password）、`WriterOptions`、原本の同一性は検査しない。
 enum ArchiveRepresentability {
+    /// 形式全体の制限は、空書庫や root だけの書庫にも適用する。
+    static func validateRewriteFormat(_ format: ArchiveFormat, source: KaitoKit.ArchiveFormat? = nil) throws {
+        if format == .appleArchive || source == .appleArchive {
+            throw RewriterError.unsupportedFormat(reason: "Apple Archive は新規作成専用です。再構築ではファイルフラグ、作成日時、拡張属性、hard link の関係を保持できません")
+        }
+    }
+
     /// reader を渡すと MacLHA の候補だけ stream の初期長を調べ、envelope を失う entry を拒否する。
     /// 返す names は正規化した出力名（root directory は空文字列）。hard link は参照先 index と、
     /// その内容を持つ通常ファイルの index を返す。
     static func validateRepresentability(entries: [ArchiveEntry], format: ArchiveFormat,
                                          reader: ArchiveReader? = nil) throws
         -> (names: [String], hardLinkTargets: [Int: Int], dataTargets: [Int: Int]) {
+        try validateRewriteFormat(format, source: reader?.format)
         var names: [String] = []
         let carriedPaths = EditPathReservations([])
         var hardLinkTargets: [Int: Int] = [:]
