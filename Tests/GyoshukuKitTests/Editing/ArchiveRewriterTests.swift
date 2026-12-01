@@ -384,6 +384,58 @@ final class ArchiveRewriterTests: XCTestCase {
         try assertUnrepresentable(source, format: .lha, entry: "link")
     }
 
+    func testAppleArchiveSymlinkTargetLimitsAtProbeAndOpen() throws {
+        let limit = Int(PATH_MAX)
+        let atLimit = Data(String(repeating: "é", count: limit / 2).utf8)
+        var tooLong = atLimit
+        tooLong.append(0x61)
+        let cases: [(String, GyoshukuKit.ArchiveFormat, Data)] = [
+            ("long-header", .tar, tooLong), ("long-body", .zip, tooLong),
+            ("invalid-utf8", .zip, Data([0xC3, 0x28])), ("nul", .zip, Data([0x61, 0, 0x62])),
+            ("at-limit", .zip, atLimit)
+        ]
+        for (label, format, target) in cases {
+            let dir = try directory("apple-archive-symlink-\(label)")
+            let source = dir.appendingPathComponent("source." + format.testFileExtension)
+            if format == .tar {
+                // 長い linkpath は pax header にあり、本文サイズは 0。
+                let entry = TarRecords.Entry(name: Data("link".utf8), type: TarRecords.TypeFlag.symlink, link: target)
+                try TarEditTestSupport.archive([(entry, Data())], at: source)
+            } else {
+                let writer = try ArchiveWriter.create(url: source)
+                var remaining = target[...]
+                try writer.addEntry(path: "link", mode: FileMode.defaultSymlink, size: UInt64(target.count),
+                                    date: date, atime: nil, owners: nil) { count in
+                    let bytes = remaining.prefix(count)
+                    remaining = remaining.dropFirst(bytes.count)
+                    return Data(bytes)
+                }
+                try writer.finish()
+            }
+            let reader = try ArchiveReader.open(url: source, options: TestSupport.editingReaderOptions)
+            func checkRefusal(_ error: Error) {
+                guard case let RewriterError.unrepresentable(entry, reason) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(entry, "link")
+                XCTAssertTrue(reason.contains("symlink"), reason)
+            }
+            if target.count > limit {
+                XCTAssertThrowsError(try ArchiveRewriter.probe(entries: reader.entries, format: .appleArchive), "", checkRefusal)
+            } else {
+                try ArchiveRewriter.probe(entries: reader.entries, format: .appleArchive)
+            }
+            if target == atLimit {
+                try ArchiveRewriter.probe(reader: reader, format: .appleArchive)
+                let output = dir.appendingPathComponent("output.aar")
+                try ArchiveRewriter.open(url: source, output: output, format: .appleArchive).commit()
+                let link = try XCTUnwrap(ArchiveReader.open(url: output).entries.first)
+                XCTAssertEqual(link.formatSpecific["linkPath"], String(data: atLimit, encoding: .utf8))
+            } else {
+                XCTAssertThrowsError(try ArchiveRewriter.probe(reader: reader, format: .appleArchive), "", checkRefusal)
+                try assertUnrepresentable(source, format: .appleArchive, entry: "link")
+            }
+        }
+    }
+
     func testColonNameIsUnrepresentableInZIPAtOpen() throws {
         let directory = try directory("unrepresentable-name")
         try Data("colon".utf8).write(to: directory.appendingPathComponent("a:b"))
@@ -519,7 +571,7 @@ final class ArchiveRewriterTests: XCTestCase {
     }
 
     func testHardLinkExpandsRemovedTargetInsteadOfAnAddedReplacement() throws {
-        for (format, placement) in formats.flatMap({ format in [AdditionPlacement.end, .beginning].map { (format, $0) } }) {
+        for (format, placement) in (formats + [.appleArchive]).flatMap({ format in [AdditionPlacement.end, .beginning].map { (format, $0) } }) {
             let directory = try directory("hardlink-removed-\(format)-\(placement)")
             let source = try hardLinkArchive(in: directory)
             let output = directory.appendingPathComponent("output." + format.testFileExtension)

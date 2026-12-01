@@ -110,7 +110,7 @@ func compressFile(sourceURL: URL, compressedURL: URL) throws {
 | Apple Archive（.aar / .yaa） | 新規作成・他形式からの変換 | 不可 | — | AppleArchive.framework の並列 LZFSE（pbze） |
 | LHA | ○ | `LHAUpdater` | — | LH5 / LH6 / LH7 / Stored |
 
-既存の Apple Archive は、再構築時に拡張属性や hard link の関係を保持できないため、編集・形式変換の入力に指定するとエラーになります。
+既存の Apple Archive は、再構築時にファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を保持できないため、編集・形式変換の入力に指定するとエラーになります。
 
 ZIP の既定は互換性を重視した Deflate です。BZip2 / LZMA / Zstandard / XZ / PPMd は macOS Archive Utility / ditto / unzip では展開できません。KaitoKit や 7-Zip などの対応 reader が必要です。
 方式 ID、レベル、名前・日時・メタデータの制限は[形式リファレンス](Documentation/formats.md)を参照してください。

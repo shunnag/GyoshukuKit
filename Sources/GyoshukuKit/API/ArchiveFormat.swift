@@ -38,7 +38,7 @@ public enum ArchiveFormat: Sendable {
     case tarCompress
     /// Apple Archive（.aar / .yaa）を並列 LZFSE（pbze）で書き出す。新規作成と他形式からの変換に対応する。
     /// 通常ファイル・ディレクトリ・symlink の権限と秒単位の更新日時を記録し、所有者 ID は指定時だけ記録する。
-    /// 拡張属性・ACL・ファイルフラグ・hard link の関係を保持できないため、既存の Apple Archive の編集・変換は拒否する。
+    /// ファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を保持できないため、既存の Apple Archive の編集・変換は拒否する。
     case appleArchive
     /// ファイルごとに Apple LZMA2 を使う non-solid 7z。AES-256 と header 暗号化を選択できる。
     case sevenZip

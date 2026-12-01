@@ -59,6 +59,16 @@ final class AppleArchiveWriter {
 
     func finishAdditions(didEmit: ((UInt64) throws -> Void)?) throws {}
 
+    static let maximumSymlinkTargetBytes = Int(PATH_MAX)
+
+    static func decodeSymlinkTarget(_ bytes: Data, name: String) throws -> String {
+        guard !bytes.contains(0) else { throw WriterError.sourceChanged(name) }
+        guard bytes.count <= maximumSymlinkTargetBytes, let target = String(data: bytes, encoding: .utf8) else {
+            throw WriterError.invalidPath(name)
+        }
+        return target
+    }
+
     func add(
         name: String, mode: UInt16, size: UInt64, date: Date,
         owners: (UInt32, UInt32)?, read: (Int) throws -> Data
@@ -73,14 +83,11 @@ final class AppleArchiveWriter {
             header.append(.uint(key: Self.keyTYP, value: UInt64(ArchiveHeader.EntryType.directory.rawValue)))
             header.append(.string(key: Self.keyPAT, value: cleanName))
         } else if mode.isSymlinkMode {
-            guard size <= UInt64(PATH_MAX) else { throw WriterError.invalidPath(name) }
+            guard size <= UInt64(Self.maximumSymlinkTargetBytes) else { throw WriterError.invalidPath(name) }
             let linkBytes = try read(Int(size))
-            guard linkBytes.count == Int(size), !linkBytes.contains(0), try read(1).isEmpty else {
-                throw WriterError.sourceChanged(name)
-            }
-            guard let target = String(data: linkBytes, encoding: .utf8) else {
-                throw WriterError.invalidPath(name)
-            }
+            guard linkBytes.count == Int(size) else { throw WriterError.sourceChanged(name) }
+            let target = try Self.decodeSymlinkTarget(linkBytes, name: name)
+            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
             header.append(.uint(key: Self.keyTYP, value: UInt64(ArchiveHeader.EntryType.link.rawValue)))
             header.append(.string(key: Self.keyPAT, value: cleanName))
             header.append(.string(key: Self.keyLNK, value: target))

@@ -109,10 +109,10 @@ KaitoFinder などが再圧縮による編集・変換の可否を判定する�
 MacLHA の level 1/2 だけ stream の初期長を確認し、通常の本文を持つ `m` member は受理します。
 
 ZIP や tar を新しい Apple Archive に変換するには、`ArchiveRewriter.open(url: source, output: destination, format: .appleArchive)` を呼んで `commit()` します。
-既存の Apple Archive（.aar / .yaa）を入力にすると、拡張属性や hard link の関係を保持できないため、`probe(reader:format:)` と `open` は出力形式によらず `RewriterError.unsupportedFormat(reason:)` を返します。作業ファイルや出力は作成しません。
+既存の Apple Archive（.aar / .yaa）を入力にすると、ファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を保持できないため、`probe(reader:format:)` と `open` は出力形式によらず `RewriterError.unsupportedFormat(reason:)` を返します。作業ファイルや出力は作成しません。
 
 `probe(entries:format:)` は投影済みの entry 一覧や追加予約の検査に使えます。
-新規作成する Apple Archive の名前や種別は `probe(entries: entries, format: .appleArchive)` で検査でき、空の一覧も受理します。
+新規作成する Apple Archive の名前や種別は `probe(entries: entries, format: .appleArchive)` で検査でき、空の一覧も受理します。symlink の参照先は NUL を含まない UTF-8 で `PATH_MAX` byte 以下に限ります。参照先が本文にある場合、一覧から検査できるのは宣言サイズまでです。`probe(reader:format:)` と `open` はその本文を最大 `PATH_MAX + 1` byte 読み、超過や不正な参照先を `RewriterError.unrepresentable(entry:reason:)` で報告します。
 MacLHA の `m` 印だけでは MacBinary と通常の本文を区別できず、envelope は検出しません。
 既存書庫の編集では、開いた reader に `probe(reader:format:)` を別途実行してください。
 いずれも全本文の復号・CRC、パスワード、`WriterOptions`、原本の同一性を保証する検査ではありません。

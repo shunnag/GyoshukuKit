@@ -36,6 +36,10 @@ final class AppleArchiveAndLZFSETests: XCTestCase {
         XCTAssertNil(CompressedTarUpdater.assess(reader: reader))
         XCTAssertThrowsError(try CompressedTarUpdater.open(reader: ArchiveReader.open(url: archive),
                                                            output: output, format: .tarLZFSE), "", checkError)
+        XCTAssertThrowsError(try TarUpdater.open(url: archive, output: output))
+        XCTAssertThrowsError(try LHAUpdater.open(url: archive, output: output))
+        XCTAssertThrowsError(try SevenZipUpdater.open(url: archive, output: output))
+        XCTAssertThrowsError(try ArchiveUpdater.open(url: archive, output: output))
         XCTAssertEqual(try Data(contentsOf: archive), original)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), originalNames.sorted())
     }
@@ -80,6 +84,77 @@ final class AppleArchiveAndLZFSETests: XCTestCase {
             let attributes = try FileManager.default.attributesOfItem(atPath: tool.path)
             XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o751)
             XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: extracted.appendingPathComponent("alias").path), "tool")
+        }
+    }
+
+    func testConvertTarTreeWithOwnersAndHardLinkToAppleArchive() throws {
+        let dir = try TestSupport.directory("tar-tree-to-apple-archive")
+        let tree = dir.appendingPathComponent("tree")
+        let nested = tree.appendingPathComponent("nested")
+        let fm = FileManager.default
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o751], ofItemAtPath: nested.path)
+        let name = #"a:b\payload"#
+        let payloadURL = nested.appendingPathComponent(name)
+        let payload = TestCorpus.random((1 << 20) + 17)
+        try payload.write(to: payloadURL)
+        try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: payloadURL.path)
+        try fm.linkItem(at: payloadURL, to: nested.appendingPathComponent("copy"))
+        let empty = nested.appendingPathComponent("empty")
+        try Data().write(to: empty)
+
+        let source = dir.appendingPathComponent("tree.tar")
+        let writer = try ArchiveWriter.create(url: source, format: .tar)
+        try writer.add([ArchiveAddition(path: "tree", source: .contents(of: tree),
+                                        ownerIDs: ArchiveOwnerIDs(user: 123, group: 456))], events: nil)
+        try writer.finish()
+        let original = try Data(contentsOf: source)
+        let input = try ArchiveReader.open(url: source)
+        let filePath = "tree/nested/" + name
+        let copyPath = "tree/nested/copy"
+        let link = try XCTUnwrap(input.entries.first { $0.name == copyPath })
+        XCTAssertEqual(link.kind, .hardlink)
+        XCTAssertEqual(link.formatSpecific["linkPath"], filePath)
+        for entry in input.entries {
+            XCTAssertEqual(entry.formatSpecific["uid"], "123", entry.name)
+            XCTAssertEqual(entry.formatSpecific["gid"], "456", entry.name)
+        }
+
+        let disk = try ZipEditTestSupport.info(empty)
+        for preserve in [false, true] {
+            let output = dir.appendingPathComponent("converted-\(preserve).aar")
+            let editor = try ArchiveRewriter.open(url: source, output: output, format: .appleArchive,
+                                                  options: .init(preserveOwnerIDs: preserve))
+            try editor.add(contentsOf: empty, as: "added")
+            try editor.commit()
+            XCTAssertEqual(try Data(contentsOf: source), original)
+            let reader = try ArchiveReader.open(url: output)
+            XCTAssertEqual(reader.entries.map(\.name), input.entries.map(\.name) + ["added"])
+            for (entry, previous) in zip(reader.entries, input.entries) {
+                XCTAssertNil(entry.formatSpecific["uid"], entry.name)
+                XCTAssertNil(entry.formatSpecific["gid"], entry.name)
+                XCTAssertEqual(entry.posixPermissions, previous.posixPermissions, entry.name)
+                XCTAssertEqual(entry.kind, previous.kind == .hardlink ? .file : previous.kind)
+                if entry.kind == .file {
+                    XCTAssertEqual(try reader.read(entry), entry.name == "tree/nested/empty" ? Data() : payload)
+                    XCTAssertNil(entry.formatSpecific["hardLinkCluster"], entry.name)
+                }
+            }
+            let added = try XCTUnwrap(reader.entries.last)
+            XCTAssertEqual(added.formatSpecific["uid"], preserve ? String(disk.st_uid) : nil)
+            XCTAssertEqual(added.formatSpecific["gid"], preserve ? String(disk.st_gid) : nil)
+
+            let extracted = dir.appendingPathComponent("extracted-\(preserve)")
+            try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
+            try ReferenceTool.run("/usr/bin/aa", ["extract", "-i", output.path, "-d", extracted.path], in: dir, log: "extract-\(preserve)")
+            let file = extracted.appendingPathComponent(filePath)
+            let copy = extracted.appendingPathComponent(copyPath)
+            XCTAssertEqual(try Data(contentsOf: file), payload)
+            XCTAssertEqual(try Data(contentsOf: copy), payload)
+            XCTAssertNotEqual(try ZipEditTestSupport.info(file).st_ino, try ZipEditTestSupport.info(copy).st_ino)
+            XCTAssertEqual(try ZipEditTestSupport.info(file).st_mode & 0o777, 0o640)
+            XCTAssertEqual(try ZipEditTestSupport.info(extracted.appendingPathComponent("tree/nested")).st_mode & 0o777, 0o751)
+            XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("tree/nested/empty")), Data())
         }
     }
 
