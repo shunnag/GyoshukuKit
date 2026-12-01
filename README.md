@@ -107,10 +107,10 @@ func compressFile(sourceURL: URL, compressedURL: URL) throws {
 | tar | ○ | `TarUpdater` | — | 無圧縮 |
 | tar.gz / tar.bz2 / tar.xz | ○ | `CompressedTarUpdater`（変更区間を再圧縮） | — | gzip / BZip2 / XZ |
 | tar.zst / tar.lzma / tar.lz / tar.lz4 / tar.br / tar.lzfse / tar.Z | ○ | `ArchiveRewriter`（全体再構築） | — | Zstandard / LZMA_Alone / lzip / LZ4 / Brotli / LZFSE / compress |
-| Apple Archive（.aar / .yaa） | 新規作成のみ | 不可 | — | AppleArchive.framework の並列 LZFSE（pbze） |
+| Apple Archive（.aar / .yaa） | 新規作成・他形式からの変換 | 不可 | — | AppleArchive.framework の並列 LZFSE（pbze） |
 | LHA | ○ | `LHAUpdater` | — | LH5 / LH6 / LH7 / Stored |
 
-既存の Apple Archive には拡張属性や hard link の情報を持つものがあり、再構築時にこれらを保持できないため編集を拒否します。
+既存の Apple Archive は、再構築時に拡張属性や hard link の関係を保持できないため、編集・形式変換の入力に指定するとエラーになります。
 
 ZIP の既定は互換性を重視した Deflate です。BZip2 / LZMA / Zstandard / XZ / PPMd は macOS Archive Utility / ditto / unzip では展開できません。KaitoKit や 7-Zip などの対応 reader が必要です。
 方式 ID、レベル、名前・日時・メタデータの制限は[形式リファレンス](Documentation/formats.md)を参照してください。
@@ -159,7 +159,7 @@ writer / updater は開始時に一度解決し、codec・項目サイズ・メ�
 
 ## English
 
-GyoshukuKit is a pure-Swift archive writer for ZIP, 7z, tar variants, LHA and Apple Archive, with ZIP / 7z encryption and single-file compression. It depends on KaitoKit for reading. Apple Archive supports creation only. Existing tar.lzfse archives can be edited through a full rewrite.
+GyoshukuKit is a pure-Swift archive writer for ZIP, 7z, tar variants, LHA and Apple Archive, with ZIP / 7z encryption and single-file compression. It depends on KaitoKit for reading. You can create Apple Archives or convert other supported formats to .aar. Editing or converting an existing Apple Archive is refused to protect its metadata. Existing tar.lzfse archives can be edited through a full rewrite.
 
 Requirements: macOS 26+ on Apple Silicon at runtime; Xcode 27 / Swift 6.4+ to build. Xcode 26 / Swift 6.3 release builds are unsupported; the manifest does not enforce this requirement.
 KaitoKit 0.24.x (>= 0.24.0, < 0.25.0) is resolved automatically as a dependency.

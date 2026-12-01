@@ -20,10 +20,8 @@ final class AppleArchiveAndLZFSETests: XCTestCase {
             guard case let RewriterError.unsupportedFormat(reason) = error else {
                 return XCTFail("予期しない編集エラー: \(error)")
             }
-            XCTAssertTrue(reason.contains("Apple Archive") && reason.contains("新規作成"), reason)
+            XCTAssertTrue(reason.contains("Apple Archive") && reason.contains("入力"), reason)
         }
-        XCTAssertThrowsError(try ArchiveRewriter.probe(entries: reader.entries, format: .appleArchive), "", checkError)
-        XCTAssertThrowsError(try ArchiveRewriter.probe(entries: [], format: .appleArchive), "", checkError)
         XCTAssertThrowsError(try ArchiveRewriter.probe(reader: reader, format: .appleArchive), "", checkError)
         XCTAssertThrowsError(try ArchiveRewriter.open(url: archive, format: .appleArchive), "", checkError)
         XCTAssertThrowsError(try ArchiveRewriter.open(url: archive, output: output, format: .appleArchive), "", checkError)
@@ -31,11 +29,58 @@ final class AppleArchiveAndLZFSETests: XCTestCase {
         // 入力が Apple Archive なら別形式への置換も、圧縮 tar updater からの再構築への誘導も拒否する。
         XCTAssertThrowsError(try ArchiveRewriter.probe(reader: reader, format: .tar), "", checkError)
         XCTAssertThrowsError(try ArchiveRewriter.open(url: archive, format: .tar), "", checkError)
+        // entry を索引化すると上限を超える入力でも、先に形式の拒否理由を返す。
+        let limits = WriterOptions(editingReadLimits: ReadLimits(maxEntrySize: 1))
+        XCTAssertThrowsError(try ArchiveRewriter.open(url: archive, output: directory.appendingPathComponent("new.tar"),
+                                                      format: .tar, options: limits), "", checkError)
         XCTAssertNil(CompressedTarUpdater.assess(reader: reader))
         XCTAssertThrowsError(try CompressedTarUpdater.open(reader: ArchiveReader.open(url: archive),
                                                            output: output, format: .tarLZFSE), "", checkError)
         XCTAssertEqual(try Data(contentsOf: archive), original)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), originalNames.sorted())
+    }
+
+    func testConvertZIPAndTarToNewAppleArchives() throws {
+        try ArchiveRewriter.probe(entries: [], format: .appleArchive)
+        let payload = Data([0x23, 0x21, 0x0A, 0x00, 0xFF])
+        for format in [GyoshukuKit.ArchiveFormat.zip, .tar] {
+            let dir = try TestSupport.directory("to-apple-archive-\(format)")
+            let source = dir.appendingPathComponent("source." + format.testFileExtension)
+            let link = dir.appendingPathComponent("alias")
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "tool")
+            let writer = try ArchiveWriter.create(url: source, format: format)
+            try writer.add(data: payload, as: "tool", permissions: 0o751)
+            try writer.add(contentsOf: link, as: "alias")
+            try writer.finish()
+            let original = try Data(contentsOf: source)
+
+            let input = try ArchiveReader.open(url: source, options: TestSupport.editingReaderOptions)
+            try ArchiveRewriter.probe(entries: input.entries, format: .appleArchive)
+            try ArchiveRewriter.probe(reader: input, format: .appleArchive)
+            let output = dir.appendingPathComponent("converted.aar")
+            let rewriter = try ArchiveRewriter.open(url: source, output: output, format: .appleArchive)
+            try rewriter.commit()
+            XCTAssertEqual(try Data(contentsOf: source), original)
+
+            let reader = try ArchiveReader.open(url: output)
+            XCTAssertEqual(reader.format, .appleArchive)
+            XCTAssertEqual(reader.entries.map(\.name), ["tool", "alias"])
+            let file = try XCTUnwrap(reader.entries.first { $0.name == "tool" })
+            let alias = try XCTUnwrap(reader.entries.first { $0.name == "alias" })
+            XCTAssertEqual(try reader.read(file), payload)
+            XCTAssertEqual(file.posixPermissions, 0o751)
+            XCTAssertEqual(alias.kind, .symlink)
+            XCTAssertEqual(alias.formatSpecific["linkPath"], "tool")
+
+            let extracted = dir.appendingPathComponent("extracted")
+            try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+            try ReferenceTool.run("/usr/bin/aa", ["extract", "-i", output.path, "-d", extracted.path], in: dir, log: "extract")
+            let tool = extracted.appendingPathComponent("tool")
+            XCTAssertEqual(try Data(contentsOf: tool), payload)
+            let attributes = try FileManager.default.attributesOfItem(atPath: tool.path)
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o751)
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: extracted.appendingPathComponent("alias").path), "tool")
+        }
     }
 
     func testAppleArchiveRoundTripAndOfficialAACLIExtraction() throws {

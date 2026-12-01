@@ -73,6 +73,8 @@ final class ArchiveRewriterProbeTests: XCTestCase {
         let other = [entry(0, name: "device", kind: .other)]
         XCTAssertEqual(outcome { try ArchiveRewriter.probe(entries: other, format: .zip) },
                        "unrepresentable(device): この entry 種別は書き込めません")
+        XCTAssertEqual(outcome { try ArchiveRewriter.probe(entries: other, format: .appleArchive) },
+                       "unrepresentable(device): この entry 種別は書き込めません")
         let danglingHardLink = [entry(0, name: "copy", kind: .hardlink, extra: ["hardLinkTargetIndex": "5"])]
         XCTAssertEqual(outcome { try ArchiveRewriter.probe(entries: danglingHardLink, format: .tar) },
                        "unrepresentable(copy): hard link の参照先が欠けているか、先行する通常ファイルではありません")

@@ -2618,6 +2618,6 @@ scalar 経路を維持する。圧縮結果は逐次 libbz2 と全 byte を照�
 
 `AppleArchiveWriter` は AppleArchive.framework の `ArchiveStream.encodeStream` で header と本文を書き、`ArchiveByteStream.compressionStream(using: .lzfse, …)` で pbze に包む。両 stream に `WriterOptions` が解決した並列数を渡す。通常ファイルの DAT は 256 KiB ずつ送り、ディレクトリと symlink は header だけで表す。
 
-記録する欄は種別 TYP、POSIX パス PAT、symlink の LNK、権限 MOD、秒単位の更新日時 MTM、通常ファイルの DAT と、指定時の UID / GID。`aa archive` が付ける FLG・CTM・XAT・HLC などを復元できないため、`ArchiveRepresentability` は entry を調べる前に Apple Archive の再構築を拒否する。空の一覧にも同じ規則を適用する。
+記録する欄は種別 TYP、POSIX パス PAT、symlink の LNK、権限 MOD、秒単位の更新日時 MTM、通常ファイルの DAT と、指定時の UID / GID。`aa archive` が付ける FLG・CTM・XAT・HLC などを復元できないため、`ArchiveRewriter.open` は入力が Apple Archive なら reader の索引を作る前に拒否する。`probe(reader:format:)` も同じ入力形式の制限を適用する。新規作成や他形式からの変換では、`probe(entries:format: .appleArchive)` で出力する名前・種別を検査できる。空の一覧も受理する。
 
 単独 .lzfse と tar.lzfse は `LZFSEStreamEncoder` が Apple Compression の `COMPRESSION_LZFSE` で逐次符号化する。tar.lzfse の編集は `ArchiveRewriter` が tar の member を運び、stream 全体を再圧縮する。

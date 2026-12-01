@@ -157,7 +157,7 @@ methodの対応と検査・抽出コマンドは [Lhasa 利用者文書](https:/
 
 `ArchiveWriter.create(url:format:options:)` に `.appleArchive` を指定すると、AppleArchive.framework の並列 LZFSE（pbze）で .aar / .yaa を作成します。通常ファイル・ディレクトリ・symlink に対応し、権限と秒単位の更新日時を記録します。UID / GID はディスク入力の `preserveOwnerIDs` が true の場合、または `ownerIDs` を明示した場合に書き込みます。ディスク上の hard link は各パスに通常ファイルとして格納します。
 
-既存書庫のファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）は再現できません。原本を保護するため、GyoshukuKit が作った書庫を含め、Apple Archive の再構築は `RewriterError.unsupportedFormat(reason:)` で拒否します。
+`ArchiveRewriter` は ZIP や tar などの対応形式から新しい Apple Archive へ変換できます。既存の Apple Archive は、ファイルフラグ（FLG）、作成日時（CTM）、拡張属性（XAT）、ACL、hard link の関係（HLC）を再現できないため、編集・形式変換の入力に指定すると `RewriterError.unsupportedFormat(reason:)` を返します。GyoshukuKit が作成した Apple Archive にもこの制限が適用されます。
 
 ## 圧縮 tar
 
