@@ -19,13 +19,6 @@ on:
       - 'Tests/README.md'
       - 'Tests/GyoshukuKitTests/README.md'
   pull_request:
-    paths-ignore:
-      - 'Documentation/**'
-      - 'README.md'
-      - 'CHANGELOG.md'
-      - 'LICENSE'
-      - 'Tests/README.md'
-      - 'Tests/GyoshukuKitTests/README.md'
   workflow_dispatch:
   schedule:
     - cron: '17 18 * * *'
@@ -48,15 +41,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      full: ${{ steps.lookup.outputs.full }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+      full: ${{ steps.paths.outputs.docs_only == 'true' && 'false' || steps.lookup.outputs.full }}
       tree: ${{ steps.lookup.outputs.tree }}
       kaitokit_tags: ${{ steps.lookup.outputs.kaitokit_tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
+          fetch-depth: 2
+      - name: Classify the merged PR changes
+        if: github.event_name == 'pull_request'
+        id: paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          git diff --no-renames --name-only -z HEAD^1 HEAD -- > "$RUNNER_TEMP/pr-paths"
+          docs=true
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              Documentation/*|README.md|CHANGELOG.md|LICENSE|Tests/README.md|Tests/GyoshukuKitTests/README.md) ;;
+              *) docs=false; break ;;
+            esac
+          done < "$RUNNER_TEMP/pr-paths"
+          echo "docs_only=$docs" >> "$GITHUB_OUTPUT"
       - name: Look up a fully tested PR tree
         id: lookup
+        if: steps.paths.outputs.docs_only != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -728,3 +740,22 @@ jobs:
           path: tested-tree.txt
           if-no-files-found: error
           retention-days: 30
+
+  required-pr:
+    name: Required CI
+    if: always() && github.event_name == 'pull_request'
+    needs: [gate, shard-coverage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify the PR outcome
+        env:
+          PLAN_RESULT: ${{ needs.gate.result }}
+          DOCS_ONLY: ${{ needs.gate.outputs.docs_only }}
+          SUITE_RESULT: ${{ needs.shard-coverage.result }}
+        run: |
+          test "$PLAN_RESULT" = success
+          case "$DOCS_ONLY:$SUITE_RESULT" in
+            true:skipped|false:success) exit 0 ;;
+            *) echo "Unexpected PR result ($DOCS_ONLY, $SUITE_RESULT)" >&2; exit 1 ;;
+          esac
