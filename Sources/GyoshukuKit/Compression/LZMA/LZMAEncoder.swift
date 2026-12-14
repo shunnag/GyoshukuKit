@@ -70,7 +70,7 @@ final class LZMAEncoder {
         // 出力 buffer を drain しながら終端付近を処理する。
         while engine.cursor < engine.end {
             try Task.checkCancellation()
-            try engine.process(limit: min(engine.end, engine.cursor + 65536), reserve: 0)
+            try engine.process(limit: min(engine.end, engine.cursor + 65536), reserve: 0, fixedLimit: true)
             if let error = engine.rc.error { throw error }
             output.append(engine.rc.take())
         }
@@ -253,14 +253,19 @@ struct LZMAEncodingEngine {
     }
     @inline(__always) mutating func readMatches(limit: Int) {
         if let finderPipeline {
-            matchCount = finderPipeline.matches(at: finderCursor, into: matches)
             // 短いhash候補とniceLen以降の延長は表を変更しない。skip位置には不要なので読取時だけ確定する。
-            if finder.tree {
-                matchCount = finder.finalizeTreeMatches(UnsafePointer(window + finderCursor), available: limit - finderCursor,
-                    result: matches, count: matchCount)
-            } else if matchCount > 0 {
-                finder.extend(UnsafePointer(window + finderCursor), available: limit - finderCursor,
-                    result: matches, count: matchCount)
+            if finderPipeline.splitChain {
+                matchCount = finder.matches(UnsafePointer(window + finderCursor), available: limit - finderCursor,
+                    into: matches, heads: finderPipeline.chainHeads(at: finderCursor))
+            } else {
+                matchCount = finderPipeline.matches(at: finderCursor, into: matches)
+                if finder.tree && matchCount >= 2 {
+                    matchCount = finder.finalizeTreeMatches(UnsafePointer(window + finderCursor), available: limit - finderCursor,
+                        result: matches, count: matchCount)
+                } else if matchCount > 0 {
+                    finder.extend(UnsafePointer(window + finderCursor), available: limit - finderCursor,
+                        result: matches, count: matchCount)
+                }
             }
         }
         else if cachedMatchCount >= 0 {
@@ -276,12 +281,16 @@ struct LZMAEncodingEngine {
     }
     @inline(__always) mutating func skip(to target: Int, limit: Int) {
         if let finderPipeline {
-            finderPipeline.skip(from: finderCursor, to: target)
+            finderPipeline.skip(from: finderCursor, to: target, limit: limit, finder: &finder)
             finderCursor = max(finderCursor, target)
             return
         }
         while finderCursor < target {
             if cachedMatchCount >= 0 { cachedMatchCount = -1; finderCursor &+= 1; continue }
+            if target - finderCursor >= 8, window[finderCursor] == window[finderCursor + 1] {
+                let steps = finder.advanceRun(UnsafePointer(window + finderCursor), available: limit - finderCursor, count: target - finderCursor)
+                if steps > 0 { finderCursor += steps; continue }
+            }
             if finderCursor &+ 1 < target, finder.treeMatchesPair(UnsafePointer(window + finderCursor), available: limit - finderCursor,
                     into: matches, second: matches, record: false, extendMatches: false, recordShortMatches: false) != nil {
                 finderCursor &+= 2
@@ -291,9 +300,9 @@ struct LZMAEncodingEngine {
             finderCursor &+= 1
         }
     }
-    mutating func process(limit: Int, reserve: Int, packedLimit: Int = .max) throws {
+    mutating func process(limit: Int, reserve: Int, packedLimit: Int = .max, fixedLimit: Bool = false) throws {
         guard cursor < limit && (actionIndex < actionCount || pendingMatches || limit - cursor > reserve) else { return }
-        finderPipeline?.begin(limit: limit)
+        finderPipeline?.begin(limit: limit, fixedLimit: fixedLimit)
         defer { finderPipeline?.pause() }
         var cancellationPosition = cursor
         while cursor < limit && (actionIndex < actionCount || pendingMatches || limit - cursor > reserve) {

@@ -2,20 +2,20 @@ import Foundation
 
 /// 通常ファイル一つを包む stream 形式。拡張子は呼出側が決める。
 public enum SingleStreamFormat: Sendable, CaseIterable {
-    /// 時刻0、OS=Unix、ファイル名なし。1 MiB の deflate block を並列化する。
+    /// 時刻0、OS=Unix、ファイル名なし。1 MiB（速さ優先で128 KiB）の deflate block を並列化する。
     case gzip
     /// bzip2Level と入力サイズだけで片幅を決め、blockを並列圧縮して単一streamへ繋ぐ。
     case bzip2
     /// 単一 XZ stream。lzmaLevel の nil は Apple、指定時は自前 LZMA2。prefersSpeed は既知ファイルサイズで片を縮める。
     case xz
-    /// content checksum 付き独立 frame を max(4 MiB, level の window) で並列化する。zstdLevel は1...19、既定3。
+    /// content checksum 付き独立 frame は通常 max(4 MiB, level の window)、速さ優先は256または512 KiB。zstdLevel は1...19、既定3。
     case zstd
     /// 未知サイズ header と EOS を持つ逐次 LZMA_Alone。lzmaLevel の nil は6。
     case lzma
     /// lzip version 1。最大 max(16 MiB, 3 × 辞書) の独立 member を並列化する。nil は level 6。
     /// prefersSpeed は既知ファイルサイズでmemberを縮め、最低 max(2 MiB, 辞書) にする。
     case lzip
-    /// content checksum 付き単一 frame。4 MiB の独立 block を並列化する。レベルは一つ。
+    /// content checksum 付き単一 frame。4 MiB の独立 block を速さ優先では入力サイズに応じて縮める。レベルは一つ。
     case lz4
     /// Apple の固定 level 2 による逐次単一 stream。
     case brotli

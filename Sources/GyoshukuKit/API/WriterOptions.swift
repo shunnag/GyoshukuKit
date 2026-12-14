@@ -153,11 +153,12 @@ public struct WriterOptions: Sendable {
     /// 自前 LZMA の探索量を増やす。既定は false。tar.lzma / tar.lz / 単独 LZMA・lzip は nil でも使う。
     /// 他の形式は lzmaLevel を指定したときだけ使う。
     public var lzmaExtreme: Bool
-    /// 速さ優先。既知サイズの XZ / LZMA2・lzip を小片に分け、7z solid の既定上限を16 MiBにする。
+    /// 速さ優先。既知サイズの XZ / LZMA2・lzip・単独 LZ4 を小片に分け、7z solid の既定上限を16 MiBにする。
     /// 既定 false は従来の圧縮率と byte を保つ。片境界は並列数・CPU・電力・メモリに依存しない。
-    /// ZIP Zstandard の大項目は max(4 MiB, window) の独立 frame を連結する。
-    /// 総サイズが作成時に不明な tar.xz / tar.lz は従来の片幅を使う。
+    /// Zstandard はレベル1...5で256 KiB、それ以外で512 KiBを上限に独立 frame を連結する（ZIP の逐次 fallback を除く）。
+    /// 並列 Deflate と LZFSE は128 KiB。総サイズ不明の tar.xz / tar.lz / tar.lz4 は従来幅を使う。
     public var prefersSpeed: Bool
+    var deflatePieceSize: Int { prefersSpeed ? 128 << 10 : DeflateBlock.size }
     /// 自前 LZMA / Zstandard、ZIP / 7z BZip2の圧縮作業メモリ上限（byte）。nil は物理メモリの50%。
     /// 物理メモリの50%との小さい方で並列数を抑える。LZMA / Zstandardは一つも入らなければ invalidOption("memoryLimit")。
     /// 辞書を上限に合わせて縮小しない。Appleの既存block経路と上記以外のcodecには適用しない。
@@ -183,7 +184,7 @@ public struct WriterOptions: Sendable {
     public var encryptsSevenZipHeaders: Bool
     /// ZIP / 圧縮 tar / 7z / LHA / Apple Archive の圧縮並列数（compressionThreadsRange: 1...1024）。
     /// tar.zst / 単独 Zstandard は max(4 MiB, level の window) の独立 frame を同じ並列数で処理する。
-    /// 単独 gzip / bzip2 / XZ / lzip / LZ4 も同じ設定。LZMA_Alone / Brotli / LZFSE（単独・tar）/ compress は逐次。
+    /// 単独 gzip / bzip2 / XZ / lzip / LZ4 も同じ設定。LZFSE（単独・tar）は速さ優先のみ。LZMA_Alone / Brotli / compress は逐次。
     /// ZIP LZMA・XZ・Zstandard・PPMd と非solid 7z LZMA・PPMd は16 MiB以下の項目を並列化する。
     /// ZIP / 7z BZip2は約5 block分以下を項目間、それより大きい項目内はblockを並列化し単一streamへspliceする。
     /// 要求4以上の一括追加は、対応する単一streamの最長ファイル一件を先行符号化し、元の順に出力する。
@@ -429,7 +430,8 @@ public struct WriterOptions: Sendable {
                 return max((maximumThreads + 1) * piece, EntryCompressionConfiguration(options: self, physicalMemory: physicalMemory).maximumPendingInputBytes)
             }
         case .tar: return 0
-        case .tarLZMA, .tarBrotli, .tarLZFSE, .tarCompress, .appleArchive: return 0
+        case .tarLZFSE: return prefersSpeed ? threads * UInt64(ParallelLZFSECompressor.blockSize) : 0
+        case .tarLZMA, .tarBrotli, .tarCompress, .appleArchive: return 0
         case .tarZstd:
             let configuration = try? ZstdWriterConfiguration(options: self)
             return UInt64(max(1, min(Self.compressionThreadsRange.upperBound, configuration?.threads ?? 1))) * UInt64(configuration?.chunkSize ?? (4 << 20))
@@ -440,7 +442,7 @@ public struct WriterOptions: Sendable {
             let smaller = prefersSpeed ? try? LZMAWriterConfiguration.singleStream(options: self, lzip: true, size: 1) : nil
             let maximumThreads = max(resolved, UInt64(max(1, min(Self.compressionThreadsRange.upperBound, smaller?.threads ?? 1))))
             return maximumThreads * UInt64(configuration?.pieceSize ?? (16 << 20))
-        case .tarGzip: return (threads + 1) * UInt64(DeflateBlock.size)
+        case .tarGzip: return (threads + 1) * UInt64(deflatePieceSize)
         case .tarBzip2: return (threads + 1) * UInt64(ParallelBzip2Compressor.chunkSize(level: max(1, min(9, bzip2Level))))
         case .tarXZ:
             // 未出力は通常枠 t 個、合計 2t + 1 個以下。member の終了時の組立中は packing 以下。
@@ -464,7 +466,7 @@ public struct WriterOptions: Sendable {
             }
             switch sevenZipMethod {
             case .lzma2: return lzmaThreads * piece
-            case .deflate: return threads * UInt64(DeflateBlock.size)
+            case .deflate: return threads * UInt64(deflatePieceSize)
             case .bzip2:
                 let inner = ParallelBzip2StreamEncoder.resolvedThreads(options: self, physicalMemory: physicalMemory)
                 let chunks = UInt64(inner + 1) * UInt64(ParallelBzip2StreamEncoder.inputCap)

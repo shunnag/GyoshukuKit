@@ -75,6 +75,56 @@ final class LZMAPairedFinderTests: XCTestCase {
         }
     }
 
+    func testRepeatedByteAdvancesMatchSequentialTablesAndPipelineCandidates() throws {
+        let dictionary = 4096
+        var input = TestCorpus.random(319)
+        for byte in [UInt8(0), 255, 41] {
+            input += Data(repeating: byte, count: 5103) + TestCorpus.random(257)
+        }
+        let expected = try lzmaAllocate(LZMAMatch.self, count: 274)
+        let actual = try lzmaAllocate(LZMAMatch.self, count: 274)
+        defer { free(expected); free(actual) }
+        for niceLength in [5, 16, 32, 64, 192, 273] {
+            var properties = LZMAEncoderProperties.preset(6)
+            properties.niceLen = niceLength
+            var baseline = try LZMAMatchFinder(properties: properties, dictionary: dictionary)
+            var batched = try LZMAMatchFinder(properties: properties, dictionary: dictionary)
+            defer { baseline.release(); batched.release() }
+            baseline.position = UInt32.max - 65536 - 6700
+            batched.position = baseline.position
+            var accelerated = 0
+            input.withUnsafeBytes { bytes in
+                let data = bytes.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                var offset = 0
+                while offset < input.count {
+                    let available = input.count - offset
+                    let steps = offset == 0 ? 0 : batched.advanceRun(data + offset, available: available, count: min(available, 273))
+                    if steps > 0 {
+                        accelerated += steps
+                        actual[0] = LZMAMatch(length: 0, distance: 1)
+                        actual[1] = LZMAMatch(length: 0, distance: 1)
+                        actual[2] = LZMAMatch(length: niceLength, distance: 1)
+                    }
+                    for _ in 0..<max(1, steps) {
+                        let expectedCount = baseline.matches(data + offset, available: input.count - offset, into: expected,
+                                                            extendMatches: false, recordShortMatches: false)
+                        let actualCount = steps > 0 ? 3 : batched.matches(data + offset, available: input.count - offset, into: actual,
+                                                                        extendMatches: false, recordShortMatches: false)
+                        assertSame(expected, expectedCount, actual, actualCount, "niceLen=\(niceLength) offset=\(offset)")
+                        offset += 1
+                    }
+                    XCTAssertEqual(baseline.position, batched.position)
+                    XCTAssertEqual(baseline.cyclic, batched.cyclic)
+                    if steps > 0 {
+                        XCTAssertEqual(memcmp(baseline.hash, batched.hash, baseline.hashCount * 4), 0)
+                        XCTAssertEqual(memcmp(baseline.son, batched.son, baseline.cyclicSize * 8), 0)
+                    }
+                }
+            }
+            XCTAssertGreaterThan(accelerated, 12000)
+        }
+    }
+
     func testHashChainPresetsNeverPair() throws {
         let input = LZMAEncoderCorpus.text(size: 4096)
         let a = try lzmaAllocate(LZMAMatch.self, count: 274)

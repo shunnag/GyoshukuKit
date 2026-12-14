@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-15
+
+- 7z・tar の bzip2 圧縮で中規模の入力も並列化し、XZ・lzip などで使う LZMA の一致探索を改善した。LZW、LHA、PPMd、Zstandard の圧縮処理も見直した。
+- `WriterOptions.prefersSpeed` が有効な場合、LZFSE の並列圧縮と、Deflate・LZ4・Zstandard の入力分割を利用する。速度と引き換えに出力が大きくなる場合がある。既定値は引き続き `false`。
+- SwiftPM の依存先を KaitoKit 0.26.x に更新した。利用側でも KaitoKit を指定している場合は 0.26.0 以上、0.27.0 未満に合わせる。
+
 ## [0.20.0] - 2026-12-02
 
 - Apple Archive（.aar / .yaa）の新規作成と、ZIP や tar など他形式から Apple Archive への変換に対応した。AppleArchive.framework で並列 LZFSE（pbze）に圧縮する。名前には tar と同じ POSIX パス規則を使う。

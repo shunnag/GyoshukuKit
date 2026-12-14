@@ -12,6 +12,7 @@ final class LZWStreamEncoder {
     // key = (prefix code << 8) | suffix byte。占有率は1/2未満の線形探索表。
     // 下位32 bitに key、上位16 bitに code を詰める。code >= 257 なのでゼロを空き欄にできる。
     private var dictionary: UnsafeMutablePointer<UInt64>?
+    private var pairs: UnsafeMutablePointer<UInt16>?
     private let tableCount: Int
     private let tableMask: Int
     private let hashShift: Int
@@ -21,7 +22,8 @@ final class LZWStreamEncoder {
     private var groupLow: UInt64 = 0
     private var groupHigh: UInt64 = 0
     private var groupBits = 0
-    private var output = Data()
+    private var output = [UInt8](repeating: 0, count: IOChunk.size + 15)
+    private var outputUsed = 0
     private var inputCount: UInt64 = 0
     private var outputCount: UInt64 = 3
     private var checkpoint: UInt64 = 10_000
@@ -41,12 +43,17 @@ final class LZWStreamEncoder {
         let table = UnsafeMutablePointer<UInt64>.allocate(capacity: tableCount)
         table.initialize(repeating: 0, count: tableCount)
         dictionary = table
-        output.reserveCapacity(IOChunk.size)
+        let literals = UnsafeMutablePointer<UInt16>.allocate(capacity: 65536)
+        literals.initialize(repeating: 0, count: 65536)
+        pairs = literals
     }
 
     deinit { releaseDictionary() }
 
     private func releaseDictionary() {
+        pairs?.deinitialize(count: 65536)
+        pairs?.deallocate()
+        pairs = nil
         dictionary?.deinitialize(count: tableCount)
         dictionary?.deallocate()
         dictionary = nil
@@ -64,30 +71,46 @@ final class LZWStreamEncoder {
             // chunk 全体で一度だけ溢れを検査し、内側では入力数と prefix をレジスタへ置く。
             let endCount = try checkedAdd(inputCount, UInt64(input.count))
             var inputCount = self.inputCount, prefix = self.prefix ?? -1, nextCode = self.nextCode
-            let dictionary = self.dictionary!, tableMask = self.tableMask, hashShift = self.hashShift
+            let dictionary = self.dictionary!, pairs = self.pairs!, tableMask = self.tableMask, hashShift = self.hashShift
             try input.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
                 guard let base = bytes.baseAddress else { return }
                 let source = base.assumingMemoryBound(to: UInt8.self)
-                for offset in 0..<bytes.count {
-                    if offset & 0x3FFF == 0 { try Task.checkCancellation() }
+                var offset = 0
+                var phraseStart: Int? = prefix < 0 ? 0 : nil
+                var checkAt = 0
+                while offset < bytes.count {
+                    if offset == checkAt {
+                        try Task.checkCancellation()
+                        checkAt = offset + min(16_384, bytes.count - offset)
+                    }
                     inputCount &+= 1
-                    let byte = source[offset]
+                    let index = offset
+                    let byte = source[index]
+                    offset += 1
                     guard prefix >= 0 else { prefix = Int(byte); continue }
                     let key = UInt32(prefix) << 8 | UInt32(byte)
-                    var slot = Int((key &* 0x9E37_79B1) >> hashShift)
-                    var entry = dictionary[slot]
-                    while entry != 0, UInt32(truncatingIfNeeded: entry) != key {
-                        slot = (slot + 1) & tableMask
-                        entry = dictionary[slot]
-                    }
-                    if entry != 0 {
-                        prefix = Int(entry >> 48)
-                        continue
+                    if prefix < 256 {
+                        let found = pairs[Int(key)]
+                        if found != 0 {
+                            prefix = Int(found)
+                            continue
+                        }
+                        if nextCode < dictionaryLimit { pairs[Int(key)] = UInt16(nextCode) }
+                    } else {
+                        var slot = Int((key &* 0x9E37_79B1) >> hashShift)
+                        var entry = dictionary[slot]
+                        while entry != 0, UInt32(truncatingIfNeeded: entry) != key {
+                            slot = (slot + 1) & tableMask
+                            entry = dictionary[slot]
+                        }
+                        if entry != 0 {
+                            prefix = Int(entry >> 48)
+                            continue
+                        }
+                        if nextCode < dictionaryLimit { dictionary[slot] = UInt64(nextCode) << 48 | UInt64(key) }
                     }
                     try put(prefix, nextCode: nextCode, emit: emit)
-                    prefix = Int(byte)
                     if nextCode < dictionaryLimit {
-                        dictionary[slot] = UInt64(nextCode) << 48 | UInt64(key)
                         nextCode += 1
                     } else if inputCount >= checkpoint {
                         // 満杯の辞書だけを定期評価する。累積圧縮率が悪化したら block を再学習する。
@@ -97,11 +120,23 @@ final class LZWStreamEncoder {
                         if ratio < bestRatio {
                             try clear(nextCode: nextCode, emit: emit)
                             dictionary.update(repeating: 0, count: tableCount)
+                            pairs.update(repeating: 0, count: 65536)
                             nextCode = 257
                         } else {
                             bestRatio = ratio
                         }
                     }
+                    let start = phraseStart
+                    phraseStart = index
+                    if let start, nextCode > 257 {
+                        let length = index - start
+                        if length >= 16, length <= checkAt - index, memcmp(source + start, source + index, length) == 0 {
+                            offset = index + length
+                            inputCount &+= UInt64(length - 1)
+                            continue
+                        }
+                    }
+                    prefix = Int(byte)
                 }
             }
             assert(inputCount == endCount)
@@ -111,14 +146,15 @@ final class LZWStreamEncoder {
             if finish {
                 if prefix >= 0 { try put(prefix, nextCode: nextCode, emit: emit) }
                 try flushGroup(padded: false, emit: emit)
-                if !output.isEmpty { try emit(output); output = Data() }
+                if outputUsed > 0 { try emit(Data(output.prefix(outputUsed))) }
+                output = []
                 releaseDictionary()
                 self.prefix = nil
                 finished = true
             }
         } catch {
             releaseDictionary()
-            output = Data()
+            output = []
             finished = true
             throw error
         }
@@ -156,16 +192,18 @@ final class LZWStreamEncoder {
         guard groupBits > 0 else { return }
         // 幅変更と CLEAR は width byte（8 code 分）、EOF だけは byte 境界まで。
         let count = padded ? width : (groupBits + 7) / 8
-        withUnsafeBytes(of: (groupLow.littleEndian, groupHigh.littleEndian)) { group in
-            output.append(group.baseAddress!.assumingMemoryBound(to: UInt8.self), count: count)
+        output.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: groupLow.littleEndian, toByteOffset: outputUsed, as: UInt64.self)
+            bytes.storeBytes(of: groupHigh.littleEndian, toByteOffset: outputUsed + 8, as: UInt64.self)
         }
+        outputUsed += count
         outputCount = try checkedAdd(outputCount, UInt64(count))
         groupLow = 0
         groupHigh = 0
         groupBits = 0
-        if output.count >= IOChunk.size {
-            try emit(output)
-            output.removeAll(keepingCapacity: true)
+        if outputUsed >= IOChunk.size {
+            try emit(Data(output.prefix(outputUsed)))
+            outputUsed = 0
         }
     }
 }

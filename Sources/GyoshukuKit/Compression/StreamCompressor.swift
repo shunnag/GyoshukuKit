@@ -5,19 +5,23 @@ enum StreamCompressor {
     static func make(format: ArchiveFormat, options: WriterOptions, size: UInt64? = nil) throws -> any TarCompressor {
         switch format {
         case .tarGzip:
-            return try GzipCompressor(level: options.deflateLevel, threads: options.resolvedCompressionThreads)
+            return try GzipCompressor(level: options.deflateLevel, threads: options.resolvedCompressionThreads,
+                                      blockSize: options.deflatePieceSize)
         case .tarBzip2:
             return try ParallelBzip2Compressor(level: options.bzip2Level, threads: options.resolvedCompressionThreads)
         case .tarXZ:
             let configuration = try LZMAWriterConfiguration(options: options, size: size)
             return try ParallelXZCompressor(threads: configuration.threads, chunkSize: configuration.pieceSize,
-                allowsLightChunks: configuration.properties == nil, encoder: configuration.encoder)
+                allowsLightChunks: configuration.properties == nil, assistance: configuration,
+                encoder: configuration.encoder)
         case .tarLZMA: return try LZMAAloneCompressor(options: options)
         case .tarZstd: return try ParallelZstdCompressor(options: options)
         case .tarLzip: return try ParallelLzipCompressor(options: options, size: size)
-        case .tarLZ4: return try LZ4TarCompressor(threads: options.resolvedCompressionThreads)
+        case .tarLZ4: return try LZ4TarCompressor(threads: options.resolvedCompressionThreads, speedSize: options.prefersSpeed ? size : nil)
         case .tarBrotli: return try SequentialStreamCompressor(brotli: BrotliStreamEncoder())
-        case .tarLZFSE: return try SequentialStreamCompressor(lzfse: LZFSEStreamEncoder())
+        case .tarLZFSE:
+            if options.prefersSpeed { return try ParallelLZFSECompressor(threads: options.resolvedCompressionThreads) }
+            return try SequentialStreamCompressor(lzfse: LZFSEStreamEncoder())
         case .tarCompress: return try SequentialStreamCompressor(compress: LZWStreamEncoder(maxbits: 16))
         default: throw WriterError.unsupportedOption("format")
         }
@@ -65,7 +69,7 @@ private final class LZMAAloneCompressor: TarCompressor {
 private final class LZ4TarCompressor: TarCompressor {
     private let encoder: LZ4FrameEncoder
     var pendingInputBytes: UInt64 { encoder.pendingInputBytes }
-    init(threads: Int) throws { encoder = try LZ4FrameEncoder(threads: threads) }
+    init(threads: Int, speedSize: UInt64?) throws { encoder = try LZ4FrameEncoder(threads: threads, speedSize: speedSize) }
     func finishAdditions(didEmit: ((UInt64) throws -> Void)?, emit: (Data) throws -> Void) throws {
         try encoder.finishAdditions(didEmit: didEmit, emit: emit)
     }

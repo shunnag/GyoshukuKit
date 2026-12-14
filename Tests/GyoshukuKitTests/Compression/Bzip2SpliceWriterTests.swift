@@ -5,6 +5,72 @@ import XCTest
 @testable import GyoshukuKit
 
 final class Bzip2SpliceWriterTests: XCTestCase {
+    func testSingleBufferedSevenZipUsesIdleCodecsOnlyAtFinish() throws {
+        let root = try TestSupport.directory("bzip2-buffered-7z")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sample = TestCorpus.random(4 * 99_981)
+        for input in [sample, Data(repeating: 65, count: sample.count)] {
+            var expected: Data?
+            for threads in [1, 2, 7] {
+                let url = root.appendingPathComponent(UUID().uuidString)
+                let submissions = Mutex([Int]())
+                try SevenZipWriter.$testingWillSubmit.withValue({ _, _, _, count in
+                    submissions.withLock { $0.append(count) }
+                }) {
+                    let writer = try ArchiveWriter.create(url: url, format: .sevenZip,
+                        options: WriterOptions(sevenZipMethod: .bzip2, bzip2Level: 1,
+                            useCompressionHeuristic: false, compressionThreads: threads))
+                    try writer.add(data: input, as: "payload", modificationDate: TestSupport.date)
+                    let pending = writer.pendingInputBytes
+                    if threads > 1 { XCTAssertEqual(pending, UInt64(input.count)) }
+                    var progress = [UInt64]()
+                    try writer.finishAdditions { update in
+                        XCTAssertEqual(update.totalBytes, pending)
+                        progress.append(update.completedBytes)
+                    }
+                    XCTAssertEqual(progress.first, 0)
+                    XCTAssertEqual(progress.last, pending)
+                    XCTAssertEqual(writer.pendingInputBytes, 0)
+                    try writer.finish()
+                }
+                if threads > 1 {
+                    XCTAssertEqual(submissions.withLock { $0 }, [input == sample ? min(threads, 4) : 1])
+                }
+                let bytes = try Data(contentsOf: url)
+                if let expected { XCTAssertEqual(bytes, expected) } else { expected = bytes }
+                let reader = try ArchiveReader.open(url: url)
+                XCTAssertEqual(try reader.read(reader.entries[0]), input)
+            }
+        }
+    }
+
+    func testTarFirstDrainSplicesWithoutChangingStreamOrProgress() throws {
+        let sample = TestCorpus.random(4 * 99_981)
+        for input in [sample, Data(repeating: 65, count: sample.count)] {
+            let expected = try Bzip2StreamEncoder.encode(input, level: 1)
+            for drain in [false, true] {
+                let calls = Mutex(0)
+                try ParallelBzip2StreamEncoder.$testingEncoder.withValue({ data, level in
+                    calls.withLock { $0 += 1 }
+                    return try Bzip2StreamEncoder.encode(data, level: level)
+                }) {
+                    let compressor = try ParallelBzip2Compressor(level: 1, threads: 4)
+                    var result = Data()
+                    var progress = [UInt64]()
+                    try compressor.write(input, finish: !drain) { result.append($0) }
+                    if drain {
+                        XCTAssertEqual(compressor.pendingInputBytes, UInt64(input.count))
+                        try compressor.finishAdditions(didEmit: { progress.append($0) }) { result.append($0) }
+                        XCTAssertEqual(progress, [UInt64(input.count)])
+                    }
+                    XCTAssertEqual(compressor.pendingInputBytes, 0)
+                    XCTAssertEqual(result, expected)
+                    XCTAssertEqual(calls.withLock { $0 }, input == sample ? 4 : 0)
+                }
+            }
+        }
+    }
+
     func testZIPMultiBlockRoundTripsWithAESAndZipCrypto() throws {
         let root = try TestSupport.directory("bzip2-splice-zip")
         let input = TestCorpus.random(700_013)

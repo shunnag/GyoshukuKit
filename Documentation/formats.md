@@ -68,7 +68,7 @@ LZMA2 と Copy の切替で folder を区切ります。入力順、明示した
 updater の新規追加と rewriter も同じ規則です。updater が再圧縮する既存 solid folder は
 その folder 全体に選択方式を適用します。運ぶ既存 folder の coder と packed byte は保持し、
 AES の設定・変更・解除も再圧縮しません。
-Deflate は最大1 MiBの block を直前の末尾32 KiBの辞書で圧縮し、一つの raw deflate stream に連結します。
+Deflate は最大1 MiB（速さ優先128 KiB）の block を直前の末尾32 KiBの辞書で圧縮し、一つの raw deflate stream に連結します。
 LZMA / PPMd は folder ごとに一つの stream を保ち、複数 folder を並列圧縮します。Copy は filterなしなら同期出力です。
 BZip2 は小 folder を項目間、大 folder は内部 block を並列圧縮して単一 streamへspliceします。
 
@@ -188,21 +188,22 @@ tar の終端は独立した block です。既存書庫の編集では、変更
 
 | 形式 | framing と分割 | レベル |
 |---|---|---|
-| tar.zst | RFC 8878 の checksum 付き独立 frame の連結。member 境界を優先し、最大 `max(4 MiB, level の window)`。大きい header 群・本文を分割し、終端を独立 frame にする | `zstdLevel` 1...19、既定3 |
+| tar.zst | RFC 8878 の checksum 付き独立 frame の連結。member 境界を優先し、通常は最大 `max(4 MiB, level の window)`、速さ優先は256または512 KiB。大きい header 群・本文を分割し、終端を独立 frame にする | `zstdLevel` 1...19、既定3 |
 | tar.lzma | 13 byte の LZMA_Alone header（未知サイズ）と EOS、逐次単一 LZMA1 stream | `lzmaLevel` 0...9、nil は6、extreme 対応 |
 | tar.lz | lzip v1 の独立 member。tar member 境界を優先し、最大 `max(16 MiB, 3 × 辞書)`、終端は独立 member。CRC32・入力長・member 長を照合できる | `lzmaLevel` 0...9、nil は6、extreme 対応 |
 | tar.lz4 | content checksum 付き単一 LZ4 frame、4 MiB の独立 block を並列化 | 単一レベル |
 | tar.br | Apple Brotli の逐次単一 stream | Apple の固定 level 2、指定なし |
-| tar.lzfse | Apple Compression の逐次単一 LZFSE stream | 指定なし |
+| tar.lzfse | Apple Compression の単一 LZFSE stream。速さ優先では128 KiB片を並列化 | 指定なし |
 | tar.Z | block mode LZW、maxbits 16、逐次単一 stream | 指定なし |
 
 lzip の member 上限・メモリ予算は[設定リファレンス](options.md#lzip-と-lz4)、区間更新と全体再構築の選択は[編集経路](usage.md#新しい圧縮-tar-の更新経路)を参照してください。
 
 ## 単独ストリーム
 
-gzip は1 MiB block、bzip2 は `5 × level × 100,000` byte の独立 stream、XZ は通常16 MiBの block
-（自前の大辞書では3 × 辞書）、Zstandard は固定 `max(4 MiB, window)` の独立 frame、lzip は圧縮 tar と同じ独立 member、LZ4 は4 MiB blockを並列化します。
-単独 .lzfse は Apple Compression の逐次単一 stream で、レベル指定はありません。
+gzip は通常1 MiB block、bzip2 は `5 × level × 100,000` byte の独立 stream、XZ は通常16 MiBの block
+（自前の大辞書では3 × 辞書）、Zstandard は通常 `max(4 MiB, window)` の独立 frame、lzip は圧縮 tar と同じ独立 member、LZ4 は通常4 MiB blockを並列化します。
+速さ優先は gzip が128 KiB、単独 LZ4 は8 MiB以下の入力で256 KiB、32 MiB以下で1 MiBです。[分割規則](options.md#速さ優先)も参照してください。
+単独 .lzfse は Apple Compression の単一 stream で、レベル指定はありません。tar.lzfse と同様、既定は逐次、速さ優先では128 KiB片を並列化します。
 レベルは tar の対応形式と同じ設定を使います。単独 gzip も tar.gz と同じく FNAME なし、MTIME 0、OS=3です。
 ファイル名や日時を stream に保存しません。空 .Z は仕様上 header のみで、BSD uncompress / gzip が拒否する
 既知の制限があります。KaitoKit と7zzは空を復元できます。
@@ -211,7 +212,7 @@ gzip は1 MiB block、bzip2 は `5 × level × 100,000` byte の独立 stream、
 
 ## Zstandard
 
-ZIP の既定は entry ごとに単一 frame。`prefersSpeed` の大entryは同じ固定幅の独立frameを連結し、入力全体をメモリへ載せません。
+ZIP の既定は entry ごとに単一 frame。`prefersSpeed` では単独・tar・ZIP ともレベル1...5で256 KiB、6...19で512 KiBを上限に独立frameを連結します。ZIP は作業メモリ不足時に逐次の単一frameへ戻ります。
 [APPNOTE §4.4.5](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT) の現行 method 93を使い、
 要求 version の表に Zstandard の明記がないため、writer は6.3を選びます。
 7-Zip 26.03で非暗号・AES・ZipCryptoの `t / x` を確認しました。ZIP内の並列frame連結は使いません。

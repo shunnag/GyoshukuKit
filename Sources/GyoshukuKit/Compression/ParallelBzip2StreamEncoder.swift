@@ -1,4 +1,5 @@
 import Foundation
+private import Darwin
 
 /// ZIP / 7z / 単独.bz2 用。完全な block を並列圧縮し、header と EOS が一組の stream に繋ぐ。
 /// tar.bz2 の連結 stream は ParallelBzip2Compressor が従来どおり担当する。
@@ -23,6 +24,14 @@ final class ParallelBzip2StreamEncoder: TarCompressor {
         guard size > 0 else { return 1 }
         let width = UInt64(chunkSize(level: level, size: size))
         return Int(min(UInt64(WriterOptions.compressionThreadsRange.upperBound), (size - 1) / width + 1))
+    }
+
+    static func prefersSplice(_ data: Data, level: Int) -> Bool {
+        guard data.count >= 125_000 * level else { return false }
+        return data.withUnsafeBytes { bytes in
+            let middle = bytes.baseAddress!.advanced(by: 1024)
+            return memcmp(middle, middle.advanced(by: 1), bytes.count - 2049) != 0
+        }
     }
 
     static func memoryReservation(level: Int, threads: Int) -> UInt64 {

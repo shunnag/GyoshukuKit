@@ -45,7 +45,7 @@ struct EntryCompressionConfiguration {
         case .deflate, .copy:
             state = 4 << 20
             budget = physicalMemory / 2
-            pieceSize = min(chunkSize ?? ParallelXZCompressor.defaultBlockSize, DeflateBlock.size)
+            pieceSize = min(chunkSize ?? ParallelXZCompressor.defaultBlockSize, options.deflatePieceSize)
         }
         let requested = max(1, min(WriterOptions.compressionThreadsRange.upperBound, options.resolvedCompressionThreads))
         let available = min(budget, Self.testingMemoryBudget ?? budget)

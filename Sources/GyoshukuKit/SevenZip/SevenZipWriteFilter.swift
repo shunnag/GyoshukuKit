@@ -167,13 +167,31 @@ final class SevenZipFilterEncoder {
     private static func bitNumber(_ mask: Int) -> Int { Int((x86Bits >> (mask * 4)) & 15) }
 
     private static func encodeX86(_ buffer: UnsafeMutableRawBufferPointer, offset: UInt32, state: inout UInt32) -> Int {
+        if buffer.count >= 64 {
+            let prefix = buffer.loadUnaligned(as: SIMD16<UInt8>.self)
+            if ((prefix ^ 0xE8) & 0xFE).min() != 0 {
+                return scanX86(buffer, offset: offset, state: &state, grouped: true)
+            }
+        }
+        return scanX86(buffer, offset: offset, state: &state, grouped: false)
+    }
+
+    @inline(__always)
+    private static func scanX86(_ buffer: UnsafeMutableRawBufferPointer, offset: UInt32, state: inout UInt32, grouped: Bool) -> Int {
         guard buffer.count >= 5 else { return 0 }
         let pending = buffer.baseAddress!.assumingMemoryBound(to: UInt8.self)
         let limit = buffer.count - 4
         let base = offset &+ 5
         var position = 0, previous = -1, mask = Int(state & 7)
         while true {
-            while position < limit, pending[position] & 0xFE != 0xE8 { position += 1 }
+            while position < limit, pending[position] & 0xFE != 0xE8 {
+                position += 1
+                while grouped, position <= limit - 16 {
+                    let group = buffer.loadUnaligned(fromByteOffset: position, as: SIMD16<UInt8>.self)
+                    if ((group ^ 0xE8) & 0xFE).min() == 0 { break }
+                    position += 16
+                }
+            }
             guard position < limit else { break }
             let distance = position - previous
             if distance > 3 { mask = 0 }

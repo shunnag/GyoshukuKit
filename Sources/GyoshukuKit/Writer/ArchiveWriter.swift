@@ -95,7 +95,7 @@ public final class ArchiveWriter {
         url: URL, format: ArchiveFormat, options: WriterOptions = WriterOptions(),
         deflateBlockSize: Int = DeflateBlock.size,
         deflateEncoder: @escaping DeflateBlock.Encoder = DeflateBlock.encode,
-        bzip2Encoder: @escaping ParallelBzip2Compressor.Encoder = Bzip2StreamEncoder.encode,
+        bzip2Encoder: ParallelBzip2Compressor.Encoder? = nil,
         zipSalt: @escaping () throws -> Data = { try EncryptionPrimitives.random(count: 16) },
         lzmaChunkSize: Int?,
         xzPackingSize: Int? = nil,
@@ -110,7 +110,7 @@ public final class ArchiveWriter {
         switch format {
         case .tarGzip:
             compressor = try GzipCompressor(level: options.deflateLevel, threads: options.resolvedCompressionThreads,
-                                            blockSize: deflateBlockSize, encoder: deflateEncoder)
+                                            blockSize: min(deflateBlockSize, options.deflatePieceSize), encoder: deflateEncoder)
         case .tarBzip2:
             compressor = try ParallelBzip2Compressor(level: options.bzip2Level, threads: options.resolvedCompressionThreads,
                                                      encoder: bzip2Encoder)
@@ -118,7 +118,7 @@ public final class ArchiveWriter {
             let configuration = try LZMAWriterConfiguration(options: options)
             compressor = try ParallelXZCompressor(threads: configuration.threads,
                 chunkSize: lzmaChunkSize ?? configuration.pieceSize, packingSize: xzPackingSize, allowsLightChunks: configuration.properties == nil,
-                encoder: lzmaEncoder ?? configuration.encoder)
+                assistance: lzmaEncoder == nil ? configuration : nil, encoder: lzmaEncoder ?? configuration.encoder)
         case .tarZstd, .tarLZMA, .tarLzip, .tarLZ4, .tarBrotli, .tarLZFSE, .tarCompress:
             compressor = try StreamCompressor.make(format: format, options: options)
         default: compressor = nil
@@ -819,6 +819,13 @@ extension ArchiveWriter {
         guard !additions.isEmpty else { return }
         guard !additionsClosed else { throw WriterError.invalidState }
         precondition(expected == nil || expected!.count == additions.count)
+        try LZMAWriterConfiguration.$batchCount.withValue(additions.count) {
+            try addBatch(additions, expected: expected, meter: meter, events: events)
+        }
+    }
+
+    private func addBatch(_ additions: [ArchiveAddition], expected: [DiskSignature?]?, meter: CommitProgressMeter?,
+                          events: ((ArchiveAdditionEvent) throws -> Void)?) throws {
         defer { sevenZipWriter?.clearBatchAttributions() }
         let limiter = SourcePrefetchLimiter(threads: options.resolvedCompressionThreads)
         let prefetch = format == .zip ? nil : OrderedChunkPipeline<FileJob, Prefetched, BatchEntry>(

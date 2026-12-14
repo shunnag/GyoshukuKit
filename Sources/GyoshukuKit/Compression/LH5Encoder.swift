@@ -6,6 +6,8 @@ import Foundation
 // https://github.com/fragglet/lhasa/blob/master/doc/lha.1
 // dictionary は block を跨いで維持し、Huffman 木だけを command 数ごとに作り直す。
 enum LH5Encoder {
+    private typealias Chain = SIMD4<UInt32>
+
     static let windowSize = 8192
     static let blockCommands = 32_768
 
@@ -26,9 +28,16 @@ enum LH5Encoder {
     }
 
     struct Command {
-        let symbol: Int
-        let position: Int
+        private let code: UInt16
+        private let encodedPosition: UInt16
+        var symbol: Int { Int(code) }
+        var position: Int { Int(encodedPosition) }
         var positionSymbol: Int { position == 0 ? 0 : Int.bitWidth - position.leadingZeroBitCount }
+
+        init(symbol: Int, position: Int) {
+            code = UInt16(symbol)
+            encodedPosition = UInt16(position)
+        }
     }
 
     static func encode(_ input: Data) throws -> Data {
@@ -48,25 +57,23 @@ enum LH5Encoder {
                       configuration: Configuration = Configuration(), to bits: inout Bits) throws {
         try Task.checkCancellation()
         let windowSize = configuration.windowSize
-        guard configuration.method != .stored,
+        guard configuration.method != .stored, input.count <= UInt32.max,
               initialOffset >= 0, initialOffset <= windowSize, initialOffset <= input.count else {
             throw WriterError.invalidState
         }
         guard initialOffset < input.count else { return }
         try input.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let bytes = raw.bindMemory(to: UInt8.self)
-            let heads = UnsafeMutablePointer<Int>.allocate(capacity: 65_536)
-            let previous = UnsafeMutablePointer<Int>.allocate(capacity: windowSize)
-            heads.initialize(repeating: -1, count: 65_536)
-            previous.initialize(repeating: -1, count: windowSize)
+            let heads = UnsafeMutablePointer<Chain>.allocate(capacity: 65_536)
+            let previous = UnsafeMutablePointer<Chain>.allocate(capacity: windowSize)
+            heads.initialize(repeating: .zero, count: 65_536)
             defer { heads.deallocate(); previous.deallocate() }
             var commands: [Command] = []
             commands.reserveCapacity(blockCommands)
             var offset = initialOffset
             for index in 0..<initialOffset where index + 2 < bytes.count {
                 let bucket = hash(bytes, index)
-                previous[index & (windowSize - 1)] = heads[bucket]
-                heads[bucket] = index
+                insert(index, at: bucket, mask: windowSize - 1, heads: heads, previous: previous)
             }
             var checkpoint = initialOffset, wideMatches = false, longMatches = 0
             while offset < bytes.count {
@@ -74,17 +81,16 @@ enum LH5Encoder {
                     try Task.checkCancellation()
                     checkpoint = offset + 4096
                 }
-                var match = findMatch(bytes, at: offset, heads: heads, previous: previous,
+                var match = (length: 2, distance: 0)
+                if offset + 2 < bytes.count {
+                    let bucket = hash(bytes, offset)
+                    match = findMatch(bytes, at: offset, head: heads[bucket], previous: previous,
                                       configuration: configuration, wide: wideMatches)
-                var registered = false
+                    insert(offset, at: bucket, mask: windowSize - 1, heads: heads, previous: previous)
+                }
                 if configuration.lazyMatching, match.distance > 0, match.length < 256,
                    offset + 3 < bytes.count {
-                    // 次の位置の探索には現在の byte も辞書へ入れる。消費後の登録で二重に chain を結ばない。
-                    let bucket = hash(bytes, offset)
-                    previous[offset & (windowSize - 1)] = heads[bucket]
-                    heads[bucket] = offset
-                    registered = true
-                    let next = findMatch(bytes, at: offset + 1, heads: heads, previous: previous,
+                    let next = findMatch(bytes, at: offset + 1, head: heads[hash(bytes, offset + 1)], previous: previous,
                                          configuration: configuration, wide: wideMatches)
                     if next.length > match.length { match = (2, 0) }
                 }
@@ -101,10 +107,24 @@ enum LH5Encoder {
                     consumed = 1
                 }
                 // match で飛ばす byte も登録し、次の探索から dictionary 全体を参照できるようにする。
-                for index in (offset + (registered ? 1 : 0))..<(offset + consumed) where index + 2 < bytes.count {
+                var start = offset + 1
+                if match.distance == 1, consumed >= 10 {
+                    let bucket = hash(bytes, start)
+                    for index in start..<(start + Chain.scalarCount) {
+                        insert(index, at: bucket, mask: windowSize - 1, heads: heads, previous: previous)
+                    }
+                    let end = offset + consumed - 2
+                    var group = heads[bucket]
+                    for index in (start + Chain.scalarCount)..<end {
+                        previous[index & (windowSize - 1)] = group
+                        group &+= 1
+                    }
+                    heads[bucket] = group
+                    start = end
+                }
+                for index in start..<(offset + consumed) where index + 2 < bytes.count {
                     let bucket = hash(bytes, index)
-                    previous[index & (windowSize - 1)] = heads[bucket]
-                    heads[bucket] = index
+                    insert(index, at: bucket, mask: windowSize - 1, heads: heads, previous: previous)
                 }
                 offset += consumed
                 if commands.count == blockCommands {
@@ -117,30 +137,45 @@ enum LH5Encoder {
         }
     }
 
+    @inline(__always)
+    private static func insert(_ index: Int, at bucket: Int, mask: Int,
+                               heads: UnsafeMutablePointer<Chain>, previous: UnsafeMutablePointer<Chain>) {
+        let old = heads[bucket]
+        previous[index & mask] = old
+        heads[bucket] = Chain(UInt32(truncatingIfNeeded: index + 1), old[0], old[1], old[2])
+    }
+
+    @inline(__always)
     private static func findMatch(_ bytes: UnsafeBufferPointer<UInt8>, at offset: Int,
-                                  heads: UnsafePointer<Int>, previous: UnsafePointer<Int>,
+                                  head: Chain, previous: UnsafePointer<Chain>,
                                   configuration: Configuration, wide: Bool) -> (length: Int, distance: Int) {
         let maximum = min(256, bytes.count - offset)
         var length = 2, distance = 0
-        guard maximum >= 3 else { return (length, distance) }
-        var candidate = heads[hash(bytes, offset)]
+        var group = head
         let oldest = max(0, offset - configuration.windowSize)
+        let base = UnsafeRawPointer(bytes.baseAddress!)
+        let prefix = base.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
         var probes = 0
         // chain は絶対位置の降順。古い位置で止め、ring の再利用を循環にしない。
         // level ごとの候補数で打ち切るため、衝突の多い入力でも探索量は入力長に比例する。
-        while candidate >= oldest, probes < configuration.probeCount {
-            if bytes[candidate] == bytes[offset], bytes[candidate + 1] == bytes[offset + 1],
-               bytes[candidate + length] == bytes[offset + length] {
-                // distance より長い一致も許す。decoder の前向きコピーで同じ byte が再生される。
-                let count = matchLength(bytes, candidate: candidate, offset: offset, maximum: maximum, wide: wide)
-                if count > length {
-                    length = count
-                    distance = offset - candidate
-                    if length == maximum { break }
+        while probes < configuration.probeCount {
+            for lane in 0..<Chain.scalarCount {
+                let candidate = Int(group[lane]) - 1
+                if candidate < oldest { return (length, distance) }
+                if base.loadUnaligned(fromByteOffset: candidate + length - 1, as: UInt16.self) ==
+                    base.loadUnaligned(fromByteOffset: offset + length - 1, as: UInt16.self),
+                   base.loadUnaligned(fromByteOffset: candidate, as: UInt16.self) == prefix {
+                    // distance より長い一致も許す。decoder の前向きコピーで同じ byte が再生される。
+                    let count = matchLength(bytes, candidate: candidate, offset: offset, maximum: maximum, wide: wide)
+                    if count > length {
+                        length = count
+                        distance = offset - candidate
+                        if length == maximum { return (length, distance) }
+                    }
                 }
             }
-            candidate = previous[candidate & (configuration.windowSize - 1)]
-            probes += 1
+            group = previous[(Int(group[3]) - 1) & (configuration.windowSize - 1)]
+            probes += Chain.scalarCount
         }
         return (length, distance)
     }
@@ -282,7 +317,7 @@ enum LH5Encoder {
         private var pending: UInt64 = 0
         private var available = 0
 
-        var remainder: Remainder { Remainder(value: pending, count: available) }
+        var remainder: Remainder { Remainder(value: pending & ((1 << available) - 1), count: available) }
 
         mutating func append(_ completeBytes: Data, remainder: Remainder) {
             precondition((0..<8).contains(remainder.count) && remainder.value < (1 << remainder.count))
@@ -331,7 +366,6 @@ enum LH5Encoder {
                 available -= 8
                 bytes.append(UInt8(truncatingIfNeeded: pending >> available))
             }
-            pending &= (1 << available) - 1
         }
 
         mutating func finish() -> Data {
