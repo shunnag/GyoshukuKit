@@ -20,7 +20,7 @@
 | `ppmdMemoryMiB` | `nil` | preset のモデルメモリを MiB 単位で上書き。ZIP は `1...256`、7z は encoder が対応する `1...1024` |
 | `lzmaLevel` | `nil` | tar.xz / 7z LZMA2 / ZIP XZ は nil なら従来の Apple preset-6。`0...9` は自前 encoder。ZIP / 7z LZMA と tar.lzma / tar.lz は常に自前で nil は6。単独 XZ / LZMA / lzip も同じ解決 |
 | `lzmaExtreme` | `false` | 自前 LZMA の探索量を増やす。tar.lzma / tar.lz / 単独 LZMA・lzip は nil でも使い、他はレベル指定時だけ |
-| `prefersSpeed` | `false` | 速さ優先。既知サイズの XZ / LZMA2・lzip の片を小さくし、7z solid の既定上限を16 MiB、ZIP Zstandard の大項目を独立 frame 連結にする。[分割規則](#速さ優先) |
+| `prefersSpeed` | `false` | 速さ優先。並列 Deflate、Zstandard、LZFSE、既知サイズの XZ / LZMA2・lzip・単独 LZ4 の片を小さくし、7z solid の圧縮時の既定上限を16 MiBにする。[分割規則](#速さ優先) |
 | `memoryLimit` | `nil` | 自前 LZMA / Zstandard と ZIP / 7z BZip2 の圧縮予約の予算（byte）。物理メモリの50%との小さい方を使い、nil は50%。自前 LZMA / Zstandard は一つも入らなければ `invalidOption("memoryLimit")`。BZip2 は逐次へ戻す。新しい LZMA / XZ 項目・folder窓は Apple codec の見積りも含めるが、2枠未満なら従来経路へ戻す。Apple の既存 block 経路と他の codec には適用しない |
 | `useCompressionHeuristic` | `true` | 圧縮済み拡張子を ZIP Stored、既定7z Copy、既定tar.xz raw LZMA2 にする。7zの明示method/filterと7z/tar.xzの明示level/extremeは優先。[詳細](formats.md) |
 | `preserveOwnerIDs` | `false` | ディスク由来の uid/gid を保存。ZIP は 0x7875、tar は数値欄（既定0、uname/gname は常に空）。Apple Archive は UID / GID を書き込む（既定は省略）。7z / LHA は true を拒否 |
@@ -28,7 +28,7 @@
 | `password` | `nil` | ZIP / 7z の暗号化出力。空文字列は `invalidOption("password")` |
 | `zipEncryption` | `.aes256` | WinZip AES-256。`.zipCrypto` は従来の PKWARE 暗号 |
 | `encryptsSevenZipHeaders` | `false` | 7z のファイル名を含む header も暗号化。パスワードが必要 |
-| `compressionThreads` | `nil` | ZIP / 7z / LHA の項目・folder・member、Apple Archive の pbze、および圧縮 tar / 単独 gzip・bzip2・XZ・Zstandard・lzip・LZ4 の並列数 `1...1024`。項目窓は GCD constrained pool の1/4以下、メモリ予算でも制限する。ZIP / 7z BZip2 は大項目内を単一 stream spliceで並列化する。LZMA1 / PPMd の一つの stream と LZMA_Alone / Brotli / LZFSE（単独・tar）/ compress は逐次。ZIP 再暗号化の鍵導出にも使用。自動は有効 logical CPU 数・物理メモリ GiB の最小値（最低1）、powerPolicy に従い削減 |
+| `compressionThreads` | `nil` | ZIP / 7z / LHA の項目・folder・member、Apple Archive の pbze、および圧縮 tar / 単独 gzip・bzip2・XZ・Zstandard・lzip・LZ4 の並列数 `1...1024`。項目窓は GCD constrained pool の1/4以下、メモリ予算でも制限する。ZIP / 7z BZip2 は大項目内を単一 stream spliceで並列化する。LZFSE（単独・tar）は速さ優先のみ並列化。LZMA1 / PPMd の一つの stream と LZMA_Alone / Brotli / compress は逐次。ZIP 再暗号化の鍵導出にも使用。自動は有効 logical CPU 数・物理メモリ GiB の最小値（最低1）、powerPolicy に従い削減 |
 | `powerPolicy` | `.reduceInLowPowerMode` | 自動時だけ適用。Low Power Mode で削減、`.reduceInLowPowerModeOrThermalPressure` は serious / critical でも削減、`.alwaysUseAllCores` は削減なし |
 | `additionPlacement` | `.end` | rewriter の追加位置。`.beginning` で従来の先頭追加 |
 | `carriedTarOwnerIDs` | `.keep` | rewriter で運ぶ tar の uid/gid を維持。`.reset` で 0 にする。ディスクからの追加には `preserveOwnerIDs` を使用 |
@@ -62,9 +62,9 @@ writer / updater / rewriter / 単独圧縮は開始時に topology・Low Power M
 待機する外側 worker と内側の片 worker が pool を埋めないための余地です。[設計上の理由](design.md#自動並列数と電力方針)も参照してください。
 出力は追加順を保ちます。`compressionThreads: 1` は同期、2以上では後続の `add` / `finish` まで出力・エラー通知が遅れる場合があります。明示的に待つには `finishAdditions(progress:)` を使います。
 
-ZIP LZMA / XZ / Zstandard / PPMd と non-solid 7z LZMA / PPMd は16 MiB以下の項目を並列化します。ZIP / 7z BZip2 は約5 block分以下を項目間、それより大きい項目内は block を並列化し、完全な単一 stream に splice します。大項目と filter なしの 7z Copy は従来の stream 経路です。ZIP XZ と7z LZMA2 / Deflate は大項目内の block も並列化します。LHA は1 MiB超〜16 MiBの member も項目間で並列化し、内部の1 MiB境界と履歴を保持します。
+ZIP LZMA / XZ / Zstandard / PPMd と non-solid 7z LZMA / PPMd は16 MiB以下の項目を並列化します。ZIP / 7z BZip2 は約5 block分以下を主に項目間、それより大きい項目内は block を並列化し、完全な単一 stream に splice します。非solid・filterなしの 7z BZip2 で項目が1つだけのときは、約5 block分以下でも項目内を並列化することがあります。大項目と filter なしの 7z Copy は従来の stream 経路です。ZIP XZ と7z LZMA2 / Deflate は大項目内の block も並列化します。LHA は1 MiB超〜16 MiBの member も項目間で並列化し、内部の1 MiB境界と履歴を保持します。
 
-ZIP deflate（ZipCrypto を除く）/ tar.gz は最大 1 MiB ごとに raw deflate を圧縮し、直前の末尾 32 KiB を辞書に使います。
+ZIP deflate（ZipCrypto を除く）/ tar.gz は最大 1 MiB（速さ優先で128 KiB）ごとに raw deflate を圧縮し、直前の末尾 32 KiB を辞書に使います。
 ZIP Deflate の小さい member は個別の `add(contentsOf:as:)` 呼出し間でも並列化し、出力は追加順です。
 ZIP BZip2 / PPMd は一つの stream を完結させ、上記の項目間並列化（BZip2 は大項目内の splice も）を使います。ZIP XZ の既定は最大16 MiBの block を
 `compressionThreads` で並列化し、一つの stream header・index・footer で包みます。一括 disk 追加も同じ経路です。
@@ -80,14 +80,20 @@ Apple LZMA2 は16 MiBの片を使うと thread ごとに約130 MiBです。待�
 Apple 経路の tar.xz の待機中の入力と組立中の入力の上界は、解決した並列数を `t` として `t × 16 MiB + 4 MiB` です。`t` が2以上なら、さらに `(t + 1) × 64 KiB` を加えます。
 この入力の上界は codec state と出力を含みません。小さなファイルの多い tar.xz は従来より5–12%大きくなります。
 tar.bz2 の chunk は内部 block size の5倍です。level 9 は4,500,000 byteごとの独立streamとなり、
-thread ごとの入力・出力約9 MBとcodec state約7.6 MBで合計約16.6 MB（約15.8 MiB）を使います。
+thread ごとの入力・出力約9 MBとcodec state約7.6 MBで合計約16.6 MB（約15.8 MiB）を使います。最初の chunk が未投入のまま終端に届いた場合は、その中で block を並列圧縮することがあります。
 
 ## 速さ優先
 
 `WriterOptions(prefersSpeed: true)` は、圧縮率の一部を引き換えに独立した圧縮片を増やします。
 既定の `false` は従来の圧縮率・出力 byte を保ちます。どちらのモードも、片境界と solid folder の
 区切りは方式・level・既知入力サイズだけで決まり、thread 数・CPU 構成・電力状態・メモリに依存しません。
-環境によって変えるのは同時に動く codec 数だけです。
+例外として、ZIP Zstandard は独立 frame の作業メモリが足りない場合に単一 frame へ戻ります。
+並列数1でも片幅は変わりません。速度の改善は保証されず、圧縮率や展開速度が下がる場合があります。
+
+ZIP（ZipCrypto を除く）・7z Deflate、gzip（単独・tar）は128 KiBごとに分け、直前の32 KiBを引き継ぎます。
+ZIP は Stored への自動切替があるため、入力上界は従来の1 MiB幅で見積もります。
+単独 LZ4 の独立 block は入力長が8 MiB以下なら256 KiB、32 MiB以下なら1 MiB、その他は4 MiBです。
+総サイズ不明の tar.lz4 は4 MiBのままです。
 
 ZIP XZ の entry、7z LZMA2 の非solid entryとサイズ確定後のsolid / filter folder、単独 .xz の
 既知入力サイズを S、従来の片を P とすると、片は `max(2 MiB, min(P, roundUp(S / 16, 1 MiB)))`。
@@ -107,7 +113,13 @@ S = 0 / 不明なら P を使います。1 MiB未満の入力も片の上限は2
 明示 `blockSize` と `filesPerBlock` はそのまま使います。ファイルを folder 間に分割せず、上限超の
 ファイルは単独 folder にします。Copy の既定上限は従来どおりです。
 
-ZIP Zstandard は entry が `max(4 MiB, level の window)` を超えると独立 frame を並列符号化し、
+単独 .lzfse と tar.lzfse は総サイズによらず128 KiBごとに辞書をリセットして並列符号化し、
+一つの stream に収めます。tar の追加終了時に端数も一度出力します。反復の多い入力では、
+既定モードで非常に小さくなるため、圧縮後のサイズを比較すると増加率が大きくなる場合があります。
+Apple Archive の pbze には影響しません。
+
+Zstandard（単独・tar）の片上限はレベル1...5で256 KiB、6...19で512 KiBです。
+ZIP Zstandard は entry がこの上限を超えると独立 frame を並列符号化し、
 入力順に連結します（[RFC 8878 §3.1](https://www.rfc-editor.org/rfc/rfc8878.html#section-3.1)）。
 上限以下の entry と既定モードは単一 frame。各 frame は content size と checksum を持ち、
 AES / ZipCrypto の暗号化対象にも含まれます。KaitoKit・7zz・zstd CLIで連結を検証しています。
@@ -122,7 +134,7 @@ AES / ZipCrypto の暗号化対象にも含まれます。KaitoKit・7zz・zstd 
 
 `maximumPendingInputBytes(for:)` は検証済み options に対する、待機中の入力 byte の上界です。codec state・圧縮出力・XZ index を含む RSS の上限ではありません。solid / filter 付き 7z は disk 上の未圧縮 spool も数えます。圧縮出力は1 MiBまでメモリ、それを超えると unlink 済み disk spool に保持します。
 
-ZIP / 7z BZip2 は片を常に5 block相当の固定目標幅でまとめ、8 MiB cap の強制切断も1スレッドと並列で共通です。大入力の1スレッドも有界 buffer を使うため、ZIP / 非solid 7z BZip2 の上界は最低16 MiB（従来0）です。小さい既知入力では従来の逐次 codec を使い、実際の待ち入力は0の場合があります。
+ZIP / 7z BZip2 の片の目標幅は入力サイズに応じて1〜5 block相当です。`B = 100000 × level − 19`、既知サイズを S byte とすると `B × min(5, max(1, floor(ceil(S/B)/32)))`、サイズ不明なら B です。目標幅と8 MiB cap の強制切断は1スレッドと並列で共通です。大入力の1スレッドも有界 buffer を使うため、ZIP / 非solid 7z BZip2 の上界は最低16 MiB（従来0）です。小さい既知入力では従来の逐次 codec を使い、実際の待ち入力は0の場合があります。
 
 以下で `t` は対応経路が解決した並列数、`p` は LZMA2 の片サイズ、`e` は項目窓（2枠以上なら `窓の枠数 × 16 MiB`、逐次なら0）、`b` は BZip2 内側の入力上界 `(内側並列数 + 1) × 8 MiB`（1スレッドも含む）です。
 
@@ -133,17 +145,18 @@ ZIP / 7z BZip2 は片を常に5 block相当の固定目標幅でまとめ、8 Mi
 | ZIP LZMA / Zstandard / PPMd | `e`（速さ優先の Zstandard は `max(e, frame 並列数 × frame 幅)`） |
 | ZIP BZip2 | `max(e, b)` |
 | ZIP XZ | `max(e, (t + 1) × p)` |
-| tar / LZMA_Alone / Brotli / LZFSE / compress / Apple Archive | 0 |
+| tar / LZMA_Alone / Brotli / compress / Apple Archive | 0 |
+| LZFSE（単独・tar） | 速さ優先は `t × 128 KiB`、既定は0 |
 | tar.gz / tar.bz2 | `(compressionThreads（自動解決後）+ 1) × chunk size` |
 | tar.xz（自前） | `t × p + 4 MiB` |
 | tar.xz（Apple） | `t × 16 MiB + 4 MiB`、tが2以上ならさらに `(t + 1) × 64 KiB` |
 | tar.zst / tar.lz / tar.lz4 | `t × 片` / `t × member 上限` / `t × 4 MiB` |
-| 通常の7z LZMA2 / Deflate | `t × p` / `compressionThreads（自動解決後）× 1 MiB` |
+| 通常の7z LZMA2 / Deflate | `t × p` / `compressionThreads（自動解決後）× deflatePieceSize` |
 | non-solid 7z LZMA / PPMd / BZip2 / filterなしCopy | `e` / `e` / `max(e, b)` / 0 |
 | 7z solid / filter | folder窓の入力上界。BZip2 は `b` と `folder枠数 × 8 MiB` も加算 |
 | LHA（圧縮並列数が2以上） | `max(e, compressionThreads（自動解決後）× (1 MiB + 辞書履歴))`。逐次・stored は0 |
 
-`maximumPendingInputBytes(for: .sevenZip)` は通常の LZMA2 が `解決した並列数 × 片サイズ`、Deflate が `compressionThreads × 1 MiB`、
+`maximumPendingInputBytes(for: .sevenZip)` は通常の LZMA2 が `解決した並列数 × 片サイズ`、Deflate が `compressionThreads × deflatePieceSize`（通常1 MiB、速さ優先128 KiB）、
 LZMA / PPMd が項目窓の入力上界、BZip2 が項目窓と内側 splice buffer の大きい方です。filterなしの Copy は0です。
 solid / filter の値は disk上の folder入力も数え、BZip2 は内側bufferも加えます。codec stateや圧縮出力を含むRSS上限ではありません。
 
@@ -166,6 +179,8 @@ ZIP 14 は EOS と general purpose bit 1 を付けます。7z は folder の既�
 `min(memoryLimit（nil は物理メモリの50%）, 物理メモリの50%)` 以下になる最大数に制限します。
 要求した並列数を上限とし、1個分も入らなければ書庫を作る前に `WriterError.invalidOption("memoryLimit")` を返します。
 メモリ不足で宣言辞書を縮小しません。自前 tar.xz は小さい block も t 個の枠に数えます。
+自前 LZMA2 と lzip では、片が少なく t に余裕がある場合、同じ片の辞書探索に空き枠を一つ使うことがあります。
+追加の作業領域はその枠の encoder 予算以下に制限し、片の境界・辞書サイズ・出力バイト列は変更しません。
 入力の上界は自前 tar.xz が `t × 片 + 4 MiB`、通常の7z LZMA2 が `t × 片`、
 ZIP XZ が `(t + 1) × 片` と項目窓の入力上界の大きい方です。solid / filterはfolder窓の上界を使います。
 
@@ -193,10 +208,10 @@ lzip の並列数は `t × (raw LZMA1 encoder memory + 2 × member 上限)` が
 既存の LZMA 経路と同じく、辞書を縮めず、一つも入らなければ `invalidOption("memoryLimit")` を返します。
 level 0 / 6 / 9 の member 上限は16 / 24 / 192 MiBです。
 `maximumPendingInputBytes(for:)` の入力上界は lzip が `t × member 上限`、LZ4 が `t × 4 MiB`、
-LZMA_Alone / Brotli / LZFSE / compress は0です。Apple Archive は圧縮を framework に委ねるため、この上界も0です。codec 内部の辞書・bufferと出力はこの値に含みません。
+LZFSE は速さ優先で `t × 128 KiB`、既定の LZFSE と LZMA_Alone / Brotli / compress は0です。Apple Archive は圧縮を framework に委ねるため、この上界も0です。codec 内部の辞書・bufferと出力はこの値に含みません。
 
 ## Zstandard のメモリ予算
 
-Zstandard はレベル1...12が4 MiB、13...19が8 MiBの片です。
+Zstandard の通常の片はレベル1...12が4 MiB、13...19が8 MiBです。速さ優先はレベル1...5が256 KiB、6...19が512 KiBです。
 実際の並列数 t は encoder の見積りと入力・出力二片、framing の余白がメモリ予算に入る最大数です。
 `maximumPendingInputBytes(for: .tarZstd)` は組立中を含め `t × 片`。ZIP Zstandard の既定は entry 内で単一 frame を逐次出力し、項目窓の入力上界は `e`。速さ優先では `max(e, frame 並列数 × frame 幅)` です。

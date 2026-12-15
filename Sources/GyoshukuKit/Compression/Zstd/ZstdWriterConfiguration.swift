@@ -14,7 +14,7 @@ struct ZstdWriterConfiguration: Sendable {
         self.streaming = streaming
         guard (1...19).contains(options.zstdLevel) else { throw WriterError.invalidOption("zstdLevel") }
         properties = try .preset(options.zstdLevel)
-        chunkSize = max(4 << 20, properties.windowSize)
+        chunkSize = options.prefersSpeed ? (options.zstdLevel <= 5 ? 256 : 512) << 10 : max(4 << 20, properties.windowSize)
         // ZIP は単一 frame を逐次出力する。独立 frame は入力と raw fallback の出力を予約する。
         let buffered = streaming ? ZstdFrameEncoder.blockSize : chunkSize
         let blocks = buffered / ZstdFrameEncoder.blockSize + 1

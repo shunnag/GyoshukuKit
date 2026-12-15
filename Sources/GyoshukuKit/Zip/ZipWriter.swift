@@ -69,7 +69,7 @@ final class ZipWriter {
         self.output = output
         self.url = url
         self.options = options
-        self.deflateBlockSize = deflateBlockSize
+        self.deflateBlockSize = min(deflateBlockSize, options.deflatePieceSize)
         self.salt = salt
         aesPassword = options.zipEncryption == .aes256 ? options.password.map { Data($0.utf8) } : nil
         entryCompressor = ZipEntryCompressor(options: options)

@@ -16,11 +16,13 @@ final class LZMA2Encoder {
     private var needsProperties = true
 
     init(properties: LZMAEncoderProperties = .preset(6), expectedSize: UInt64? = nil,
-         memoryLimit: Int = 768 << 20) throws {
+         memoryLimit: Int = 768 << 20, finderThreads: Int = 1) throws {
         try properties.validate(lzma2: true)
+        guard finderThreads == 1 || finderThreads == 2 else { throw LZMAEncodingError.invalidProperties }
         self.properties = properties; self.expectedSize = expectedSize
         dictionaryProperty = Self.dictionaryProperty(for: properties.dictSize)
-        engine = try LZMAEncodingEngine(properties: properties, sizeHint: expectedSize, memoryLimit: memoryLimit, chunked: true)
+        engine = try LZMAEncodingEngine(properties: properties, sizeHint: expectedSize, memoryLimit: memoryLimit, chunked: true,
+                                        finderThreads: finderThreads)
     }
     deinit { engine.release() }
     static func dictionaryProperty(for size: Int) -> UInt8 {
@@ -34,8 +36,15 @@ final class LZMA2Encoder {
     func push(_ input: Data) throws -> Data {
         guard !finished else { throw LZMAEncodingError.finished }
         let (total, overflow) = received.addingReportingOverflow(UInt64(input.count))
-        guard !overflow, expectedSize.map({ total <= $0 }) ?? true else { throw LZMAEncodingError.sizeMismatch }
+        guard !overflow, expectedSize.map({ total <= $0 }) ?? true else {
+            engine.finderPipeline?.stopAndWait()
+            throw LZMAEncodingError.sizeMismatch
+        }
         received = total
+        do { return try pushInput(input) }
+        catch { finished = true; engine.finderPipeline?.stopAndWait(); throw error }
+    }
+    private func pushInput(_ input: Data) throws -> Data {
         var output = Data()
         try input.withUnsafeBytes { bytes in
             var offset = 0
@@ -52,6 +61,7 @@ final class LZMA2Encoder {
     }
     func finish() throws -> Data {
         guard !finished else { throw LZMAEncodingError.finished }
+        defer { engine.finderPipeline?.stopAndWait() }
         guard expectedSize.map({ received == $0 }) ?? true else { throw LZMAEncodingError.sizeMismatch }
         finished = true
         var output = Data()
@@ -67,7 +77,8 @@ final class LZMA2Encoder {
             if resetState { engine.resetModel() }
             engine.rc.reset()
             // 最大 4096 byte の optimum 復元と carry flush 用に 8 KiB を残す。
-            try engine.process(limit: min(engine.end, start + Self.unpackLimit), reserve: 0, packedLimit: Self.packLimit - 8192)
+            try engine.process(limit: min(engine.end, start + Self.unpackLimit), reserve: 0,
+                               packedLimit: Self.packLimit - 8192, fixedLimit: final)
             engine.rc.finish()
             if let error = engine.rc.error { finished = true; throw error }
             let compressed = engine.rc.take()

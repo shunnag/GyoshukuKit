@@ -10,8 +10,10 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
         var input: Input?
         let early: Bool
         let borrowsThread: Bool
-        init(_ input: Input, early: Bool = false, borrowsThread: Bool = false) {
+        var assistedEncoder: Encoder?
+        init(_ input: Input, early: Bool = false, borrowsThread: Bool = false, assistedEncoder: Encoder? = nil) {
             self.input = input; self.early = early; self.borrowsThread = borrowsThread
+            self.assistedEncoder = assistedEncoder
         }
     }
 
@@ -23,6 +25,7 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
         // 枠待ち中のGCD blockも未着手。claimとcounter更新を同じlockで確定する。
         var pending: [UInt64: Work] = [:]
         var normalWorkers = 0
+        var assistants = 0
         var borrowedEarlyWorkers = 0
 
         func enqueue(_ work: Work, id: UInt64) {
@@ -35,7 +38,8 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
 
         // conditionのlock内だけで使う。着手したbodyだけがworker枠を持つ。
         private func canRun(_ work: Work, threads: Int) -> Bool {
-            !(work.borrowsThread && normalWorkers >= threads)
+            (assistants == 0 || normalWorkers + assistants < threads)
+                && !(work.borrowsThread && normalWorkers >= threads)
                 && !(!work.early && borrowedEarlyWorkers > 0 && normalWorkers >= threads - borrowedEarlyWorkers)
         }
 
@@ -43,6 +47,10 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
             guard !abandoned, let work = pending[id], canRun(work, threads: threads) else { return nil }
             pending.removeValue(forKey: id)
             if !work.early { normalWorkers += 1 }
+            if work.assistedEncoder != nil {
+                if normalWorkers + assistants + pending.count < threads { assistants += 1 }
+                else { work.assistedEncoder = nil }
+            }
             condition.broadcast()
             return work
         }
@@ -77,12 +85,16 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
                 condition.lock()
                 if work.borrowsThread { borrowedEarlyWorkers -= 1 }
                 if !work.early { normalWorkers -= 1 }
+                if work.assistedEncoder != nil { assistants -= 1 }
                 condition.broadcast()
                 condition.unlock()
                 workers.leave()
             }
             autoreleasepool {
-                let result = Result<Output?, Error> { try encoder(work.input!) }
+                let result = Result<Output?, Error> {
+                    if let assisted = work.assistedEncoder { return try assisted(work.input!) }
+                    return try encoder(work.input!)
+                }
                 complete(result, id: id)
             }
         }
@@ -144,7 +156,7 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
         }
     }
 
-    private let threads: Int
+    let threads: Int
     private let lightWeightLimit: UInt64
     private let inlineSingleThread: Bool
     private let encoder: Encoder
@@ -225,8 +237,10 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
     }
 
     func submit(_ input: Input?, tag: Tag, weight: UInt64 = 0, inline: Bool = false, reserved: Bool = false,
+                assistedEncoder: Encoder? = nil,
                 didEmit: ((UInt64) throws -> Void)? = nil, emit: (Tag, Output?) throws -> Void) throws {
         guard !finished else { throw WriterError.invalidState }
+        precondition(assistedEncoder == nil || (lightWeightLimit == 0 && !reserved && early == nil))
         do {
             try Task.checkCancellation()
             try waitForCapacity(reserved: reserved, didEmit: didEmit, emit: emit)
@@ -239,7 +253,7 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
             else if isHeavy { heavyCount += 1 }
             if let input {
                 let state = state, encoder = encoder
-                let work = Work(input)
+                let work = Work(input, assistedEncoder: assistedEncoder)
                 state.enqueue(work, id: id)
                 if (threads == 1 && inlineSingleThread) || inline {
                     // 内側が逐次なら worker 自身で処理し、GCD の待機 thread を増やさない。

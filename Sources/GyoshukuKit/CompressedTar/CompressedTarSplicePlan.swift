@@ -25,7 +25,7 @@ struct CompressedTarSplicePlan {
 
     static func limits(_ format: ArchiveFormat, options: WriterOptions) -> TarChunkLimits {
         switch format {
-        case .tarGzip: .init(uniform: DeflateBlock.size)
+        case .tarGzip: .init(uniform: options.deflatePieceSize)
         case .tarBzip2: .init(uniform: ParallelBzip2Compressor.chunkSize(level: options.bzip2Level))
         default: .init(packing: ParallelXZCompressor.memberPackingSize,
             piece: (try? LZMAWriterConfiguration(options: options).pieceSize) ?? ParallelXZCompressor.defaultBlockSize)

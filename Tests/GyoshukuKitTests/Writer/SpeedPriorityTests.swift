@@ -116,7 +116,43 @@ final class SpeedPriorityTests: XCTestCase {
         try payload.write(to: stream)
         try ReferenceTool.run(method == .zstd ? ReferenceTool.zstd : ReferenceTool.xz, ["-t", stream.path], in: directory, log: stream.lastPathComponent + "-test")
         if method == .zstd {
-            XCTAssertEqual(try ZstdWriterTestSupport.frames(payload).map(\.contentSize), [4 << 20, 4 << 20, UInt64(size - (8 << 20))])
+            XCTAssertEqual(try ZstdWriterTestSupport.frames(payload).map(\.contentSize), frameSizes(size))
+        }
+    }
+
+    private func frameSizes(_ size: Int) -> [UInt64] {
+        stride(from: 0, to: size, by: 256 << 10).map { UInt64(min(256 << 10, size - $0)) }
+    }
+
+    func testFastStreamsAcrossPieceBoundaries() throws {
+        let directory = try TestSupport.directory("speed-priority-streams")
+        let input = Data((0...(512 << 10)).map { UInt8(truncatingIfNeeded: $0 &* 41) })
+        let source = directory.appendingPathComponent("source.raw")
+        try input.write(to: source)
+        for format: SingleStreamFormat in [.gzip, .lz4, .zstd] {
+            var baseline: Data?
+            for threads in [1, 4] {
+                let name = "\(threads)." + SingleStreamTestSupport.suffix(format)
+                let url = directory.appendingPathComponent(name)
+                try SingleStreamCompressor.compress(file: source, to: url, format: format,
+                    options: WriterOptions(prefersSpeed: true, compressionThreads: threads))
+                let bytes = try Data(contentsOf: url)
+                if let baseline { XCTAssertEqual(bytes, baseline, name) } else { baseline = bytes }
+                if format == .lz4 { XCTAssertEqual(bytes[5], 0x50) }
+                if format == .zstd { XCTAssertEqual(try ZstdWriterTestSupport.frames(bytes).map(\.contentSize), frameSizes(input.count)) }
+                try StreamEncoderTestSupport.assertKaito(url, equals: input)
+                try SingleStreamTestSupport.assertCLI(url, format: format, input: input, in: directory, label: name)
+            }
+        }
+    }
+
+    func testLZ4SpeedBlockDescriptor() throws {
+        for (size, code): (UInt64?, UInt8) in [(nil, 0x70), (8 << 20, 0x50), ((8 << 20) + 1, 0x60),
+                                               (32 << 20, 0x60), ((32 << 20) + 1, 0x70), (.max, 0x70)] {
+            let encoder = try LZ4FrameEncoder(speedSize: size)
+            var bytes = Data()
+            try encoder.write(Data(), finish: true) { bytes.append($0) }
+            XCTAssertEqual(bytes[5], code)
         }
     }
 
@@ -155,7 +191,7 @@ final class SpeedPriorityTests: XCTestCase {
             let source = directory.appendingPathComponent("source")
             try input.write(to: source)
             try FileManager.default.setAttributes([.modificationDate: TestSupport.date, .posixPermissions: 0o644], ofItemAtPath: source.path)
-            for method: CompressionMethod in [.xz, .zstd] {
+            for method: CompressionMethod in [.xz, .zstd, .deflate] {
                 for encryption: ZipEncryption? in [nil, .aes256, .zipCrypto] {
                     var baseline: Data?
                     for (index, threads) in [1, 4, 16, 36].enumerated() {
@@ -177,8 +213,7 @@ final class SpeedPriorityTests: XCTestCase {
                             if encryption == nil, method == .zstd {
                                 let zip = ZipBytes(data: bytes), start = 30 + Int(ZipBytes(data: bytes).u16(26)) + Int(ZipBytes(data: bytes).u16(28))
                                 let frames = try ZstdWriterTestSupport.frames(bytes.subdata(in: start..<(start + Int(zip.u32(18)))))
-                                let expected = stride(from: 0, to: input.count, by: 4 << 20).map { UInt64(min(4 << 20, input.count - $0)) }
-                                XCTAssertEqual(frames.map(\.contentSize), expected)
+                                XCTAssertEqual(frames.map(\.contentSize), frameSizes(input.count))
                             }
                         }
                     }
@@ -189,7 +224,7 @@ final class SpeedPriorityTests: XCTestCase {
 
     func testSpeedZstdZIP64ReservesEachFrameHeader() throws {
         let directory = try TestSupport.directory("speed-priority-zip64")
-        // 単一frameの上界はUInt32内、1024 frameのheaderを含めるとZIP64が必要になる入力長。
+        // 単一frameの上界はUInt32内、独立frameのheaderを含めるとZIP64が必要になる入力長。
         let size = UInt64(UInt32.max) - 110_000
         for speed in [false, true] {
             let url = directory.appendingPathComponent("\(speed).zip")
@@ -205,8 +240,8 @@ final class SpeedPriorityTests: XCTestCase {
 
     func testZstdFrameThresholdAndLargeWindow() throws {
         for (level, size, expected): (Int, Int, [UInt64]) in [
-            (3, 4 << 20, [4 << 20]), (3, (4 << 20) + 1, [4 << 20, 1]),
-            (13, 10 << 20, [8 << 20, 2 << 20])
+            (3, 256 << 10, [256 << 10]), (5, (256 << 10) + 1, [256 << 10, 1]),
+            (6, (512 << 10) + 1, [512 << 10, 1]), (13, 10 << 20, Array(repeating: 512 << 10, count: 20))
         ] {
             let input = Data(repeating: 0x41, count: size)
             var offset = 0, output = Data()

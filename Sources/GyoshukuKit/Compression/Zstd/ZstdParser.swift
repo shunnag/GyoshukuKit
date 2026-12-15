@@ -6,8 +6,8 @@ final class ZstdParser {
     private let p: ZstdEncoderProperties
     private let scratch: UnsafeMutablePointer<ZstdMatch>
     private let nodes: UnsafeMutablePointer<Node>
-    private let literalCosts: UnsafeMutablePointer<Int>
-    private let matchCosts: UnsafeMutablePointer<Int>
+    private let literalCosts: UnsafeMutablePointer<UInt16>
+    private let matchCosts: UnsafeMutablePointer<UInt16>
     private var retainedSequences: [ZstdSequence] = []
     private var llPrices = [Int](repeating: 0, count: 36)
     private var mlPrices = [Int](repeating: 0, count: 53)
@@ -19,7 +19,7 @@ final class ZstdParser {
         literalCosts = .allocate(capacity: capacity); literalCosts.initialize(repeating: 0, count: capacity)
         matchCosts = .allocate(capacity: capacity); matchCosts.initialize(repeating: 0, count: capacity)
         p = properties; finder = ZstdMatchFinder(properties: p)
-        scratch = .allocate(capacity: p.depth + 4)
+        scratch = .allocate(capacity: (p.depth + 4) * (p.strategy == .optimal ? 2 : 1))
         func prices(_ distribution: [Int], size: Int) -> [Int] {
             distribution.map { Int(log2(Double(size) / Double(max(1, abs($0)))) * 256) }
         }
@@ -42,12 +42,12 @@ final class ZstdParser {
         for code in ZstdSequences.literalBases.indices {
             let start = ZstdSequences.literalBases[code]
             let end = code + 1 < ZstdSequences.literalBases.count ? ZstdSequences.literalBases[code + 1] : ZstdFrameEncoder.blockSize + 1
-            (literalCosts + start).update(repeating: llPrices[code] + ZstdSequences.literalBits[code] * 256, count: end - start)
+            (literalCosts + start).update(repeating: UInt16(llPrices[code] + ZstdSequences.literalBits[code] * 256), count: end - start)
         }
         for code in ZstdSequences.matchBases.indices {
             let start = ZstdSequences.matchBases[code]
             let end = code + 1 < ZstdSequences.matchBases.count ? ZstdSequences.matchBases[code + 1] : ZstdFrameEncoder.blockSize + 1
-            (matchCosts + start).update(repeating: mlPrices[code] + ZstdSequences.matchBits[code] * 256, count: end - start)
+            (matchCosts + start).update(repeating: UInt16(mlPrices[code] + ZstdSequences.matchBits[code] * 256), count: end - start)
         }
     }
     /// Statistics from a successfully emitted compressed block price the next block.
@@ -377,14 +377,12 @@ final class ZstdParser {
 
     private struct Node {
         var price = Int.max / 4
-        var previous = 0
         var length = 0
-        var distance = 0
         var literals = 0
         var reps = ZstdRepeatOffsets()
     }
     @inline(__always) private func literalPrice(_ n: Int) -> Int {
-        literalCosts[n]
+        Int(literalCosts[n])
     }
     /// One best path per byte with repeat history, adaptive entropy prices, and candidate endpoints.
     /// This is an approximate shortest-path parser: histories are merged, rather than an exponential search.
@@ -393,17 +391,29 @@ final class ZstdParser {
         for i in 0..<count { frequencies[Int(bytes[i])] += 1 }
         let literalPrices = frequencies.map { min(2048, max(256, Int(log2(Double(count + 256) / Double($0)) * 256))) }
         nodes.update(repeating: Node(), count: count + 1)
-        nodes[0] = Node(price: literalPrice(0), previous: 0, length: 0, distance: 0, literals: 0, reps: repeats)
+        nodes[0] = Node(price: literalPrice(0), reps: repeats)
+        let second = scratch + p.depth + 4
+        var pending: Int?
         var i = 0
         while i < count {
             let node = nodes[i]
             let literalCost = node.price + literalPrices[Int(bytes[i])]
                 + literalPrice(min(131071, node.literals + 1)) - literalPrice(node.literals)
             if literalCost < nodes[i + 1].price {
-                nodes[i + 1] = Node(price: literalCost, previous: i, length: 0, distance: 0,
-                                    literals: node.literals + 1, reps: node.reps)
+                nodes[i + 1] = Node(price: literalCost, literals: node.literals + 1, reps: node.reps)
             }
-            let n = finder.matches(bytes + i, position: position + i, available: count - i, into: scratch)
+            let candidates: UnsafeMutablePointer<ZstdMatch>, candidateCount: Int
+            if let buffered = pending {
+                candidates = second; candidateCount = buffered; pending = nil
+            } else {
+                candidates = scratch
+                if let pair = finder.matchPair(bytes + i, position: position + i, available: count - i,
+                                               first: scratch, second: second) {
+                    candidateCount = pair.0; pending = pair.1
+                } else {
+                    candidateCount = finder.matches(bytes + i, position: position + i, available: count - i, into: scratch)
+                }
+            }
             var long = ZstdMatch(length: 0, distance: 0)
             // Repeats can have a much lower offset cost even if absent from the hash/tree candidates.
             for repeatIndex in 0..<4 {
@@ -416,12 +426,13 @@ final class ZstdParser {
                     if length > long.length { long = ZstdMatch(length: length, distance: distance) }
                 }
             }
-            for m in 0..<n {
-                let match = scratch[m]
+            for m in 0..<candidateCount {
+                let match = candidates[m]
                 relax(nodes, from: i, match: match, node: node)
                 if match.length > long.length { long = match }
             }
-            if long.length >= p.niceLength && nodes[i + long.length].previous == i {
+            if long.length >= p.niceLength && nodes[i + long.length].length == long.length {
+                pending = nil
                 // Long matches bound work on highly repetitive input. Preserve sampled dictionary roots.
                 for skipped in stride(from: i + 1, to: i + long.length, by: 4) {
                     finder.insert(bytes + skipped, position: position + skipped, available: count - skipped)
@@ -432,8 +443,8 @@ final class ZstdParser {
         var matches: [(Int, ZstdMatch)] = [], end = count
         while end > 0 {
             let node = nodes[end]
-            if node.length > 0 { matches.append((node.previous, ZstdMatch(length: node.length, distance: node.distance))) }
-            end = node.previous
+            end -= max(1, node.length)
+            if node.length > 0 { matches.append((end, ZstdMatch(length: node.length, distance: node.reps.a))) }
         }
         var sequences = takeSequences(count), anchor = 0
         for (start, match) in matches.reversed() {
@@ -451,10 +462,10 @@ final class ZstdParser {
         let of = Int.bitWidth - 1 - value.leadingZeroBitCount
         let basePrice = node.price + ofPrices[of] + of * 256 + literalPrice(0)
         @inline(__always) func endpoint(_ length: Int) {
-            let price = basePrice + matchCosts[length]
+            let price = basePrice + Int(matchCosts[length])
             let end = index + length
             if price < nodes[end].price {
-                nodes[end] = Node(price: price, previous: index, length: length, distance: match.distance, literals: 0, reps: reps)
+                nodes[end] = Node(price: price, length: length, reps: reps)
             }
         }
         for length in 3...min(full, 32) { endpoint(length) }

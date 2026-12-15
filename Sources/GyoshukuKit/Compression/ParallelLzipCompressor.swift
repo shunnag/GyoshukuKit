@@ -15,12 +15,12 @@ enum LzipFraming {
         throw WriterError.invalidOption("lzipDictionarySize")
     }
 
-    static func encode(_ input: Data, configuration: LZMAWriterConfiguration) throws -> Data {
+    static func encode(_ input: Data, configuration: LZMAWriterConfiguration, assisted: Bool = false) throws -> Data {
         let properties = configuration.properties!
         var output = Data("LZIP".utf8)
         output.append(1)
         output.append(try dictionaryCode(properties.dictSize))
-        let encoder = try configuration.rawEncoder(size: UInt64(input.count), endMarker: true)
+        let encoder = try configuration.rawEncoder(size: UInt64(input.count), endMarker: true, assisted: assisted)
         // push 一回の戻り値を member 全体の大きさにしない。range buffer を逐次 drain する。
         for offset in stride(from: input.startIndex, to: input.endIndex, by: IOChunk.size) {
             try Task.checkCancellation()
@@ -41,6 +41,7 @@ final class ParallelLzipCompressor: TarCompressor {
     private let chunkSize: Int
     private var layout: TarChunkCutter
     private let pipeline: OrderedChunkPipeline<Data, Data, Void>
+    private let assistedEncoder: OrderedChunkPipeline<Data, Data, Void>.Encoder?
     private var input = Data()
     private var submitted = false
     private var finished = false
@@ -50,6 +51,9 @@ final class ParallelLzipCompressor: TarCompressor {
         let configuration = try LZMAWriterConfiguration.singleStream(options: options, lzip: true, size: size)
         chunkSize = configuration.pieceSize
         layout = TarChunkCutter(limit: chunkSize)
+        if configuration.canAssist {
+            assistedEncoder = { try LzipFraming.encode($0, configuration: configuration, assisted: true) }
+        } else { assistedEncoder = nil }
         pipeline = OrderedChunkPipeline(threads: configuration.threads) {
             try LzipFraming.encode($0, configuration: configuration)
         }
@@ -105,6 +109,9 @@ final class ParallelLzipCompressor: TarCompressor {
         let block = input
         input = Data()
         submitted = true
-        try pipeline.submit(block, tag: (), weight: UInt64(block.count), didEmit: didEmit) { _, result in try emit(result!) }
+        let helper = assistedEncoder != nil && LZMAWriterConfiguration.worthAssisting(block, threads: pipeline.threads) ? assistedEncoder : nil
+        try pipeline.submit(block, tag: (), weight: UInt64(block.count), assistedEncoder: helper, didEmit: didEmit) { _, result in
+            try emit(result!)
+        }
     }
 }

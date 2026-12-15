@@ -26,6 +26,7 @@ final class ParallelXZCompressor: TarCompressor {
          packingSize: Int? = nil,
          allowsLightChunks: Bool = true,
          inlineSingleThread: Bool = false,
+         assistance: LZMAWriterConfiguration? = nil,
          encoder: @escaping LZMA2ChunkPipeline<Void>.Encoder = LZMA2Compressor.encode) throws {
         guard WriterOptions.compressionThreadsRange.contains(threads) else { throw WriterError.invalidOption("compressionThreads") }
         precondition(chunkSize > 0)
@@ -35,7 +36,8 @@ final class ParallelXZCompressor: TarCompressor {
         layout = TarChunkCutter(limits: .init(packing: packing, piece: chunkSize))
         pipeline = LZMA2ChunkPipeline(threads: threads, checksum: true,
                                      lightWeightLimit: allowsLightChunks && threads > 1 ? UInt64(Self.lightChunkLimit) : 0,
-                                     pieceSize: chunkSize, inlineSingleThread: inlineSingleThread, encoder: encoder)
+                                     pieceSize: chunkSize, inlineSingleThread: inlineSingleThread,
+                                     assistance: assistance, encoder: encoder)
     }
 
     deinit { abandon() }

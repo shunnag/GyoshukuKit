@@ -32,6 +32,23 @@ struct LZMAMatch {
     return length
 }
 
+@inline(__always) private func lzmaTreeCompare(_ current: UnsafePointer<UInt8>, _ candidate: UnsafePointer<UInt8>,
+                                               start: Int, limit: Int) -> (length: Int, smaller: Bool) {
+    var length = start
+    while length &+ 8 <= limit {
+        let input = UInt64(bigEndian: UnsafeRawPointer(current + length).loadUnaligned(as: UInt64.self))
+        let prior = UInt64(bigEndian: UnsafeRawPointer(candidate + length).loadUnaligned(as: UInt64.self))
+        if input != prior { return (length &+ (input ^ prior).leadingZeroBitCount / 8, prior < input) }
+        length &+= 8
+    }
+    while length < limit {
+        let input = current[length], prior = candidate[length]
+        if input != prior { return (length, prior < input) }
+        length &+= 1
+    }
+    return (limit, false)
+}
+
 /// LzFind の HASH4、HC chain、BT の左右枝。位置は 1 始まりで 0 を空とする。
 struct LZMAMatchFinder {
     let dictionarySize: Int
@@ -82,29 +99,75 @@ struct LZMAMatchFinder {
         }
     }
     func release() { free(hash); free(son); free(crc); free(scratch) }
-    @inline(__always) mutating func advance() {
+    enum Tables { case both, heads, links }
+    @inline(__always) mutating func advance(_ tables: Tables = .both) {
         // 正規化まで位置は UInt32 内、cyclic は辞書内。
         position &+= 1
         cyclic &+= 1
         if cyclic == cyclicSize { cyclic = 0 }
-        if position >= UInt32.max - 65536 { normalize() }
+        if position >= UInt32.max - 65536 { normalize(tables) }
     }
     /// 巨大な表の正規化を hot loop の inline 本体から分ける。
-    @inline(never) private mutating func normalize() {
+    @inline(never) private mutating func normalize(_ tables: Tables) {
         let sub = position - UInt32(cyclicSize)
-        for i in 0..<hashCount { hash[i] = hash[i] <= sub ? 0 : hash[i] - sub }
-        for i in 0..<(cyclicSize * (tree ? 2 : 1)) { son[i] = son[i] <= sub ? 0 : son[i] - sub }
+        if tables != .links {
+            for index in 0..<hashCount { hash[index] = hash[index] <= sub ? 0 : hash[index] - sub }
+        }
+        if tables != .heads {
+            for index in 0..<(cyclicSize * (tree ? 2 : 1)) { son[index] = son[index] <= sub ? 0 : son[index] - sub }
+        }
         position -= sub
     }
 
-    /// cur の前に dictionarySize、後に available byte がある。結果は長さが増える順。
-    @inline(__always) mutating func matches(_ cur: UnsafePointer<UInt8>, available: Int,
-                                           into result: UnsafeMutablePointer<LZMAMatch>, record: Bool = true,
-                                           extendMatches: Bool = true, recordShortMatches: Bool = true) -> Int {
-        guard available >= 4 else { advance(); return 0 }
-        // hash / son の書込みにまたがる不変値を register に保持する。
-        let dictionarySize = self.dictionarySize, cyclicSize = self.cyclicSize
-        let limit = min(available, niceLen)
+    mutating func skipChain(_ heads: UnsafePointer<UInt32>, count: Int) {
+        var consumed = 0
+        while consumed < count {
+            let untilReset = Int(UInt32.max - 65536 - position)
+            let chunk = min(count - consumed, cyclicSize - cyclic, untilReset)
+            (son + cyclic).update(from: heads + consumed, count: chunk)
+            consumed += chunk
+            cyclic += chunk
+            if cyclic == cyclicSize { cyclic = 0 }
+            position += UInt32(chunk)
+            if chunk == untilReset { normalize(.links) }
+        }
+    }
+
+    @inline(never) mutating func advanceRun(_ current: UnsafePointer<UInt8>, available: Int, count: Int) -> Int {
+        let required = tree ? niceLen : 4
+        let maximum = min(count, cyclicSize - cyclic, available - required + 1)
+        guard maximum >= 8, position > 1, position < UInt32.max - 65536 - UInt32(maximum) else { return 0 }
+        let length = lzmaMatchLength(current, current - 1, limit: required + maximum - 1)
+        let steps = length - required + 1
+        guard steps >= 8 else { return 0 }
+        let byte = UInt32(current[0])
+        let checksum = crc[Int(byte)]
+        let head2 = Int((checksum ^ byte) & 1023)
+        let key = checksum ^ (byte * 257)
+        let head3 = 1024 + Int(key & 65535)
+        let head4 = 1024 + 65536 + Int((key ^ (checksum << 5)) & hashMask)
+        let previous = position - 1
+        guard hash[head2] == previous, hash[head3] == previous, hash[head4] == previous else { return 0 }
+        let end = cyclic + steps
+        if tree {
+            let prior = (cyclic == 0 ? cyclicSize - 1 : cyclic - 1) * 2
+            let left = son[prior], right = son[prior + 1]
+            for index in cyclic..<end {
+                son[index &* 2] = left
+                son[index &* 2 &+ 1] = right
+            }
+        } else {
+            for index in cyclic..<end { son[index] = previous &+ UInt32(truncatingIfNeeded: index &- cyclic) }
+        }
+        cyclic = end == cyclicSize ? 0 : end
+        position += UInt32(steps)
+        let last = position - 1
+        hash[head2] = last; hash[head3] = last; hash[head4] = last
+        return steps
+    }
+
+    typealias Heads = (UInt32, UInt32, UInt32)
+    @inline(__always) mutating func updateHeads(_ cur: UnsafePointer<UInt8>, available: Int) -> Heads {
         let word = UInt32(littleEndian: UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self))
         let crc0 = crc[Int(word & 255)]
         let temp = crc0 ^ ((word >> 8) & 255)
@@ -113,7 +176,7 @@ struct LZMAMatchFinder {
         let h3 = 1024 + Int(temp3 & 65535)
         let h4 = 1024 + 65536 + Int((temp3 ^ (crc[Int(word >> 24)] << 5)) & hashMask)
         let m2 = hash[h2], m3 = hash[h3]
-        var candidate = hash[h4]
+        let candidate = hash[h4]
         hash[h2] = position; hash[h3] = position; hash[h4] = position
         if available >= 6 {
             // 二つ先の位置の 4 byte hash の行を先読みする。表は L2 より大きく、位置ごとに一度 miss する。
@@ -122,8 +185,20 @@ struct LZMAMatchFinder {
             let t = crc[Int(next & 255)] ^ ((next >> 8) & 65535)
             prefetchSink &+= hash[1024 + 65536 + Int((t ^ (crc[Int(next >> 24)] << 5)) & hashMask)]
         }
-        // HC の skip はリンク保存だけで同じ chain を作る。候補走査は不要。
-        if !tree && !record { son[cyclic] = candidate; advance(); return 0 }
+        return (m2, m3, candidate)
+    }
+
+    @inline(__always) mutating func matches(_ cur: UnsafePointer<UInt8>, available: Int,
+                                           into result: UnsafeMutablePointer<LZMAMatch>, record: Bool = true,
+                                           extendMatches: Bool = true, recordShortMatches: Bool = true,
+                                           heads: Heads? = nil) -> Int {
+        let tables: Tables = heads == nil ? .both : .links
+        guard available >= 4 else { advance(tables); return 0 }
+        let dictionarySize = self.dictionarySize, cyclicSize = self.cyclicSize
+        let limit = min(available, niceLen)
+        let (m2, m3, head) = heads ?? updateHeads(cur, available: available)
+        var candidate = head
+        if !tree && !record { son[cyclic] = candidate; advance(tables); return 0 }
         var count = 0
         var best = 3
         if record && tree && !recordShortMatches {
@@ -216,7 +291,7 @@ struct LZMAMatchFinder {
             ptr0.pointee = 0; ptr1.pointee = 0
             prefetchSink &+= sink
         }
-        advance()
+        advance(tables)
         if record && extendMatches && count > 0 { extend(cur, available: available, result: result, count: count) }
         return count
     }
@@ -295,14 +370,14 @@ struct LZMAMatchFinder {
                         let i0 = d0 <= dictionarySize ? o0 &+ ((o0 >> (Int.bitWidth - 1)) & cyclicSize) : cyclicA
                         let i1 = d1 <= dictionarySize ? o1 &+ ((o1 >> (Int.bitWidth - 1)) & cyclicSize) : cyclicA
                         sink &+= son[i0 &* 2] &+ son[i1 &* 2]
-                        let len = lzmaMatchLength(cur, candidateData, start: min(len0A, len1A), limit: limitA, checkFirstByte: false)
+                        let (len, smaller) = lzmaTreeCompare(cur, candidateData, start: min(len0A, len1A), limit: limitA)
                         if record && len > bestA {
                             bestA = len; result[countA] = LZMAMatch(length: len, distance: delta); countA &+= 1
                         }
                         if len == limitA {
                             ptr1A.pointee = c0; ptr0A.pointee = c1; activeA = false
                         } else {
-                            if candidateData[len] < cur[len] {
+                            if smaller {
                                 ptr1A.pointee = candA; ptr1A = pair + 1; candA = c1; len1A = len
                             } else {
                                 ptr0A.pointee = candA; ptr0A = pair; candA = c0; len0A = len
@@ -328,14 +403,14 @@ struct LZMAMatchFinder {
                         let i0 = d0 <= dictionarySize ? o0 &+ ((o0 >> (Int.bitWidth - 1)) & cyclicSize) : cyclicB
                         let i1 = d1 <= dictionarySize ? o1 &+ ((o1 >> (Int.bitWidth - 1)) & cyclicSize) : cyclicB
                         sink &+= son[i0 &* 2] &+ son[i1 &* 2]
-                        let len = lzmaMatchLength(curB, candidateData, start: min(len0B, len1B), limit: limitB, checkFirstByte: false)
+                        let (len, smaller) = lzmaTreeCompare(curB, candidateData, start: min(len0B, len1B), limit: limitB)
                         if record && len > bestB {
                             bestB = len; second[countB] = LZMAMatch(length: len, distance: delta); countB &+= 1
                         }
                         if len == limitB {
                             ptr1B.pointee = c0; ptr0B.pointee = c1; activeB = false
                         } else {
-                            if candidateData[len] < curB[len] {
+                            if smaller {
                                 ptr1B.pointee = candB; ptr1B = pair + 1; candB = c1; len1B = len
                             } else {
                                 ptr0B.pointee = candB; ptr0B = pair; candB = c0; len0B = len

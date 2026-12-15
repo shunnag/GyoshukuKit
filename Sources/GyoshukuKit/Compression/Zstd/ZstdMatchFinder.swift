@@ -47,7 +47,7 @@ final class ZstdMatchFinder {
         } else { fastTags = nil }
         linkCount = p.strategy == .optimal ? p.windowSize * 2 : 0
         if linkCount > 0 {
-            links = .allocate(capacity: linkCount); links!.initialize(repeating: 0, count: linkCount)
+            links = .allocate(capacity: linkCount + 2); links!.initialize(repeating: 0, count: linkCount + 2)
         } else { links = nil }
     }
     deinit {
@@ -91,6 +91,22 @@ final class ZstdMatchFinder {
         while n < limit && cur[n] == cur[n - distance] { n += 1 }
         return n
     }
+    @inline(__always) private static func comparePrefix(
+        _ current: UnsafePointer<UInt8>, _ prior: UnsafePointer<UInt8>, start: Int, limit: Int
+    ) -> (length: Int, priorIsLower: Bool) {
+        var offset = start
+        while offset + 8 <= limit {
+            let left = UInt64(bigEndian: UnsafeRawPointer(prior + offset).loadUnaligned(as: UInt64.self))
+            let right = UInt64(bigEndian: UnsafeRawPointer(current + offset).loadUnaligned(as: UInt64.self))
+            if left != right { return (offset + (left ^ right).leadingZeroBitCount / 8, left < right) }
+            offset += 8
+        }
+        while offset < limit {
+            if prior[offset] != current[offset] { return (offset, prior[offset] < current[offset]) }
+            offset += 1
+        }
+        return (limit, false)
+    }
     /// 一致内と RLE block の辞書更新。tree は間引いた位置を新しい root にする。
     @inline(__always) func insert(_ cur: UnsafePointer<UInt8>, position: Int, available: Int) {
         guard available >= 4 else { return }
@@ -100,16 +116,31 @@ final class ZstdMatchFinder {
             fastTags[h] = Self.fastTag(UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self))
             return
         }
-        let previous = heads[h]; heads[h] = value; shortHeads[s] = value
+        heads[h] = value; shortHeads[s] = value
         if rowPositions != nil { insertRow(cur, value: value, available: available) }
         if let links {
             let slot = position & (p.windowSize - 1)
-            if p.strategy == .optimal { links[slot * 2] = 0; links[slot * 2 + 1] = 0 }
-            else { links[slot] = previous }
+            links[slot * 2] = 0; links[slot * 2 + 1] = 0
         }
     }
     @inline(__always) private static func tagBits(_ lanes: UInt64) -> UInt64 {
-        ((lanes & 0x0101010101010101) &* 0x0102040810204080) >> 56
+        ((lanes & 0x0101010101010101) &* 0x8040201008040201) >> 56
+    }
+    @inline(__always) private static func tagMask(
+        _ start: UnsafePointer<UInt8>, width: Int, tag: UInt8
+    ) -> UInt64 {
+        if width == 16 {
+            let tags = UnsafeRawPointer(start).loadUnaligned(as: SIMD16<UInt8>.self)
+            let equal = unsafeBitCast(tags .== SIMD16<UInt8>(repeating: tag), to: SIMD2<UInt64>.self)
+            return tagBits(equal[1]) | (tagBits(equal[0]) << 8)
+        }
+        @inline(__always) func mask32(_ pointer: UnsafePointer<UInt8>) -> UInt64 {
+            let tags = UnsafeRawPointer(pointer).loadUnaligned(as: SIMD32<UInt8>.self)
+            let equal = unsafeBitCast(tags .== SIMD32<UInt8>(repeating: tag), to: SIMD4<UInt64>.self)
+            return tagBits(equal[3]) | (tagBits(equal[2]) << 8) | (tagBits(equal[1]) << 16) | (tagBits(equal[0]) << 24)
+        }
+        let first = mask32(start)
+        return width == 32 ? first : (first << 32) | mask32(start + 32)
     }
     @inline(__always) private func insertRow(_ cur: UnsafePointer<UInt8>, value: UInt32, available: Int) {
         let v = available >= 8 ? UnsafeRawPointer(cur).loadUnaligned(as: UInt64.self) &* 0xCF1BBCDCB7A56463
@@ -131,27 +162,15 @@ final class ZstdMatchFinder {
         let v = UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self) &* 0x9E3779B1
         let row = Int(v >> (32 - rowLog)), tag = UInt8(truncatingIfNeeded: v >> (24 - rowLog))
         let base = row * shortWidth, cursor = Int(shortCursors![row])
-        var mask: UInt64
-        if shortWidth == 16 {
-            let tags = UnsafeRawPointer(shortTags! + base).loadUnaligned(as: SIMD16<UInt8>.self)
-            let eq = unsafeBitCast(tags .== SIMD16<UInt8>(repeating: tag), to: SIMD2<UInt64>.self)
-            mask = Self.tagBits(eq[0]) | (Self.tagBits(eq[1]) << 8)
-        } else {
-            mask = 0
-            for group in stride(from: 0, to: shortWidth, by: 32) {
-                let tags = UnsafeRawPointer(shortTags! + base + group).loadUnaligned(as: SIMD32<UInt8>.self)
-                let eq = unsafeBitCast(tags .== SIMD32<UInt8>(repeating: tag), to: SIMD4<UInt64>.self)
-                let packed = Self.tagBits(eq[0]) | (Self.tagBits(eq[1]) << 8) | (Self.tagBits(eq[2]) << 16) | (Self.tagBits(eq[3]) << 24)
-                mask |= packed << group
-            }
-        }
+        var mask = Self.tagMask(shortTags! + base, width: shortWidth, tag: tag)
+        if mask == 0 { return ZstdMatch(length: best, distance: 0) }
         let widthMask: UInt64 = shortWidth == 64 ? .max : (1 << shortWidth) - 1
-        mask = ((mask >> cursor) | (mask << (shortWidth - cursor))) & widthMask
+        mask = ((mask << cursor) | (mask >> (shortWidth - cursor))) & widthMask
         var match = ZstdMatch(length: best, distance: 0)
         let limit = min(8, available)
         while mask != 0 && match.length < limit {
-            let slot = (63 - mask.leadingZeroBitCount + cursor) & (shortWidth - 1)
-            mask &= ~(1 << (63 - mask.leadingZeroBitCount))
+            let slot = (cursor - 1 - mask.trailingZeroBitCount) & (shortWidth - 1)
+            mask &= mask &- 1
             let old = shortPositions![base + slot]
             if old == 0 || old >= value { continue }
             let delta = Int(value - old)
@@ -226,6 +245,107 @@ final class ZstdMatchFinder {
         heads[h] = value
         shortHeads[Int((word &* 0x9E3779B1) >> 16)] = value
     }
+    private struct TreeCursor {
+        var candidate: UInt32
+        var lower: UnsafeMutablePointer<UInt32>
+        var upper: UnsafeMutablePointer<UInt32>
+        var lowerLength = 0
+        var upperLength = 0
+        var depth: Int
+        var best = 2
+        var count = 0
+
+        @inline(__always) mutating func step(
+            _ current: UnsafePointer<UInt8>, value: UInt32, window: Int,
+            limit: Int, nice: Int, links: UnsafeMutablePointer<UInt32>, result: UnsafeMutablePointer<ZstdMatch>
+        ) -> Bool {
+            let distance = Int(value &- candidate)
+            guard candidate != 0, depth > 0, distance > 0, distance < window else {
+                lower.pointee = 0
+                upper.pointee = 0
+                return false
+            }
+            let pair = links + ((Int(candidate) &- 1) & (window &- 1)) &* 2
+            let (length, priorIsLower) = ZstdMatchFinder.comparePrefix(
+                current, current - distance, start: min(lowerLength, upperLength), limit: limit
+            )
+            if length > best {
+                best = length
+                result[count] = ZstdMatch(length: length, distance: distance)
+                count &+= 1
+            }
+            if length == limit {
+                // At a short block tail, the next block can change the key's suffix.
+                // Inheriting children ordered by an unknown suffix invalidates prefix bounds.
+                lower.pointee = limit == nice ? pair[0] : 0
+                upper.pointee = limit == nice ? pair[1] : 0
+                return false
+            }
+            if priorIsLower {
+                lower.pointee = candidate; lower = pair + 1; candidate = pair[1]; lowerLength = length
+            } else {
+                upper.pointee = candidate; upper = pair; candidate = pair[0]; upperLength = length
+            }
+            depth &-= 1
+            return true
+        }
+
+        @inline(__always) func extend(_ current: UnsafePointer<UInt8>, limit: Int, available: Int,
+                                     result: UnsafeMutablePointer<ZstdMatch>) {
+            if count > 0 && best == limit && limit < available {
+                let distance = result[count - 1].distance
+                result[count - 1].length = ZstdMatchFinder.length(current, distance: distance, limit: available, start: limit)
+            }
+        }
+    }
+
+    @inline(__always) private func startTree(
+        _ current: UnsafePointer<UInt8>, hash: (Int, Int), value: UInt32, limit: Int,
+        root: UnsafeMutablePointer<UInt32>, result: UnsafeMutablePointer<ZstdMatch>
+    ) -> TreeCursor {
+        var tree = TreeCursor(candidate: heads[hash.0], lower: root, upper: root + 1, depth: p.depth)
+        let short = shortHeads[hash.1]
+        heads[hash.0] = value; shortHeads[hash.1] = value
+        let distance = Int(value &- short)
+        if short != 0 && distance > 0 && distance <= p.windowSize {
+            let length = Self.length(current, distance: distance, limit: limit)
+            if length > tree.best {
+                tree.best = length; tree.count = 1
+                result[0] = ZstdMatch(length: length, distance: distance)
+            }
+        }
+        return tree
+    }
+
+    func matchPair(_ current: UnsafePointer<UInt8>, position: Int, available: Int,
+                   first: UnsafeMutablePointer<ZstdMatch>, second: UnsafeMutablePointer<ZstdMatch>) -> (Int, Int)? {
+        guard available >= 5, let links else { return nil }
+        let firstHash = hash(current, available: available), secondHash = hash(current + 1, available: available - 1)
+        guard firstHash.0 != secondHash.0 else { return nil }
+        let window = p.windowSize, nice = p.niceLength, value = UInt32(position + 1)
+        let firstLimit = min(available, nice), secondLimit = min(available - 1, nice)
+        let firstRoot = links + (position & (window - 1)) * 2
+        let secondRoot = links + ((position + 1) & (window - 1)) * 2
+        let deferred = links + linkCount
+        var left = startTree(current, hash: firstHash, value: value, limit: firstLimit, root: firstRoot, result: first)
+        var right = startTree(current + 1, hash: secondHash, value: value + 1, limit: secondLimit, root: deferred, result: second)
+        var firstActive = true, secondActive = true
+        while firstActive || secondActive {
+            if firstActive {
+                firstActive = left.step(current, value: value, window: window, limit: firstLimit,
+                                        nice: nice, links: links, result: first)
+            }
+            if secondActive {
+                secondActive = right.step(current + 1, value: value &+ 1, window: window, limit: secondLimit,
+                                          nice: nice, links: links, result: second)
+            }
+        }
+        secondRoot[0] = deferred[0]; secondRoot[1] = deferred[1]
+        left.extend(current, limit: firstLimit, available: available, result: first)
+        right.extend(current + 1, limit: secondLimit, available: available - 1, result: second)
+        return (left.count, right.count)
+    }
+
     /// Improving matches in increasing length order. Caller supplies depth+4 cells.
     @inline(__always) func matches(_ cur: UnsafePointer<UInt8>, position: Int, available: Int,
                                   into result: UnsafeMutablePointer<ZstdMatch>) -> Int {
@@ -242,9 +362,17 @@ final class ZstdMatchFinder {
             result[0] = ZstdMatch(length: length, distance: distance)
             return 1
         }
-        var candidate = heads[h]; heads[h] = value
         let limit = min(available, p.niceLength)
-        var best = p.strategy == .optimal ? 2 : 3, count = 0
+        if let links {
+            let root = links + (position & (p.windowSize - 1)) * 2
+            var tree = startTree(cur, hash: (h, s), value: value, limit: limit, root: root, result: result)
+            while tree.step(cur, value: value, window: p.windowSize, limit: limit,
+                            nice: p.niceLength, links: links, result: result) {}
+            tree.extend(cur, limit: limit, available: available, result: result)
+            return tree.count
+        }
+        let candidate = heads[h]; heads[h] = value
+        var best = 3, count = 0
         do {
             let old = shortHeads[s]; shortHeads[s] = value
             if old != 0 && old < value {
@@ -255,53 +383,43 @@ final class ZstdMatchFinder {
                 }
             }
         }
-        let slot = position & (p.windowSize - 1)
-        if let rowPositions, let rowTags, let rowCursors {
-            if candidate > 0 && candidate < value && best < limit {
-                let delta = Int(value - candidate)
-                if delta <= p.windowSize && cur[best] == cur[best - delta] {
-                    let length = Self.length(cur, distance: delta, limit: limit)
-                    if length > best { best = length; result[count] = ZstdMatch(length: length, distance: delta); count += 1 }
-                }
+        if candidate != 0 && candidate < value && best < limit {
+            let delta = Int(value - candidate)
+            if delta <= p.windowSize && cur[best] == cur[best - delta] {
+                let length = Self.length(cur, distance: delta, limit: limit)
+                if length > best { best = length; result[count] = ZstdMatch(length: length, distance: delta); count += 1 }
             }
+        }
+        if let rowPositions, let rowTags, let rowCursors {
             let v = available >= 8 ? UnsafeRawPointer(cur).loadUnaligned(as: UInt64.self) &* 0xCF1BBCDCB7A56463
                 : UInt64(UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self)) &* 0xCF1BBCDCB7A56463
             let row = Int(v >> (64 - rowLog)), tag = UInt8(truncatingIfNeeded: v >> (56 - rowLog))
             let base = row * rowWidth, cursor = Int(rowCursors[row])
             // tag の16/32 lane をまとめて比較し、新しい一致候補から辿る。
-            var mask0: UInt64 = 0, mask1: UInt64 = 0
-            if rowWidth == 16 {
-                let tags = UnsafeRawPointer(rowTags + base).loadUnaligned(as: SIMD16<UInt8>.self)
-                let eq = unsafeBitCast(tags .== SIMD16<UInt8>(repeating: tag), to: SIMD2<UInt64>.self)
-                mask0 = Self.tagBits(eq[0]) | (Self.tagBits(eq[1]) << 8)
-            } else {
-                for group in stride(from: 0, to: rowWidth, by: 32) {
-                    let tags = UnsafeRawPointer(rowTags + base + group).loadUnaligned(as: SIMD32<UInt8>.self)
-                    let eq = unsafeBitCast(tags .== SIMD32<UInt8>(repeating: tag), to: SIMD4<UInt64>.self)
-                    let packed = Self.tagBits(eq[0]) | (Self.tagBits(eq[1]) << 8)
-                        | (Self.tagBits(eq[2]) << 16) | (Self.tagBits(eq[3]) << 24)
-                    if group < 64 { mask0 |= packed << group }
-                    else { mask1 |= packed << (group - 64) }
+            let mask0 = Self.tagMask(rowTags + base, width: min(64, rowWidth), tag: tag)
+            let mask1 = rowWidth == 128 ? Self.tagMask(rowTags + base + 64, width: 64, tag: tag) : 0
+            if (mask0 | mask1) != 0 && best < limit {
+                @inline(__always) func scan(_ mask: UInt64, offset: Int) {
+                    var bits = mask & (UInt64.max >> max(0, offset + 64 - p.depth))
+                    while bits != 0 && best < limit {
+                        let lane = (cursor - 1 - offset - bits.trailingZeroBitCount) & (rowWidth - 1)
+                        bits &= bits &- 1
+                        let old = rowPositions[base + lane]
+                        if old == 0 || old >= value { continue }
+                        let delta = Int(value - old)
+                        if delta > p.windowSize || cur[best] != cur[best - delta] { continue }
+                        let length = Self.length(cur, distance: delta, limit: limit)
+                        if length > best { best = length; result[count] = ZstdMatch(length: length, distance: delta); count += 1 }
+                    }
                 }
-            }
-            var remaining = p.depth, end = cursor
-            while remaining > 0 && best < limit {
-                if end == 0 { end = rowWidth }
-                let group = (end - 1) >> 6, lower = max(group * 64, end - remaining)
-                let highMask: UInt64 = end & 63 == 0 ? .max : (1 << (end & 63)) - 1
-                let lowMask: UInt64 = lower & 63 == 0 ? 0 : (1 << (lower & 63)) - 1
-                var bits = (group == 0 ? mask0 : mask1) & highMask & ~lowMask
-                while bits != 0 && best < limit {
-                    let lane = 63 - bits.leadingZeroBitCount
-                    bits &= ~(1 << lane)
-                    let old = rowPositions[base + group * 64 + lane]
-                    if old == 0 || old >= value { continue }
-                    let delta = Int(value - old)
-                    if delta > p.windowSize || cur[best] != cur[best - delta] { continue }
-                    let length = Self.length(cur, distance: delta, limit: limit)
-                    if length > best { best = length; result[count] = ZstdMatch(length: length, distance: delta); count += 1 }
+                if rowWidth <= 64 {
+                    scan((mask0 << cursor) | (mask0 >> (rowWidth - cursor)), offset: 0)
+                } else {
+                    let low = cursor < 64 ? mask1 : mask0, high = cursor < 64 ? mask0 : mask1
+                    let shift = cursor & 63
+                    scan((low << shift) | (high >> (64 - shift)), offset: 0)
+                    scan((high << shift) | (low >> (64 - shift)), offset: 64)
                 }
-                remaining -= end - lower; end = lower
             }
             if best < min(8, limit) {
                 let match = shortRowMatch(cur, value: value, available: available, best: best)
@@ -310,48 +428,6 @@ final class ZstdMatchFinder {
             insertShortRow(cur, value: value)
             rowPositions[base + cursor] = value; rowTags[base + cursor] = tag
             rowCursors[row] = UInt32((cursor + 1) & (rowWidth - 1))
-        } else if p.strategy == .optimal {
-            let links = links!
-            var lower = links + slot * 2, upper = lower + 1
-            var lowerLength = 0, upperLength = 0, depth = p.depth
-            while candidate != 0 && candidate < value && depth > 0 {
-                let delta = Int(value - candidate)
-                if delta >= p.windowSize { break } // exact-window candidate shares the cyclic slot
-                let pair = links + ((position - delta) & (p.windowSize - 1)) * 2
-                let length = Self.length(cur, distance: delta, limit: limit, start: min(lowerLength, upperLength))
-                if length > best { best = length; result[count] = ZstdMatch(length: length, distance: delta); count += 1 }
-                if length == limit {
-                    // At a short block tail, the next block can change the key's suffix.
-                    // Inheriting children ordered by an unknown suffix invalidates prefix bounds.
-                    lower.pointee = limit == p.niceLength ? pair[0] : 0
-                    upper.pointee = limit == p.niceLength ? pair[1] : 0
-                    if count > 0 && best == limit {
-                        result[count - 1].length = Self.length(cur, distance: result[count - 1].distance, limit: available, start: limit)
-                    }
-                    return count
-                }
-                if cur[length - delta] < cur[length] {
-                    lower.pointee = candidate; lower = pair + 1; candidate = pair[1]; lowerLength = length
-                } else {
-                    upper.pointee = candidate; upper = pair; candidate = pair[0]; upperLength = length
-                }
-                depth -= 1
-            }
-            lower.pointee = 0; upper.pointee = 0
-        } else {
-            if let links { links[slot] = candidate }
-            var depth = p.depth
-            while candidate != 0 && candidate < value && depth > 0 && best < limit {
-                let delta = Int(value - candidate)
-                if delta > p.windowSize { break }
-                if cur[best] == cur[best - delta] {
-                    let length = Self.length(cur, distance: delta, limit: limit)
-                    if length > best { best = length; result[count] = ZstdMatch(length: length, distance: delta); count += 1 }
-                }
-                if let links { candidate = links[(position - delta) & (p.windowSize - 1)] }
-                else { break }
-                depth -= 1
-            }
         }
         if count > 0 && best == limit {
             let distance = result[count - 1].distance

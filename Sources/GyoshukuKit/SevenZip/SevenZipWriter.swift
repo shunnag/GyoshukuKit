@@ -27,6 +27,7 @@ final class SevenZipWriter {
     private let entryPipeline: OrderedChunkPipeline<EntryJob, EncodedEntry, EntryTag>?
     private let entryConfiguration: EntryCompressionConfiguration
     private var assignedEntryThreads = 0
+    private var waitingBzip2: (job: EntryJob, tag: EntryTag)?
     private let entryCancellation = CompressionCancellation()
     private var earlyEntry: (index: Int, ticket: OrderedChunkPipeline<EntryJob, EncodedEntry, EntryTag>.Early, threads: Int, encoderThreads: Int)?
     // AES と spool は一つの worker に移譲し、完了後は呼出側だけが結果を読む。
@@ -35,13 +36,13 @@ final class SevenZipWriter {
         let input: Input
         let size: UInt64
         let name: String
-        let threads: Int
+        var threads: Int
         let aes: SevenZipAESEncryptor?
         let spool: OrderedEntrySpool
     }
     private struct EntryTag {
         let record: SevenZipRecords.Entry
-        let threads: Int
+        var threads: Int
         var attribution: AdditionAttribution?
         let verification: FileJob?
     }
@@ -152,9 +153,12 @@ final class SevenZipWriter {
 
     deinit { abort() }
 
-    var pendingInputBytes: UInt64 { blocks?.pendingInputBytes ?? (pipeline.pendingInputBytes + (entryPipeline?.pendingInputBytes ?? 0)) }
+    var pendingInputBytes: UInt64 {
+        blocks?.pendingInputBytes ?? (pipeline.pendingInputBytes + (entryPipeline?.pendingInputBytes ?? 0) + (waitingBzip2?.job.size ?? 0))
+    }
 
     func finishAdditions(didEmit: ((UInt64) throws -> Void)?) throws {
+        try submitWaitingBzip2(alone: true)
         try blocks?.flush(position: { self.position }, write: write, didEmit: didEmit)
         try entryPipeline?.drain(didEmit: didEmit, emit: emitEntry)
         try pipeline.drain(didEmit: didEmit, emit: emit)
@@ -162,6 +166,7 @@ final class SevenZipWriter {
 
     func add(name: String, mode: UInt16, size: UInt64, date: Date, read: (Int) throws -> Data) throws {
         try Task.checkCancellation()
+        try submitWaitingBzip2(alone: false)
         if let blocks {
             try reserveSignature()
             try blocks.add(name: name, mode: mode, size: size, date: date, read: read,
@@ -221,7 +226,7 @@ final class SevenZipWriter {
                 guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
             }
             try pipeline.submit(input, tag: ChunkTag(entry: entry, isLast: remaining == 0), isLast: remaining == 0,
-                                weight: UInt64(input.count), emit: emit)
+                                weight: UInt64(input.count), entrySize: size, emit: emit)
         }
         if size == 0 {
             guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
@@ -264,7 +269,7 @@ final class SevenZipWriter {
     func supportsEarlyEntry(size: UInt64) -> Bool {
         guard options.resolvedCompressionThreads >= 4, options.password == nil, !Self.testingOldDrain else { return false }
         if let blocks { return blocks.supportsEarlyEntry(size: size) }
-        guard supportsStreamEntry(size: size), entryPipeline?.hasReservedItem == false, pipeline.pendingInputBytes == 0 else { return false }
+        guard waitingBzip2 == nil, supportsStreamEntry(size: size), entryPipeline?.hasReservedItem == false, pipeline.pendingInputBytes == 0 else { return false }
         if options.sevenZipMethod == .bzip2 {
             let threads = min(ParallelBzip2StreamEncoder.estimatedChunkCount(size: size, level: options.bzip2Level),
                 max(2, entryConfiguration.codecThreads / 2))
@@ -303,6 +308,7 @@ final class SevenZipWriter {
 
     // sourceの署名とfd上限は既存FileJobに任せ、長い入力をworkerから直接読む。
     func add(name: String, mode: UInt16, date: Date, file: FileJob) throws {
+        try submitWaitingBzip2(alone: false)
         if let blocks, blocks.hasEarlyEntry(index: file.index) {
             try reserveSignature()
             try blocks.addEarlyEntry(name: name, mode: mode, date: date, file: file, position: { self.position }, write: write)
@@ -334,7 +340,6 @@ final class SevenZipWriter {
         let reservedCodec = streamed && entryConfiguration.longPoleThreads > 0
         let normalCodecs = entryConfiguration.codecThreads - entryConfiguration.longPoleThreads
         let finderThreads = streamed && options.sevenZipMethod == .lzma ? min(2, normalCodecs) : 1
-        // 通常の項目窓は逐次codecを使い、長いstreamだけ内側spliceへ空き枠を渡す。
         let pieces = streamed && options.sevenZipMethod == .bzip2
             ? ParallelBzip2StreamEncoder.estimatedChunkCount(size: record.size, level: options.bzip2Level) : finderThreads
         // LZMAの追加finderも、BZip2の片と同じcodec予算の内側から借りる。
@@ -348,15 +353,39 @@ final class SevenZipWriter {
         let job = try spool.map { EntryJob(input: input, size: record.size, name: record.name, threads: threads,
             aes: try encryptors.make(), spool: $0) }
         let normalThreads = reservedCodec ? 0 : threads
-        assignedEntryThreads += normalThreads
-        Self.testingWillSubmit?(record.name, entryPipeline.pendingCount, streamed, threads)
         let verification: FileJob?
         if case .file(let file) = input { verification = file } else { verification = nil }
-        try entryPipeline.submit(job, tag: EntryTag(record: record, threads: normalThreads, attribution: attribution,
-            verification: verification), weight: min(record.size, UInt64(EntryCompressionConfiguration.inputLimit)), reserved: streamed, emit: emitEntry)
+        let tag = EntryTag(record: record, threads: normalThreads, attribution: attribution, verification: verification)
+        if !streamed, options.sevenZipMethod == .bzip2, normalCodecs > 1, entries.isEmpty, appendedEntries.isEmpty,
+           earlyEntry == nil, entryPipeline.pendingCount == 0, case .data(let data) = input, let job,
+           ParallelBzip2StreamEncoder.prefersSplice(data, level: options.bzip2Level) {
+            waitingBzip2 = (job, tag)
+            return
+        }
+        try enqueue(job, tag: tag, streamed: streamed)
+    }
+
+    private func submitWaitingBzip2(alone: Bool) throws {
+        guard var pending = waitingBzip2 else { return }
+        waitingBzip2 = nil
+        if alone {
+            let pieces = ParallelBzip2StreamEncoder.estimatedChunkCount(size: pending.job.size, level: options.bzip2Level)
+            pending.job.threads = min(pieces, entryConfiguration.codecThreads)
+            pending.tag.threads = pending.job.threads
+        }
+        try enqueue(pending.job, tag: pending.tag, streamed: false)
+    }
+
+    private func enqueue(_ job: EntryJob?, tag: EntryTag, streamed: Bool) throws {
+        guard let entryPipeline else { throw WriterError.invalidState }
+        assignedEntryThreads += tag.threads
+        Self.testingWillSubmit?(tag.record.name, entryPipeline.pendingCount, streamed, job?.threads ?? tag.threads)
+        try entryPipeline.submit(job, tag: tag, weight: min(tag.record.size, UInt64(EntryCompressionConfiguration.inputLimit)),
+                                 reserved: streamed, emit: emitEntry)
     }
 
     func drainPending() throws {
+        try submitWaitingBzip2(alone: false)
         try blocks?.drainPending(position: { self.position }, write: write)
         if let entryPipeline, entryPipeline.pendingCount > 0 { try entryPipeline.drain(emit: emitEntry) }
         if pipeline.pendingInputBytes > 0 { try pipeline.drain(emit: emit) }
@@ -364,6 +393,7 @@ final class SevenZipWriter {
 
     // batch外のfinish / addは従来どおり原因をそのまま返す。入力や出力の窓は維持する。
     func clearBatchAttributions() {
+        waitingBzip2?.tag.attribution = nil
         entryPipeline?.updatePendingTags { $0.attribution = nil }
         blocks?.clearBatchAttributions()
     }
@@ -394,6 +424,7 @@ final class SevenZipWriter {
 
     func finish() throws {
         try Task.checkCancellation()
+        try submitWaitingBzip2(alone: true)
         try reserveSignature()
         try blocks?.flush(position: { self.position }, write: write)
         try entryPipeline?.finish(emit: emitEntry)
@@ -432,6 +463,7 @@ final class SevenZipWriter {
     func abort() {
         guard !finished, !aborted else { return }
         aborted = true
+        waitingBzip2 = nil
         entryCancellation.cancel()
         entryPipeline?.abandonAndWait()
         // chunk worker は入力 Data と結果だけを所有し、出力 file は呼出側だけが触る。
@@ -495,6 +527,7 @@ final class SevenZipWriter {
     func endEntries() throws -> [AppendedEntry] {
         guard !finished, !aborted, isAppend else { throw WriterError.invalidState }
         try Task.checkCancellation()
+        try submitWaitingBzip2(alone: true)
         try blocks?.flush(position: { self.position }, write: write)
         try entryPipeline?.finish(emit: emitEntry)
         try pipeline.finish(emit: emit)

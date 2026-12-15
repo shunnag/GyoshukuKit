@@ -13,17 +13,17 @@ Xcode 26 / Swift 6.3 はビルドできても release で誤動作するため�
 
 ## インストール
 
-Swift Package Manager で GyoshukuKit 0.20.0 を追加します。
+Swift Package Manager で GyoshukuKit 0.21.0 を追加します。
 
 ```swift
 // Package.swift の dependencies
-.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.20.0"))
+.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.21.0"))
 
 // 利用側 target の dependencies
 .product(name: "GyoshukuKit", package: "GyoshukuKit")
 ```
 
-KaitoKit 0.24.x（0.24.0 以上、0.25.0 未満）が依存として自動で解決されます。利用側でも KaitoKit を指定している場合は、この範囲に合わせてください。
+KaitoKit 0.26.x（0.26.0 以上、0.27.0 未満）が依存として自動で解決されます。利用側でも KaitoKit を指定している場合は、この範囲に合わせてください。
 依存解決の仕組みと開発時の配置は[導入の詳細](Documentation/installation.md)を参照してください。
 
 ## クイックスタート
@@ -162,11 +162,11 @@ writer / updater は開始時に一度解決し、codec・項目サイズ・メ�
 GyoshukuKit is a pure-Swift archive writer for ZIP, 7z, tar variants, LHA and Apple Archive, with ZIP / 7z encryption and single-file compression. It depends on KaitoKit for reading. You can create Apple Archives or convert other supported formats to .aar. Editing or converting an existing Apple Archive is refused to protect its metadata. Existing tar.lzfse archives can be edited through a full rewrite.
 
 Requirements: macOS 26+ on Apple Silicon at runtime; Xcode 27 / Swift 6.4+ to build. Xcode 26 / Swift 6.3 release builds are unsupported; the manifest does not enforce this requirement.
-KaitoKit 0.24.x (>= 0.24.0, < 0.25.0) is resolved automatically as a dependency.
+KaitoKit 0.26.x (>= 0.26.0, < 0.27.0) is resolved automatically as a dependency.
 
 ```swift
 // Package.swift dependencies
-.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.20.0"))
+.package(url: "https://github.com/shunnag/GyoshukuKit.git", .upToNextMinor(from: "0.21.0"))
 // Target dependencies
 .product(name: "GyoshukuKit", package: "GyoshukuKit")
 ```

@@ -36,7 +36,7 @@ final class ZipEntryCompressor {
         }
         let xz = method == .xz ? try ParallelXZCompressor(threads: configuration!.threads,
             chunkSize: configuration!.pieceSize, allowsLightChunks: configuration!.properties == nil, inlineSingleThread: inlineSingleThread,
-            encoder: configuration!.encoder) : nil
+            assistance: configuration, encoder: configuration!.encoder) : nil
         let compressor: DeflateCompressor?
         if method == .deflate {
             if let deflateCompressor {

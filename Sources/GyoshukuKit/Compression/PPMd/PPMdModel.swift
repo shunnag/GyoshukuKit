@@ -222,6 +222,13 @@ struct PPMdEncodingModel: ~Copyable {
             }
             previousSuccess = 0
             s &+= 6
+            while end &- s >= 96 {
+                let first = stateWord(s), second = stateWord(s &+ 6)
+                let third = stateWord(s &+ 12), fourth = stateWord(s &+ 18)
+                if first & 255 == value || second & 255 == value || third & 255 == value || fourth & 255 == value { break }
+                accumulated &+= (first >> 8) &+ (second >> 8) &+ (third >> 8) &+ (fourth >> 8)
+                s &+= 24
+            }
             repeat {
                 let state = stateWord(s), f = state >> 8
                 if state & 255 == value {
@@ -271,13 +278,25 @@ struct PPMdEncodingModel: ~Copyable {
             let escape = escapeFrequency(masked: masked, variantI: variantI)
             let start = stats(minContext), end = start &+ 6 &* number(minContext, variantI: variantI)
             var s = start, accumulated = 0
-            // suffix で一致するまで累積し、その残りは SDK 同様に 2 state ずつ合計する。
+            while end &- s >= 96 {
+                let first = stateWord(s), second = stateWord(s &+ 6)
+                let third = stateWord(s &+ 12), fourth = stateWord(s &+ 18)
+                if first & 255 == value || second & 255 == value || third & 255 == value || fourth & 255 == value { break }
+                accumulated &+= maskedFrequency(first) &+ maskedFrequency(second)
+                accumulated &+= maskedFrequency(third) &+ maskedFrequency(fourth)
+                s &+= 24
+            }
             repeat {
                 let state = stateWord(s), sym = state & 255, f = state >> 8
                 if sym == value {
                     let low = accumulated, selectedState = s
                     var total = accumulated &+ escape.frequency
                     if ((end &- s) / 6) & 1 != 0 { total &+= f; s &+= 6 }
+                    while end &- s >= 24 {
+                        total &+= maskedFrequency(stateWord(s)) &+ maskedFrequency(stateWord(s &+ 6))
+                        total &+= maskedFrequency(stateWord(s &+ 12)) &+ maskedFrequency(stateWord(s &+ 18))
+                        s &+= 24
+                    }
                     while s != end {
                         total &+= frequency(s) & Int(mask[symbol(s)])
                         total &+= frequency(s &+ 6) & Int(mask[symbol(s &+ 6)])
@@ -299,6 +318,10 @@ struct PPMdEncodingModel: ~Copyable {
             try coder.encode(start: accumulated, size: total &- accumulated, total: total, normalize: false, variantI: variantI, emit: emit)
             clearMask(start: start, count: number(minContext, variantI: variantI))
         }
+    }
+
+    @inline(__always) private func maskedFrequency(_ packed: Int) -> Int {
+        (packed >> 8) & Int(mask[packed & 255])
     }
 
     @inline(__always) private func clearMask(start: Int, count: Int) {

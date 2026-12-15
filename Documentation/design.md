@@ -32,8 +32,8 @@ GyoshukuKit ──依存──> KaitoKit
 書庫の**更新**(追加・削除・改名)は、生き残る entry を再圧縮せずに運ぶために
 既存書庫を読む必要がある。その堅い parser は KaitoKit が既に持っているので、
 二つ目の ZIP parser は書かない。開発中は `.package(path: "../KaitoKit")`、
-release では `.upToNextMinor(from: "0.24.0")` の tag 参照を使う。
-GyoshukuKit 0.20.0 は KaitoKit 0.24.x に依存する。`@_spi` は SemVer の保証外で、
+release では `.upToNextMinor(from: "0.26.0")` の tag 参照を使う。
+GyoshukuKit 0.21.0 は KaitoKit 0.26.x に依存する。`@_spi` は SemVer の保証外で、
 `public import KaitoKit` により公開 API にも KaitoKit の型を含むため、次の minor は再検証が必要。
 隣接 checkout の自動選択と、SwiftPM / Xcode の `checkouts/` 内では tag を使う規則は維持する。
 
@@ -236,10 +236,15 @@ block数mのchunk CRCをCとして全体CRCを `rotl(crc, m) XOR C` で結合し
 Mac miniの事前probeでは連結streamをZIP / 7zに入れると7zzが最初のstreamだけを展開し
 rc=2・切詰め、Python zipfileはBad CRC-32、bsdtarも失敗したため、このspliceを採る。
 tar.bz2の `ParallelBzip2Compressor` は従来の連結streamと固定幅 `5 × level × 100000` を保つ。
+最初のchunkを一つも投入せずに終端を迎えた場合は、外側のworkerを使わず呼出側でそのchunkをspliceできる。
+入力capをそのchunk長とし、全量をfinish=trueで一度に渡す。通常の連結streamの切断位置は変えない。
 単独.bz2は `SingleStreamWriter` が通常fileの既知サイズを `ParallelBzip2StreamEncoder` へ渡す。
 
 ZIP（一括disk追加も含む）と非solid/filterなし7zの項目窓上限は `5 × B` とし、levelだけで固定する。
-上限以下は項目窓で各workerをthreads=1にし、複数項目を並列に圧縮する。
+上限以下は原則として項目窓で各workerをthreads=1にし、複数項目を並列に圧縮する。
+非solid/filterなし7zでは先頭の対象項目を次の追加か確定まで保留できる。次の追加・明示drainでは従来どおり1枠、
+単独で確定した場合のみ推定片数と予算の小さい方を使って項目内を並列化する。
+この保留とtar.bz2の終端最適化は2枠以上かつ `125000 × level` byte以上で、両端各1024 byteを除いた部分が単一値でない場合に限る。
 ZIPの一括disk追加も同じ上限で先読みし、先行項目を窓に保持する。
 上限を超える項目は項目窓をdrainし、入力サイズ別のchunk幅で内側threadsを使う。
 項目窓の上限は全levelで8 MiB cap未満なので強制切断されず、逐次libbz2とspliceのbyteは一致する。
@@ -295,6 +300,11 @@ KaitoKit `Codecs/LHA/LHAStaticHuffmanDecoder.swift` のparameter表を照合し�
 
 level6の候補順・同長一致の選び方・block境界・bit列は従来と同じ。既存入力の凍結byteを
 `Tests/Fixtures/lha-methods`、大きいmemberの凍結hashを `LHAWriterStreamedMemberIdentityTests` で固定する。
+探索は 1 起点の絶対位置を `SIMD4<UInt32>` に新しい順で保持し、辞書内の 4 件を調べてから
+最後の候補の slot に進む。0 は終端。探索上限は全 level で 4 の倍数。距離 1 の連続一致は
+4 件登録後、同一の 3 byte が続く区間だけ位置をまとめて進め、末尾 2 byte は再計算する。
+転送単位は 1 MiB + 履歴以内。作業領域は head 1 MiB、辞書 128/512/1024 KiB、
+command 最大 128 KiB（別途入力・出力と符号表）。辞書一周後の一致も旧版の hash で検証する。
 `lhaLevel` は他のlevelと同じく出力作成前に1...9を検証する。storedでも不正なlevelは拒否する。
 `.stored` はspool・encoder・parallel pipelineを作らず、I/O chunkで本文とCRCを進めてheaderを確定する。
 通常の圧縮もmember全体が縮まなければ `-lh0-` に落とし、directoryは常に `-lhd-` にする。
@@ -442,7 +452,7 @@ pax/sparse header 群の変更、comment の global header、所有者と未変�
 運ぶ chunk は新 image の一つの連続する source 区間に収まるものだけとする。
 gzip はさらに直前 32 KiB も同じ source 区間に収め、BFINAL を途中へ運ばない。
 残りの橋を `TarChunkCutter(limits:)` で切る。`TarChunkLimits` は詰める上限 packing と片の上限 piece を持つ。
-gzip は両方1 MiB、bzip2 は両方5 × level × 100,000 B。xz は packing が
+gzip は両方1 MiB（速さ優先では両方128 KiB）、bzip2 は両方5 × level × 100,000 B。xz は packing が
 `ParallelXZCompressor.memberPackingSize`（4 MiB）、piece が `defaultBlockSize`（16 MiBの片）。
 header 群・本文・詰め物を合わせて packing を越える member は header 群と本文を分け、
 それぞれ piece ごとに切る。小さな member は packing まで詰め、終端は独立する。
@@ -709,12 +719,12 @@ writer の addEntry も単一の `reserveEntryName` / `existingPathCheck` より
 | ZIP Deflate | `t × DeflateBlock.size`（ZipCrypto は 0） |
 | ZIP XZ | `max((t + 1) × 片, 項目窓の上界)`（大項目は終了時にblockを全て出力） |
 | tar | 0 |
-| tar.gz | `(t + 1) × DeflateBlock.size` |
+| tar.gz | `(t + 1) × options.deflatePieceSize` |
 | tar.bz2 | `(t + 1) × (5 × bzip2Level × 100,000)` |
-| tar.zst | `t × max(4 MiB, level の window)`（t はメモリ予算で解決） |
+| tar.zst | `t × ZstdWriterConfiguration.chunkSize`（t はメモリ予算で解決） |
 | tar.xz | `t × 16 MiB + 4 MiB + (t > 1 ? (t + 1) × 64 KiB : 0)` |
 | 7z LZMA2 | `t × 16 MiB` |
-| 7z Deflate | `t × 1 MiB` |
+| 7z Deflate | `t × options.deflatePieceSize` |
 | 非solid/filterなし7z LZMA / PPMd | `t > 1 ? t × 16 MiB : 0` |
 | 非solid/filterなし7z Copy | 0 |
 | 7z solid / filter | `f × (solidならblockSize、非solidなら16 MiB)`（disk上の入力。fはfolder窓）BZip2はさらに`(t+1+f) × 8 MiB` |
@@ -859,7 +869,7 @@ method ID と coder の flags は `inbox/lzma-sdk-26.03/DOC/Methods.txt` と `DO
 `SevenZipEditModel.Coder` は method ID の byte 列・任意の properties・入出力数を持ち、writer と updater は
 `SevenZipHeaderSerializer.coder` で共通に直列化する。LZMA・PPMd・BCJ / ARM64 / Delta も同じ表現で記録する。
 `SevenZipChunkPipeline` は既存の `OrderedChunkPipeline` 上で LZMA2 と Deflate を並列化する。
-Deflate は `DeflateBlock` の最大1 MiB入力と直前の末尾32 KiBを辞書に使い、最後だけ Z_FINISH、
+Deflate は `DeflateBlock` の最大1 MiB（速さ優先128 KiB）入力と直前の末尾32 KiBを辞書に使い、最後だけ Z_FINISH、
 中間は Z_SYNC_FLUSH で一つの byte-aligned raw stream に連結する。7zz の検査・展開で受理を確認する。
 LZMA は `LZMAEncoder` を folder ごとに保持し、size を expectedSize に渡して EOS 無しで一度だけ finish する。
 solid folder の再圧縮と追加も WriterOptions 全体を FolderEncoder に渡すので方式・level・extreme が揃う。
@@ -1521,6 +1531,12 @@ BT4 の木の走査は son（8 MiB 辞書で 64 MiB）と 4 byte hash 表（16 M
   候補は最大長273 byteまで確定しているため、後の limit や確率stateのresetに左右されず出力は同じになる。
   unpack limit（入力末尾）まで処理した場合は cache は空になる。`LZMAPairedFinderTests` が逐次の `matches` と候補列・hash/son の全 byte を
   比較し、push 幅・既知サイズ・finder thread 数・LZMA2 の 2 MiB 境界で bytes が変わらないことを検査する。
+- BT4 の 2 位置同時検索では 8 byte が残る間だけ big endian の語を比較し、最初に異なる byte の位置と
+  辞書順を同じ load から得る。末尾は byte 比較に戻し、逐次検索は別実装で差分検査する。
+- 同一 byte の連続で直前の位置が 3 個すべての hash の先頭、かつ各位置で距離 1 の一致が `niceLen` に
+  達する場合だけ、8 位置以上の更新をまとめる。BT4 の子は直前の組を繰り返しコピーし、hash は最後の
+  位置に更新する。環状表の端を越えず、位置正規化の直前は通常処理に戻す。非同期 finder は短い候補の
+  予約枠も含め各位置で逐次版と同じ 3 レコードを出力する。HC4 と通常の一致長の延長は変更しない。
 
 f5b23c5 との比較（同じ Mac、他 worktree の作業と並行、各3回の最良値、noisy）: 32 MiB の辞書語 text の raw LZMA1
 level 6 で単一 thread の user 時間 0.74 倍、finder 2 thread の wall 0.67 倍。lab の単体計測では level 4 / 9e も
@@ -1528,7 +1544,8 @@ level 6 で単一 thread の user 時間 0.74 倍、finder 2 thread の wall 0.6
 .lzma / .lz / .xz / 7z / ZIP の出力 SHA-256 は f5b23c5 と一致した。
 
 pushの64 KiB処理境界と`process(limit:reserve:)`を保つ。投機的な先読みは`available >= 273`の位置までとし、
-最後の272位置はparserが要求した範囲だけ、その時点の`limit`で生成する。短いpushでまだ確定しない長さを記録しない。
+追記の可能性がある間、最後の272位置はparserが要求した範囲だけ、その時点の`limit`で生成する。
+rawのfinishとLZMA2の最終drainではもう追記しないため、最後まで先読みできる。pack上限で中断しても同じ入力末尾を使う。
 sizeMismatchはThreadをjoinしつつ表・未消費候補を保持し、再試行時に同じ状態からThreadを再開する。
 processから戻る前にfinderをpauseし、入力追記と`compact()`はworkerの読取り完了後に行う。
 compactでは未消費候補の距離を保ち、workerのwindow位置だけdrop分ずらす。finishの小さいlimitにも同じ規則を適用する。
@@ -1543,7 +1560,19 @@ ZIPのstreamed大項目、7zのlong-poleだけ、解決済みcompressionThreads�
 通常項目窓は1。7zはlong-poleのparser+finderに要求core数の内側から二枠を予約し、通常窓には残りを渡す。
 要求2では専用long-pole枠を作らず、通常jobをdrainして二枠を貸す。folderのメモリと入力窓は二重に予約しない。
 ZIPは通常窓を要求数−1以下にしてfinder用一core・buffer一組を別予約し、非待機の貸出しで同時に一つの大項目だけMTにする。
-他のstreamed項目は1で進める。LZMA2のchunk境界・finder並列数とlzipのmember並列は従来通り。
+他のstreamed項目は1で進める。
+
+自前LZMA2（XZ・7z・ZIP XZ）とlzipは片の境界・最大同時片数・入力窓を変えない。軽量枠や先行処理を併用しない窓で、
+未着手分を含めてもworker枠が余れば、片内のfinderがもう一枠を占有してよい。着手と同じlockで予約し、成否によらず
+encoderの終了時に解放する。追加メモリは二つ目のencoder用予約以下に制限する。既知の総サイズから求まる片数または
+一括追加件数が窓の半分を超える時、128 KiB未満、等間隔の16か所が同じ単一byteの反復と見える時は貸し出さない。
+未知サイズや逐次addでは将来の投入を予測しない。試料の誤判定は所要時間だけを変える。
+
+BT4の距離1の連続候補は終了offset上位bitで表し、消費時に1候補を復元する。HC4は初回の末尾最大4096 byteの
+4 byte反復が多い時に、workerがhash表を更新し、parserが履歴リンクを更新・走査する。各々が同じ論理位置で
+自分の表だけを正規化する。4 byte用のheadは連続させ、skipは辞書の折返しと正規化境界で区切って転送する。
+反復が少ない場合はworkerが候補全体を作る。HC4の長さは2〜273で厳密に増加するので、候補枠を1位置272個にして
+3種類のheadを置いても従来の予約内に収まる。位置・長さ・距離と圧縮結果は逐次版と同じに保つ。
 
 `GYOSHUKU_LZMA_MT_BENCHMARK=1 swift test -c release --disable-sandbox -debug-info-format none
 -Xswiftc -enable-testing --filter LZMAMultithreadedBenchmarkTests`でtext/Mach-O/randomを各3回測る。
@@ -1702,7 +1731,8 @@ git diff --stat
 LZMA_Alone は自前 LZMA1 の逐次単一 stream。properties 1 byte、dictionary LE32、
 未知サイズ `UInt64.max` の13 byte headerを出し、EOSで閉じる。`lzmaLevel` の nil は6で、
 extreme は nil にも適用する。従来の ZIP / 7z の nil と extreme の解決は変えない。
-LZ4 は content checksum 付き単一 frame、4 MiBの独立blockを並列化する。レベルは一つ。
+LZ4 は content checksum 付き単一 frame、通常4 MiBの独立blockを並列化する。レベルは一つ。
+速さ優先の単独だけは8 MiB以下を256 KiB、8 MiB超〜32 MiBを1 MiBに縮め、BDにも反映する。
 `finishAdditions` は組立中blockを区切ってdrainし、frameは `finish` まで閉じない。
 Brotli は Apple の固定level 2、逐次単一stream。compressはblock modeのLZW、maxbits 16で逐次処理する。
 
@@ -1748,7 +1778,7 @@ sourceをlstatし、通常ファイル以外（directory / symlinkを含む）�
 先に出力存在を検査するが、最終renameも排他的なので読取中に現れたfileを上書きしない。
 失敗・Task cancellation・Progress.cancelでは `ArchiveOwnedFile` のpath/fd照合で自分のinodeだけを削除する。
 
-gzipは決定的header（FNAMEなし、MTIME 0、OS=3）と1 MiBの並列deflate block。
+gzipは決定的header（FNAMEなし、MTIME 0、OS=3）と1 MiB（速さ優先128 KiB）の並列deflate block。
 bzip2は上の入力サイズ別chunk幅でblockを並列圧縮し、単一streamへspliceする。tar.bz2の独立stream連結とは経路を分ける。
 XZは単一stream内の独立blockで、nilはApple、指定levelは自前LZMA2。
 LZMA / lzipのnilは自前level 6、extreme対応。LZ4は単一level、BrotliはApple固定level 2、compressはmaxbits 16。
@@ -1802,6 +1832,11 @@ Array の bounds check を除いた。heap offset は最大 1 GiB 内、頻度�
 取消しを 4096 byte ごとの内側 loop の入口で確認し、記号ごとの判定を省く。
 model の計算式・復元方法・framing は変えない。
 追加保持量の 192 KiB 上限、per-worker reservation、4096 byte ごとのキャンセル確認、64 KiB の排出は維持する。
+
+2026-12-14: H / I の通常探索（先頭一致の後）と suffix 探索は、残り 16 state 以上なら 4 個の
+LE UInt16 を先読みし、全て不一致のときだけ 24 byte 進めて頻度をまとめて加算する。一致を含む組と
+末尾は逐次探索で同じ low を得る。suffix の一致後も同じ packed 語で mask 適用後の頻度を 4 個、
+端数を 2 個ずつ合計する。ZIP の EOF -1 は Int のまま比較し、0xff と区別する。純 Swift のまま。
 記号 loop 内の retain と class の動的な排他アクセスの範囲は、
 `-O -wmo` の特殊化された encode 関数の SIL では未検証。
 
@@ -2335,14 +2370,27 @@ XCTestには `-Xswiftc -enable-testing` を指定し、上の非XCTest表との�
 全19 levelのframeを保存・CLI復号照合し、速度の7回交互測定とprofileの単回encodeを別々に行う。
 全sample・負荷・source / corpusのSHA-256を記録し、最速値とframe byte数を集計する。
 
+### Zstandard の探索と費用表（2026-12-15）
+
+レベル6…12の行検索では SIMD の比較結果を逆順のビットにし、直前のスロットが最下位になるよう回転する。
+深さで制限して最下位の1から順に調べる。128列は64列ずつに分け、深さの制限は後半でも行頭から数える。
+
+最適パーサでは隣接2位置の4 byteハッシュが異なる場合、独立な木を交互に辿る。
+短い辞書は入力順のまま。2位置目の根を書き込む先は、1位置目から窓幅−1の候補と重なるため、
+2本の子リンクを予備スロットに書き、両方の探索を終えてから反映する。ハッシュが同じ場合と末尾は単独で辿る。
+経路復元では長さ0をリテラル、他を一致とし、距離を遷移後の `reps.a` から得る。
+費用表は1ブロックの頻度・追加ビット数の上限と精度256に基づく `UInt16`、累積費用は `Int`。
+ブロック長や精度を変更するときは再評価する。1 worker あたり約3.5 MiB 削減。
+試行別の計測値は KaitoFinder の `Documentation/verification/codec-speed-20261214/` に記録した。
+
 ### Zstandard の writer 接続（2026-10-06）
 
 公開 API は `ArchiveFormat.tarZstd`、`SingleStreamFormat.zstd`、`CompressionMethod.zstd = 93`。
 `WriterOptions.zstdLevel` は1...19、既定3。参照 encoder の parameter と同一ではない自前 preset を使う。
 範囲外は `invalidOption("zstdLevel")`。既定の書庫形式・ZIP Deflate・既存 codec の framing は変えない。
 
-`ZstdWriterConfiguration` は片を `C = max(4 MiB, properties.windowSize)` にする。
-現行 preset はレベル1...12で4 MiB、13...19で8 MiB。`ParallelZstdCompressor` は
+`ZstdWriterConfiguration` は通常 `C = max(4 MiB, properties.windowSize)` にする。
+現行 preset はレベル1...12で4 MiB、13...19で8 MiB。速さ優先ではレベル1...5で256 KiB、6...19で512 KiB。`ParallelZstdCompressor` は
 `TarChunkCutter` と `OrderedChunkPipeline` を使い、片ごとに独立した `ZstdFrameEncoder` を作る。
 frame は既知の content size と content checksum を必ず持ち、辞書 ID は使わない。
 [RFC 8878 §3.1](https://www.rfc-editor.org/rfc/rfc8878.html#section-3.1) の frame 連結で
@@ -2578,7 +2626,8 @@ tar.xz / tar.lzは作成時に総入力不明のため従来幅を保持し、�
 Copyの既定は保持。ファイルはfolder間に割らず、大ファイルは単独folder。LZMA1 / PPMdの
 一モデルを分割せず、folderを増やして並列化する。
 
-ZIP ZstandardはC=`max(4 MiB, window)`より大きいentryだけ独立frameにする。
+ZIP Zstandardは速さ優先の片上限C（レベル1...5で256 KiB、6...19で512 KiB）より大きいentryだけ独立frameにする。
+独立frameの予約が予算を超えた場合は従来通り単一frameへ戻す。
 frameごとの既知content sizeとchecksumを保ち、RFC 8878 §3.1の順序で連結する。
 逐次・一括追加・AES / ZipCrypto・rewriter / updaterの共有sinkで同じpayloadを扱う。
 一括disk追加は16 MiB以下でも片上限を超えたentryを共有の葉worker窓へ渡し、
@@ -2620,4 +2669,8 @@ scalar 経路を維持する。圧縮結果は逐次 libbz2 と全 byte を照�
 
 記録する欄は種別 TYP、POSIX パス PAT、symlink の LNK、権限 MOD、秒単位の更新日時 MTM、通常ファイルの DAT と、指定時の UID / GID。`aa archive` が付ける FLG・CTM・XAT・ACL・HLC を復元できないため、`ArchiveRewriter.open` は入力が Apple Archive なら reader の索引を作る前に拒否する。`probe(reader:format:)` も同じ入力形式の制限を適用する。新規作成や他形式からの変換では、`probe(entries:format: .appleArchive)` で出力する名前・種別を検査できる。空の一覧も受理する。
 
-単独 .lzfse と tar.lzfse は `LZFSEStreamEncoder` が Apple Compression の `COMPRESSION_LZFSE` で逐次符号化する。tar.lzfse の編集は `ArchiveRewriter` が tar の member を運び、stream 全体を再圧縮する。
+単独 .lzfse と tar.lzfse は既定では `LZFSEStreamEncoder` が Apple Compression の `COMPRESSION_LZFSE` で逐次符号化する。tar.lzfse の編集は `ArchiveRewriter` が tar の member を運び、stream 全体を再圧縮する。
+
+速さ優先の `ParallelLZFSECompressor` は入力を128 KiB片に詰め直し、`OrderedChunkPipeline` で `compression_encode_buffer` を並列実行する。片の組立前に空き枠を待ち、未出力入力は組立中を含め `resolvedCompressionThreads × 128 KiB` 以下。1枠なら同じ境界を呼出元で処理する。`finishAdditions` で端数を含め順番に drain して進捗を通知し、tar 終端は次の片として処理する。
+
+出力バッファは入力長 + stored header 8 byte + 終端4 byte。長さ0の戻り値では `bvx-` と長さ（UInt32 LE）、入力本体を直接出力する。それ以外は符号化結果の末尾4 byte が `bvx$` であることを確認し、その4 byte だけを取り除く。空入力では長さ0の `bvx-` を出力する。`finish` の最後に `bvx$` を一度だけ付けるため、独立 stream の連結ではない。Apple Archive は別経路。

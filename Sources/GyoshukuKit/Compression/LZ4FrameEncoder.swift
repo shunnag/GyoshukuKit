@@ -9,6 +9,7 @@ private import Compression
 // COMPRESSION_LZ4 の Apple 独自 wrapper は標準 LZ4 frame の中に入れない。
 final class LZ4FrameEncoder {
     static let blockSize = 4 * 1024 * 1024
+    private let blockLimit: Int
     private let contentSize: UInt64?
     private let pipeline: OrderedChunkPipeline<Data, Data, Void>
     private var input = Data()
@@ -23,9 +24,12 @@ final class LZ4FrameEncoder {
     /// 一つの frame 内の独立 block を並列化する。入力と結果の枠は threads 個まで。
     /// contentSize が既知なら header に記録し、finish 時にも一致を検査する。
     init(contentSize: UInt64? = nil, blockChecksums: Bool = false,
-         threads: Int = WriterOptions().resolvedCompressionThreads) throws {
+         threads: Int = WriterOptions().resolvedCompressionThreads, speedSize: UInt64? = nil) throws {
         guard WriterOptions.compressionThreadsRange.contains(threads) else { throw WriterError.invalidOption("compressionThreads") }
         self.contentSize = contentSize
+        if let speedSize, speedSize <= 8 << 20 { blockLimit = 256 << 10 }
+        else if let speedSize, speedSize <= 32 << 20 { blockLimit = 1 << 20 }
+        else { blockLimit = Self.blockSize }
         self.blockChecksums = blockChecksums
         pipeline = OrderedChunkPipeline(threads: threads) { input in
             try Self.encodeBlock(input, checksum: blockChecksums)
@@ -53,7 +57,8 @@ final class LZ4FrameEncoder {
             }
             if data.isEmpty && !finish { return }
             if !started {
-                var descriptor = Data([0x64 | (blockChecksums ? 0x10 : 0) | (contentSize == nil ? 0 : 0x08), 0x70])
+                let blockCode: UInt8 = blockLimit == 256 << 10 ? 0x50 : blockLimit == 1 << 20 ? 0x60 : 0x70
+                var descriptor = Data([0x64 | (blockChecksums ? 0x10 : 0) | (contentSize == nil ? 0 : 0x08), blockCode])
                 if let contentSize { descriptor.le(contentSize) }
                 var header = Data()
                 header.le(UInt32(0x184D2204))
@@ -68,14 +73,14 @@ final class LZ4FrameEncoder {
                 if input.isEmpty {
                     // 組立中の block も枠に含め、大入力を渡されても先読みは増やさない。
                     try pipeline.waitForCapacity { _, result in try emit(result!) }
-                    input.reserveCapacity(Self.blockSize)
+                    input.reserveCapacity(blockLimit)
                 }
-                let count = min(Self.blockSize - input.count, data.endIndex - offset)
+                let count = min(blockLimit - input.count, data.endIndex - offset)
                 let piece = data[offset..<(offset + count)]
                 input.append(piece)
                 checksum.update(piece)
                 offset += count
-                if input.count == Self.blockSize { try submit(emit: emit) }
+                if input.count == blockLimit { try submit(emit: emit) }
             }
             size = nextSize
             if finish {

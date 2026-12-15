@@ -118,7 +118,9 @@ final class FilterSpeedDifferentialTests: XCTestCase {
         var random = Random(seed: 0x12_16_2A)
         let text = Data(String(repeating: "Swift LZW 辞書、幅変更、CLEAR と bit group の比較。0123456789\n", count: 1800).utf8)
         let noise = random.data(524_291)
-        let samples = [text, noise, text + noise + text]
+        let repeated = Data(repeating: 0x63, count: 65_537)
+        let periodic = Data(String(repeating: "ABCD", count: 16_385).utf8)
+        let samples = [text, noise, text + noise + text, repeated, periodic + noise.prefix(4097) + repeated]
         for maxbits in 12...16 {
             for (index, input) in samples.enumerated() {
                 let reference = try ReferenceLZWStreamEncoder(maxbits: maxbits)

@@ -1,9 +1,39 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import GyoshukuKit
 
 @MainActor
 final class LH5EncoderTests: XCTestCase {
+    func testRunRegistrationWithFullHistoryAndRingWrapMatchesOriginalBitstream() throws {
+        var input = Data()
+        for index in 0..<80 {
+            for count in [1, 2, 3, 9, 10, 11, 12, 255, 256, 257, 258] {
+                input.append(Data(repeating: 0x41, count: count))
+                input.append(contentsOf: [UInt8(index), UInt8(truncatingIfNeeded: count), 0x41])
+            }
+        }
+        input.append(Data(repeating: 0x41, count: 513))
+        let cases: [(LHACompressionMethod, Int, String)] = [
+            (.lh5, 1, "fa5630e6f6776fb6360e67e3db7bea697fa9ff5380a31988f679f2eb13539d00"),
+            (.lh5, 6, "403d639ef42fcfbbc21aaa960f40da9b28619a435202f0b3ea0a34d0f3d4dcbb"),
+            (.lh5, 9, "565c87b5e7f14d514acd73d55340f68b14f316c994200c3abf96bca7a1b41f10"),
+            (.lh6, 1, "09c586188249140487eb4cfce92b2b1842bc82d618fc3ffa9674046f62812d82"),
+            (.lh6, 6, "1c0ce3c4d7f58e37d44ba72cf7041094bb37d249f80264b8ecdf4d868178e94a"),
+            (.lh6, 9, "e9c42645d17749bd85e982c3c33891abe0e814a1d516bc78cd97178f7af75075"),
+            (.lh7, 1, "49e57ef509ac65c057db288d542824cd469c9fb14fa937bbe377f7ab9b6e220a"),
+            (.lh7, 6, "7dc6ad6c55f202c975def65029ed1fdaa54a4d232fb593744c8870b914b7f6d9"),
+            (.lh7, 9, "86cd998d99896ddafd67430a40d35e15cb48313890f64f19e68771e2aaf3d6d8")
+        ]
+        for (method, level, expected) in cases {
+            var bits = LH5Encoder.Bits()
+            let configuration = LH5Encoder.Configuration(method: method, level: level)
+            try LH5Encoder.write(input, startingAt: method.windowSize, configuration: configuration, to: &bits)
+            let digest = SHA256.hash(data: bits.finish()).map { String(format: "%02x", $0) }.joined()
+            XCTAssertEqual(digest, expected, "\(method) level=\(level)")
+        }
+    }
+
     func testMaximumLengthAndFullWindowDistance() throws {
         let seed = LHATestSupport.random(8192)
         let data = seed + seed.prefix(256) + Data([seed[256] ^ 0xFF]) + Data(repeating: 0xAB, count: 20_000)

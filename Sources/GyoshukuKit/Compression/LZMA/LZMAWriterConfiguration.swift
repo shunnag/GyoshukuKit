@@ -4,6 +4,7 @@ import Foundation
 struct LZMAWriterConfiguration: Sendable {
     // XZの実際の片境界を縮め、巨大項目の構造試験を小入力で行う。
     @TaskLocal static var testingPieceSize: Int?
+    @TaskLocal static var batchCount = 1
     let properties: LZMAEncoderProperties?
     let pieceSize: Int
     let threads: Int
@@ -12,6 +13,7 @@ struct LZMAWriterConfiguration: Sendable {
     let memoryPerThread: UInt64
     let memoryBudget: UInt64
     let legacyRawWindowSlack: Bool
+    let canAssist: Bool
 
     init(options: WriterOptions, raw: Bool = false, lzip: Bool = false, parallelFinder: Bool = false, size: UInt64? = nil,
          physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) throws {
@@ -24,6 +26,7 @@ struct LZMAWriterConfiguration: Sendable {
             threads = options.resolvedCompressionThreads
             finderThreads = 1
             legacyRawWindowSlack = false
+            canAssist = false
             encoderMemory = 0; memoryPerThread = 0
             return
         }
@@ -49,14 +52,35 @@ struct LZMAWriterConfiguration: Sendable {
         memoryPerThread = UInt64(encoderMemory) + 2 * UInt64(pieceSize)
         guard memoryPerThread <= memoryBudget else { throw WriterError.invalidOption("memoryLimit") }
         threads = raw && !lzip ? 1 : min(options.resolvedCompressionThreads, Int(min(UInt64(WriterOptions.compressionThreadsRange.upperBound), memoryBudget / memoryPerThread)))
+        canAssist = threads >= 2 && encoderMemory >= LZMAMatchFinderPipeline.memorySize
+            && (size ?? 0) <= UInt64(pieceSize) * UInt64(threads / 2)
     }
 
-    var encoder: LZMA2ChunkPipeline<Void>.Encoder {
+    static func worthAssisting(_ input: Data?, threads: Int) -> Bool {
+        guard let input, input.count >= 128 << 10, batchCount <= threads / 2 else { return false }
+        return input.withUnsafeBytes { bytes in
+            let pattern = UInt64(bytes[bytes.count / 2]) &* 0x0101_0101_0101_0101
+            let step = bytes.count / 17
+            for index in 1...16 where bytes.loadUnaligned(fromByteOffset: index * step, as: UInt64.self) != pattern {
+                return true
+            }
+            return false
+        }
+    }
+
+    var encoder: LZMA2ChunkPipeline<Void>.Encoder { makeEncoder(assisted: false) }
+
+    var assistedEncoder: LZMA2ChunkPipeline<Void>.Encoder? {
+        canAssist ? makeEncoder(assisted: true) : nil
+    }
+
+    private func makeEncoder(assisted: Bool) -> LZMA2ChunkPipeline<Void>.Encoder {
         guard let properties else { return LZMA2Compressor.encode }
-        let memory = encoderMemory
+        let memory = encoderMemory + (assisted ? LZMAMatchFinderPipeline.memorySize : 0)
         return { input in
             try lzmaWriterOperation {
-                let encoder = try LZMA2Encoder(properties: properties, expectedSize: UInt64(input.count), memoryLimit: memory)
+                let encoder = try LZMA2Encoder(properties: properties, expectedSize: UInt64(input.count), memoryLimit: memory,
+                    finderThreads: assisted ? 2 : 1)
                 let payload = try encoder.push(input) + encoder.finish()
                 return XZLZMA2(payload: payload, properties: encoder.dictionaryProperty,
                     uncompressedSize: UInt64(input.count), payloadOffset: 0)
@@ -64,11 +88,13 @@ struct LZMAWriterConfiguration: Sendable {
         }
     }
 
-    func rawEncoder(size: UInt64, endMarker: Bool) throws -> LZMAEncoder {
+    func rawEncoder(size: UInt64, endMarker: Bool, assisted: Bool = false) throws -> LZMAEncoder {
         guard let properties else { throw WriterError.invalidState }
+        precondition(!assisted || canAssist)
+        let memory = encoderMemory + (assisted ? LZMAMatchFinderPipeline.memorySize : 0)
         return try lzmaWriterOperation {
-            try LZMAEncoder(properties: properties, expectedSize: size, endMarker: endMarker, memoryLimit: encoderMemory,
-                finderThreads: finderThreads, legacyRawWindowSlack: legacyRawWindowSlack)
+            try LZMAEncoder(properties: properties, expectedSize: size, endMarker: endMarker, memoryLimit: memory,
+                finderThreads: assisted ? 2 : finderThreads, legacyRawWindowSlack: legacyRawWindowSlack)
         }
     }
 

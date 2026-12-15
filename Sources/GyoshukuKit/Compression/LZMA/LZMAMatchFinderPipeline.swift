@@ -2,11 +2,11 @@ private import Darwin
 import Foundation
 import Synchronization
 
-/// finder の表は専用 Thread だけが更新し、parser は二つの block を順番に消費する。
 /// window は session 中不変。push / compact は pause の待合せ後にだけ変更する。
 final class LZMAMatchFinderPipeline: @unchecked Sendable {
     static let blockSize = 4096
     static let slots = 2
+    private static let runFlag: UInt32 = 1 << 31
     static let memorySize = slots * (blockSize * 274 * MemoryLayout<LZMAMatch>.stride
         + (blockSize + 1) * MemoryLayout<UInt32>.stride) + (512 << 10) + 4096
         + 274 * MemoryLayout<LZMAMatch>.stride // pairBuffer
@@ -30,6 +30,7 @@ final class LZMAMatchFinderPipeline: @unchecked Sendable {
     private var next = 0, limit = 0, safeEnd = 0, requested = 0
     private var active = false, working = false, stopping = false, exited = false
     private var thread: Thread?
+    private(set) var splitChain = false
     private let activity = testingWorkerActivity
     private let didFindBlock = testingDidFindBlock
 
@@ -39,8 +40,8 @@ final class LZMAMatchFinderPipeline: @unchecked Sendable {
         var offsets: [UnsafeMutablePointer<UInt32>] = []
         do {
             for _ in 0..<Self.slots {
-                buffers.append(try lzmaAllocate(LZMAMatch.self, count: Self.blockSize * 274))
-                offsets.append(try lzmaAllocate(UInt32.self, count: Self.blockSize + 1))
+                buffers.append(try lzmaAllocate(LZMAMatch.self, count: Self.blockSize * (finder.tree ? 274 : 272)))
+                offsets.append(try lzmaAllocate(UInt32.self, count: finder.tree ? Self.blockSize + 1 : Self.blockSize * 3))
             }
             pairBuffer = try lzmaAllocate(LZMAMatch.self, count: 274)
         } catch {
@@ -72,13 +73,30 @@ final class LZMAMatchFinderPipeline: @unchecked Sendable {
         for p in buffers { free(p) }; for p in offsets { free(p) }; free(pairBuffer)
     }
 
-    func begin(limit: Int) {
+    private func hasRepeats(limit: Int) -> Bool {
+        let sample = min(Self.blockSize, limit)
+        guard sample >= 128 else { return true }
+        let seen = offsets[0]
+        var remaining = sample / 64
+        for index in (limit - sample)...(limit - 4) {
+            let word = UnsafeRawPointer(window + index).loadUnaligned(as: UInt32.self)
+            let bucket = Int((word &* 0x9E37_79B1) >> 20)
+            if seen[bucket] == word {
+                remaining -= 1
+                if remaining == 0 { return true }
+            }
+            seen[bucket] = word
+        }
+        return false
+    }
+
+    func begin(limit: Int, fixedLimit: Bool) {
         condition.lock()
         // sizeMismatchは入力を変更しない検査エラー。join後も状態を保ち、再入力を受け付ける。
         if exited { stopping = false; exited = false; startThread() }
+        if next == 0 && !finder.tree { splitChain = hasRepeats(limit: limit) }
         self.limit = limit
-        // available >= 273 の位置だけ投機的に処理する。残りは要求時の limit に従う。
-        safeEnd = max(0, limit - 272)
+        safeEnd = fixedLimit ? limit : max(0, limit - 272)
         active = true
         condition.broadcast(); condition.unlock()
     }
@@ -91,7 +109,6 @@ final class LZMAMatchFinderPipeline: @unchecked Sendable {
     }
 
     func compact(by drop: Int) {
-        // pause 済み。候補は距離だけを持つので block 内の変換は不要。
         condition.lock()
         next -= drop; limit -= drop; safeEnd -= drop; requested -= drop
         condition.unlock()
@@ -108,18 +125,40 @@ final class LZMAMatchFinderPipeline: @unchecked Sendable {
     @inline(__always) func matches(at position: Int, into result: UnsafeMutablePointer<LZMAMatch>) -> Int {
         acquire(through: position + 1)
         let starts = offsets[readSlot]
-        let start = Int(starts[readIndex]), count = Int(starts[readIndex + 1]) - start
-        if count > 0 { result.update(from: buffers[readSlot] + start, count: count) }
+        let start = Int(starts[readIndex] & ~Self.runFlag), end = starts[readIndex + 1]
+        let count: Int
+        if end & Self.runFlag != 0 {
+            result[0] = LZMAMatch(length: finder.niceLen, distance: 1)
+            count = 1
+        } else {
+            count = Int(end) - start
+            if count > 0 { result.update(from: buffers[readSlot] + start, count: count) }
+        }
         readIndex += 1
         if readIndex == readCount { recycle() }
         return count
     }
 
-    func skip(from position: Int, to target: Int) {
+    @inline(__always) func chainHeads(at position: Int) -> LZMAMatchFinder.Heads {
+        acquire(through: position + 1)
+        let heads = offsets[readSlot]
+        let short = Self.blockSize + readIndex * 2
+        let result = (heads[short], heads[short + 1], heads[readIndex])
+        readIndex += 1
+        if readIndex == readCount { recycle() }
+        return result
+    }
+
+    func skip(from position: Int, to target: Int, limit: Int, finder: inout LZMAMatchFinder) {
         var position = position
         while position < target {
             acquire(through: target)
             let count = min(target - position, readCount - readIndex)
+            if splitChain {
+                let links = max(0, min(count, limit - position - 3))
+                finder.skipChain(UnsafePointer(offsets[readSlot] + readIndex), count: links)
+                for _ in links..<count { finder.advance(.links) }
+            }
             readIndex += count; position += count
             if readIndex == readCount { recycle() }
         }
@@ -157,26 +196,46 @@ final class LZMAMatchFinderPipeline: @unchecked Sendable {
             let availableEnd = limit
             working = true
             condition.unlock()
-            let output = buffers[slot], starts = offsets[slot]
-            var used = 0
-            starts[0] = 0
-            var position = start
-            while position < end {
-                if position + 1 < end, let (a, b) = finder.treeMatchesPair(UnsafePointer(window + position),
-                        available: availableEnd - position, into: output + used, second: pairBuffer, record: true,
-                        extendMatches: false, recordShortMatches: false) {
-                    used += a
-                    starts[position - start + 1] = UInt32(used)
-                    if b > 0 { (output + used).update(from: pairBuffer, count: b) }
-                    used += b
-                    starts[position - start + 2] = UInt32(used)
-                    position += 2
-                    continue
+            let starts = offsets[slot]
+            if splitChain {
+                for index in 0..<(end - start) {
+                    let available = availableEnd - start - index
+                    let heads = available >= 4 ? finder.updateHeads(UnsafePointer(window + start + index), available: available) : (0, 0, 0)
+                    starts[index] = heads.2
+                    starts[Self.blockSize + index * 2] = heads.0
+                    starts[Self.blockSize + index * 2 + 1] = heads.1
+                    finder.advance(.heads)
                 }
-                used += finder.matches(UnsafePointer(window + position), available: availableEnd - position,
-                    into: output + used, extendMatches: false, recordShortMatches: !finder.tree)
-                starts[position - start + 1] = UInt32(used)
-                position += 1
+            } else {
+                let output = buffers[slot]
+                var used = 0
+                starts[0] = 0
+                var position = start
+                while position < end {
+                    if position + 1 < end, let (a, b) = finder.treeMatchesPair(UnsafePointer(window + position),
+                            available: availableEnd - position, into: output + used, second: pairBuffer, record: true,
+                            extendMatches: false, recordShortMatches: false) {
+                        used += a
+                        starts[position - start + 1] = UInt32(used)
+                        if b > 0 { (output + used).update(from: pairBuffer, count: b) }
+                        used += b
+                        starts[position - start + 2] = UInt32(used)
+                        position += 2
+                        continue
+                    }
+                    if finder.tree, end - position >= 8, window[position] == window[position + 1] {
+                        let steps = finder.advanceRun(UnsafePointer(window + position), available: availableEnd - position, count: end - position)
+                        if steps > 0 {
+                            (starts + (position - start + 1)).update(repeating: Self.runFlag | UInt32(used), count: steps)
+                            position += steps
+                            continue
+                        }
+                    }
+                    used += finder.matches(UnsafePointer(window + position), available: availableEnd - position,
+                        into: output + used, extendMatches: false, recordShortMatches: !finder.tree)
+                    starts[position - start + 1] = UInt32(used)
+                    position += 1
+                }
             }
             didFindBlock?()
             condition.lock()

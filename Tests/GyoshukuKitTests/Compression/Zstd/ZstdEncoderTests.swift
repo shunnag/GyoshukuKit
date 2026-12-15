@@ -94,6 +94,96 @@ final class ZstdEncoderTests: XCTestCase {
     }
     func testOptimalTreeBlockTailWithLongText() throws { try verifyTreeTail(large: false) }
 
+    func testLazyRowRetainsOnlyTheMostRecentDepthAfterRotation() throws {
+        for level in 6...12 {
+            let properties = try ZstdEncoderProperties.preset(level)
+            let matches = UnsafeMutablePointer<ZstdMatch>.allocate(capacity: properties.depth + 4)
+            defer { matches.deallocate() }
+            for entries in [129, 191, 192, 255, 256] {
+                for age in [properties.depth, properties.depth + 1] {
+                    let finder = ZstdMatchFinder(properties: properties)
+                    let width = 24
+                    var input = [UInt8](repeating: 42, count: (entries + 1) * width)
+                    for index in 0..<entries { input[index * width + 8] = UInt8(index) }
+                    input[entries * width + 8] = UInt8(entries - age)
+                    input.withUnsafeBufferPointer { buffer in
+                        let bytes = buffer.baseAddress!
+                        for index in 0..<entries {
+                            finder.insert(bytes + index * width, position: index * width, available: width)
+                        }
+                        let count = finder.matches(bytes + entries * width, position: entries * width,
+                                                   available: width, into: matches)
+                        let included = age == properties.depth
+                        XCTAssertEqual(count, included ? 2 : 1)
+                        guard count > 0 else { return }
+                        XCTAssertEqual(matches[0].distance, width)
+                        XCTAssertEqual(matches[count - 1].length, included ? width : 8)
+                        XCTAssertEqual(matches[count - 1].distance, included ? age * width : width)
+                    }
+                }
+            }
+        }
+    }
+
+    func testPairedTreeMatchesScalarAcrossWrapRebaseAndSkippedPositions() {
+        let properties = ZstdEncoderProperties(level: 13, windowLog: 8, hashLog: 5, depth: 8,
+                                               niceLength: 16, strategy: .optimal)
+        let scalar = ZstdMatchFinder(properties: properties), paired = ZstdMatchFinder(properties: properties)
+        let capacity = properties.depth + 4
+        let expected = UnsafeMutablePointer<ZstdMatch>.allocate(capacity: capacity)
+        let actual = UnsafeMutablePointer<ZstdMatch>.allocate(capacity: capacity * 2)
+        defer { expected.deallocate(); actual.deallocate() }
+        let period = properties.windowSize - 1
+        var input = (0..<16384).map { UInt8(($0 % period) & 255) }
+        for index in 2048..<input.count {
+            if index % 512 < 48 { input[index] = 0 }
+            else if index % 61 == 0 { input[index] = UInt8(truncatingIfNeeded: index / 61) }
+        }
+        var pairOrigins = Set<Int>(), collisions = 0, skips = 0, lastSlotHit = false
+        input.withUnsafeBufferPointer { buffer in
+            let bytes = buffer.baseAddress!
+            var offset = 0, origin = 1 << 30
+            while offset < input.count {
+                if offset >= 8192 && origin > 0 {
+                    paired.rebase(by: UInt32(origin)); scalar.rebase(by: UInt32(origin)); origin = 0
+                }
+                let remaining = min(input.count - offset, 521 - offset % 521)
+                let counts = paired.matchPair(bytes + offset, position: origin + offset, available: remaining,
+                                              first: actual, second: actual + capacity)
+                if counts != nil { pairOrigins.insert(origin) }
+                else if remaining >= 5 { collisions += 1 }
+                for lane in 0..<(counts == nil ? 1 : 2) {
+                    let current = bytes + offset, position = origin + offset, available = remaining - lane
+                    let expectedCount = scalar.matches(current, position: position, available: available, into: expected)
+                    let actualCount = counts.map { lane == 0 ? $0.0 : $0.1 }
+                        ?? paired.matches(current, position: position, available: available, into: actual)
+                    XCTAssertEqual(actualCount, expectedCount, "offset \(offset)")
+                    for match in 0..<min(expectedCount, actualCount) {
+                        let observed = actual[lane * capacity + match]
+                        XCTAssertEqual(observed.length, expected[match].length, "offset \(offset)")
+                        XCTAssertEqual(observed.distance, expected[match].distance, "offset \(offset)")
+                        if lane == 0 && observed.distance == period { lastSlotHit = true }
+                    }
+                    if counts != nil && lane == 0 && offset > 2048 && expectedCount > 0 &&
+                        expected[expectedCount - 1].length >= properties.niceLength {
+                        let length = expected[expectedCount - 1].length
+                        for step in stride(from: 1, to: length, by: 4) {
+                            scalar.insert(current + step, position: position + step, available: available - step)
+                            paired.insert(current + step, position: position + step, available: available - step)
+                        }
+                        skips += 1; offset += length
+                        break
+                    }
+                    offset += 1
+                }
+            }
+        }
+        XCTAssertEqual(pairOrigins, [0, 1 << 30])
+        XCTAssertGreaterThan(collisions, 0)
+        XCTAssertGreaterThan(skips, 0)
+        XCTAssertTrue(lastSlotHit)
+    }
+
     func testOptimalTreeBlockTailWithLongTextFullSize() throws {
         try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
         try verifyTreeTail(large: true)
