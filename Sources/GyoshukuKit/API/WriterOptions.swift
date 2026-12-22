@@ -335,10 +335,10 @@ public struct WriterOptions: Sendable {
     /// 項目窓の数は要求並列数・GCD poolの安全上限・メモリ予算で解決する。filterなし非solid 7z Copyは0。圧縮出力は1 MiBまでメモリ、超過時はdisk spoolで保持する。
     /// PPMd のモデルは ppmdMemoryMiB または preset のメモリを entry / folder ごとに使い、この入力 byte には含まない。
     /// t は解決した並列数。7z Deflate は t 個の1 MiB block、LZMA2 は t 個の片を上界にする。
-    /// ZIP XZは項目窓の上界と、既存block窓の (t + 1) × 片の大きい方。大項目の終了時にはblockを全て出力する。
+    /// ZIP XZは項目窓の上界と、block窓の (t + 1) × 片の大きい方。大項目の終了時にはblockを全て出力する。
     /// 速さ優先のZIP XZ / lzipは、最小片で入り得る並列数と従来幅を使い未知サイズの上界を保つ。
     /// tar.zst はメモリ予算で解決した t × max(4 MiB, level の window)。組立中の frame も枠に含む。
-    /// LHAは項目窓の t × 16 MiBと、既存の t 個の1 MiB入力＋履歴の大きい方。逐次とforced storeは0。
+    /// LHAは項目窓の t × 16 MiBと、t 個の1 MiB入力＋履歴の大きい方。逐次とforced storeは0。
     /// 自動値はこの呼出しでも一度解決する。ジョブ開始後の電力状態とは異なる場合がある。
     /// codec state・出力と block 数に比例する XZ index はこの入力 byte に含まない。
     /// 7z solidは (f + 1) × block上限、filter付き非solidは (f + 1) × 16 MiB。逐次は一枠、組立中も枠に数える。
@@ -346,7 +346,7 @@ public struct WriterOptions: Sendable {
     /// 出力spoolの本数は通常f本と専用一本まで。空き容量から枠や上限を増減させない。
     /// 一括追加で先行できる方式は、さらに早期long pole一件分を予約する（要求4以上・対応する並列窓のみ）。
     /// ZIP LZMA/PPMd/単一frame Zstandardと非solid 7z LZMA/PPMd/BZip2は +16 MiB、7z solid LZMA/PPMdは +block上限。
-    /// 先行結果は最初からdiskに置く。既存のcodec予約を共有し、通知と出力の順序は変えない。7z AES/filterは先行しない。
+    /// 先行結果は最初からdiskに置く。codec予約を共有し、通知と出力の順序は変えない。7z AES/filterは先行しない。
     /// rは要求並列数（自動解決後）。fは max(1, min(r, floor(GCD constrained pool / 4), floor((予算 - 専用予約) / (I/O + p × codec状態))))。
     /// I/Oは16 MiB + 1 MiB + 4 × 256 KiB。pはLZMA・PPMd・Copyが1、LZMA2・Deflateが min(r, ceil(folder上限 / 片サイズ))。
     /// LZMA・PPMd・Copyは予算内に二枠入る場合、一状態とI/Oを専用予約する。片並列も専用枠を含むf+1個のI/Oを先に差し引く。
