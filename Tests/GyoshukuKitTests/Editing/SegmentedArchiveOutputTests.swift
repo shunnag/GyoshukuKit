@@ -168,6 +168,50 @@ final class SegmentedArchiveOutputTests: XCTestCase {
         }
     }
 
+    func testRelocationIsDecidedOncePerPlan() throws {
+        for changed in [false, true] {
+            let (_, path, output) = try setup("decide-once-\(changed)", sequential: true)
+            var firstCalls = 0, secondCalls = 0
+            let handle = try output.beginAppend(at: 6, prefix: [.source(0..<4), .literal(length: 2, bytes: {
+                firstCalls += 1
+                return Data([201, 202])
+            })])
+            try handle.write(contentsOf: Data([5]))
+            try handle.close()
+            let last: UInt8 = changed ? 203 : 202
+            let plan = SegmentCommitPlan(prefix: [.source(0..<4), .literal(length: 2, bytes: {
+                secondCalls += 1
+                return Data([201, last])
+            })], appended: 6..<7, terminal: Data([255]), finalLength: 8, formatVerificationUnits: 0)
+            XCTAssertEqual(try commit(output, plan), changed ? .relocatedAppend : .sequential)
+            // 追加の開始時の書込と一度の比較。後の計画の literal は、動かす時だけもう一度書く。
+            XCTAssertEqual([firstCalls, secondCalls], [2, changed ? 2 : 1])
+            XCTAssertEqual(try Data(contentsOf: path), Data([0, 1, 2, 3, 201, last, 5, 255]))
+        }
+    }
+
+    func testRelocationIsDecidedAgainForAnotherPlan() throws {
+        let (_, path, output) = try setup("decide-again", sequential: true)
+        let plan = SegmentCommitPlan(prefix: [.source(0..<4)], appended: 4..<5, terminal: Data(), finalLength: 5, formatVerificationUnits: 0)
+        XCTAssertEqual(output.units(for: plan), 14)
+        // 追加を始めると、比べる相手の prefix が決まる。
+        let handle = try output.beginAppend(at: 4, prefix: [.source(0..<4)])
+        try handle.write(contentsOf: Data([5]))
+        try handle.close()
+        XCTAssertEqual(output.units(for: plan), 8)
+        var other = plan
+        other.prefix = [.source(10..<14)]
+        XCTAssertEqual(output.units(for: other), 14)
+        other = plan
+        other.prefix[0] = .source(1..<5)
+        XCTAssertEqual(output.units(for: other), 14)
+        other = plan
+        other.appended = 3..<5
+        XCTAssertEqual(output.units(for: other), 16)
+        XCTAssertEqual(try commit(output, plan), .sequential)
+        XCTAssertEqual(try Data(contentsOf: path), Data([0, 1, 2, 3, 5]))
+    }
+
     func testInvalidScratchRangeFailsAndCleansUp() throws {
         for atAppend in [true, false] {
             let (root, _, output) = try setup("scratch-range-\(atAppend)", sequential: true)
