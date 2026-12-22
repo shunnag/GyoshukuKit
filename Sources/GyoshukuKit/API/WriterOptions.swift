@@ -1,5 +1,5 @@
 import Foundation
-@_spi(Parallelism) public import KaitoKit
+public import KaitoKit
 
 /// ZIP の圧縮方式。
 public enum CompressionMethod: UInt16, Sendable {
@@ -112,7 +112,8 @@ public struct WriterOptions: Sendable {
     /// 明示的な圧縮並列数の受理範囲。codec のメモリ予算と項目窓の安全上限は別に適用する。
     public static let compressionThreadsRange = 1...1024
     @TaskLocal static var testingAutomaticThreads: (@Sendable (CompressionPowerPolicy) -> Int)?
-    private var automaticThreadsSnapshot: Int?
+    // 自動値を固定した内部コピーだけが持つ。設定するのは WriterOptions+Threads.swift の resolvingCompressionThreads だけ。
+    var automaticThreadsSnapshot: Int?
 
     /// ZIP の member に使う圧縮方式。tar.gz は全体を deflate にする。
     public var compressionMethod: CompressionMethod
@@ -321,50 +322,6 @@ public struct WriterOptions: Sendable {
         self.additionPlacement = additionPlacement
         self.carriedTarOwnerIDs = carriedTarOwnerIDs
         self.editingReadLimits = editingReadLimits
-    }
-
-    /// 現在の自動要求並列数。codec のメモリ制限と項目 / folder 窓の制限を適用する前の値。
-    /// 表示時の snapshot であり、writer / updater は自身の開始時に一度解決する。
-    public static func automaticCompressionThreads(powerPolicy: CompressionPowerPolicy = .reduceInLowPowerMode) -> Int {
-        if let testingAutomaticThreads { return testingAutomaticThreads(powerPolicy) }
-        let topology = CPUTopology.current
-        let process = ProcessInfo.processInfo
-        let memory = process.physicalMemory
-        let lowPower = process.isLowPowerModeEnabled
-        let thermal = process.thermalState
-        return automaticCompressionThreads(topology: topology, physicalMemory: memory,
-            lowPowerMode: lowPower, thermalState: thermal, policy: powerPolicy)
-    }
-
-    static func automaticCompressionThreads(topology: CPUTopology, physicalMemory: UInt64,
-                                            lowPowerMode: Bool, thermalState: ProcessInfo.ThermalState,
-                                            policy: CompressionPowerPolicy) -> Int {
-        let n = topology.activeLogicalCPUs
-        let thermalPressure = thermalState == .serious || thermalState == .critical
-        let reduced = policy != .alwaysUseAllCores && (lowPowerMode
-            || (policy == .reduceInLowPowerModeOrThermalPressure && thermalPressure))
-        let half = n / 2 + n % 2
-        let lowest = topology.performanceLevels.count >= 2 ? topology.performanceLevels.last!.logicalCPUs : half
-        let requested = reduced ? max(1, min(half, lowest)) : n
-        return max(1, Int(min(UInt64(requested), max(1, physicalMemory / (1 << 30)))))
-    }
-
-    var resolvedCompressionThreads: Int {
-        compressionThreads ?? automaticThreadsSnapshot ?? Self.automaticCompressionThreads(powerPolicy: powerPolicy)
-    }
-
-    /// 内部コピーに自動値を固定し、追加・commit・内側 worker も同じ値を共有する。
-    func resolvingCompressionThreads() -> Self {
-        var result = self
-        if compressionThreads == nil, automaticThreadsSnapshot == nil {
-            result.automaticThreadsSnapshot = Self.automaticCompressionThreads(powerPolicy: powerPolicy)
-        }
-        return result
-    }
-
-    func resolvedCompressionThreads(activeProcessorCount: Int, physicalMemory: UInt64) -> Int {
-        compressionThreads ?? Self.automaticCompressionThreads(topology: .init(activeLogicalCPUs: activeProcessorCount),
-            physicalMemory: physicalMemory, lowPowerMode: false, thermalState: .nominal, policy: powerPolicy)
     }
 
     /// 検証済み options の writer / updater が finishAdditions で報告する入力 byte の上界。
