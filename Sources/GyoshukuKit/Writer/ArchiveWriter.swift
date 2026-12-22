@@ -156,7 +156,7 @@ public final class ArchiveWriter {
         try add(contentsOf: url, as: path, ownerIDs: nil, progress: progress)
     }
 
-    // 通常の source 読取と stat 検査を共有し、読取中の変更も決定的に検証できる。
+    // test seam: 通常の source 読取と stat 検査を共有し、読取中の変更も決定的に検証できる。
     func add(contentsOf url: URL, as path: String, read: (FileHandle, Int) throws -> Data) throws {
         try performAddition { try addDisk(url, as: path, read: read) }
     }
