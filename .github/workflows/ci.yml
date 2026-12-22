@@ -7,7 +7,7 @@ name: CI
 # Swift 6.3.3 の -O は TaskLocal<function?> の withValue を誤コンパイルする
 # （valueType metadata が nil、EXC_BAD_ACCESS。2026-10-08 の probe で確認）。
 # 文書だけの変更では起動しない。tag は main の merge commit（試験済み）に付くので起動しない。
-# 毎日の定時実行は KaitoKit の新しい 0.16.x tag による解決結果の変化を検出する。
+# 毎日の定時実行は、Package.swift の範囲に入る KaitoKit の新しい tag による解決結果の変化を検出する。
 on:
   push:
     branches: [main]
@@ -160,7 +160,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
-    # 2026-10-14 の計測で最遅 shard は約74分。上限はその約2倍とする。
+    # 上限は最遅 shard の所要時間の2倍以上にする。所要時間は run の job 一覧で確かめる。
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -199,8 +199,7 @@ jobs:
         run: swift build --cache-path "$RUNNER_TEMP/swiftpm-cache" --manifest-cache local -c release --build-tests -Xswiftc -enable-testing
       - name: Large encoder tests (release)
         if: matrix.shard == 1
-        # FullSize 16 件（BZip2追加後）は debug suite では opt-in。
-        # 追加前の14件では、Mac mini M4 の release build が約 2.5 分、実行が 127 秒だった。
+        # FullSize の試験は debug suite では opt-in。件数は swift test list から求め、全件の実行を確かめる。
         env:
           GYOSHUKU_LARGE_ENCODER_TESTS: '1'
         run: |
