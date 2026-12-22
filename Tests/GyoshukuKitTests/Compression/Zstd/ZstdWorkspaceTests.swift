@@ -109,188 +109,6 @@ final class ZstdWorkspaceTests: XCTestCase {
         }
     }
 
-    /// 1〜4 KiB の frame は書いた所だけを消して残り、それ以外は次に使う時に全体を消す。どちらも表は確保直後と同じになる。
-    func testReturnedTablesAreZeroBeforeTheNextFrame() throws {
-        for level in 1...19 {
-            let properties = try ZstdEncoderProperties.preset(level)
-            let thread = SingleThread()
-            defer { thread.join() }
-            for input in Self.inputs {
-                let (clear, zero) = try thread.run {
-                    _ = try Self.encode(input, level: level)
-                    let clear = try XCTUnwrap(ZstdWorkspace.parked).isClear
-                    // 次の frame と同じ手順で受け取る。消したと記録された表は、ここでは消し直さない。
-                    let workspace = ZstdWorkspace.take(properties: properties, contentSize: 0)
-                    XCTAssertNil(ZstdWorkspace.parked)
-                    defer { workspace.park() }
-                    return (clear, workspace.parser.finder.tablesAreZero)
-                }
-                XCTAssertTrue(zero, "level \(level), \(input.name)")
-                if input.data.count <= 4 << 10 { XCTAssertTrue(clear, "level \(level), \(input.name)") }
-                if input.data.count > ZstdFrameEncoder.blockSize { XCTAssertFalse(clear, "level \(level), \(input.name)") }
-            }
-        }
-    }
-
-    /// 出力先の失敗・長さの不一致・書き終えない破棄の後は、挿入した位置が分からない。次の frame は全体を消してから使う。
-    func testFramesAfterAbortedFramesMatchNewThreads() throws {
-        let block = ZstdFrameEncoder.blockSize
-        let large = Self.text.prefix(8 << 10) + Data(repeating: 0, count: block) + Self.text.prefix(8 << 10)
-        let next = Input(name: "next", data: Self.text.subdata(in: (1 << 10)..<(5 << 10)))
-        for level in 1...19 {
-            let expected = try Self.encodeOnNewThread(next, level: level)
-            let thread = SingleThread()
-            defer { thread.join() }
-            func check(_ label: String, _ abort: @escaping () throws -> Void) throws {
-                let output = try thread.run {
-                    try abort()
-                    XCTAssertEqual(ZstdWorkspace.parked?.isClear, false, "level \(level), \(label)")
-                    return try Self.encode(next, level: level)
-                }
-                XCTAssertEqual(output, expected, "level \(level), \(label)")
-            }
-            // 二 block の frame は header・block・block・checksum、一 block なら header・block・checksum の順に出す。
-            for (input, outputs) in [(large, 4), (next.data, 3)] {
-                for failing in 0..<outputs {
-                    try check("emit \(failing) of \(outputs)") {
-                        let encoder = try ZstdFrameEncoder(level: level, contentSize: UInt64(input.count))
-                        var emitted = 0
-                        XCTAssertThrowsError(try encoder.write(input, finish: true) { _ in
-                            if emitted == failing { throw CocoaError(.fileWriteOutOfSpace) }
-                            emitted += 1
-                        }) { XCTAssertEqual(($0 as? CocoaError)?.code, .fileWriteOutOfSpace) }
-                        XCTAssertEqual(emitted, failing)
-                        XCTAssertThrowsError(try encoder.write(Data(), finish: true) { _ in }) {
-                            XCTAssertEqual($0 as? WriterError, .invalidState)
-                        }
-                    }
-                }
-            }
-            try check("content size") {
-                let encoder = try ZstdFrameEncoder(level: level, contentSize: UInt64(large.count))
-                try encoder.write(large) { _ in }
-                XCTAssertThrowsError(try encoder.write(Data([1])) { _ in }) {
-                    XCTAssertEqual($0 as? WriterError, .sourceChanged("zstd content size"))
-                }
-            }
-            try check("abandoned") {
-                let encoder = try ZstdFrameEncoder(level: level)
-                try encoder.write(large) { _ in }
-            }
-        }
-    }
-
-    func testFramesAfterCancelledFramesMatchNewThreads() async throws {
-        let input = Self.text.prefix(8 << 10) + Data(repeating: 0, count: ZstdFrameEncoder.blockSize) + Self.text.prefix(8 << 10)
-        let next = Input(name: "next", data: Self.text.subdata(in: (1 << 10)..<(5 << 10)))
-        let thread = SingleThread()
-        defer { thread.join() }
-        for level in [1, 3, 6, 9, 12, 13, 19] {
-            let cancelled = await Task(executorPreference: thread) {
-                do {
-                    let encoder = try ZstdFrameEncoder(level: level, contentSize: UInt64(input.count))
-                    var emitted = 0
-                    try encoder.write(input, finish: true) { _ in
-                        emitted += 1
-                        // header と最初の block を出した後、二つ目の block の前で止まる。
-                        if emitted == 2 { withUnsafeCurrentTask { $0?.cancel() } }
-                    }
-                    return false
-                } catch { return error is CancellationError }
-            }.value
-            XCTAssertTrue(cancelled, "level \(level)")
-            let output = try thread.run {
-                XCTAssertEqual(ZstdWorkspace.parked?.isClear, false, "level \(level)")
-                return try Self.encode(next, level: level)
-            }
-            XCTAssertEqual(output, try Self.encodeOnNewThread(next, level: level), "level \(level)")
-        }
-    }
-
-    /// 書きかけの frame がある間に同じ thread で別の frame を始めても、write ごとに thread が替わっても表を共有しない。
-    func testInterleavedAndMigratingFramesMatchNewThreads() throws {
-        let first = Self.text.prefix(12 << 10) + Data(repeating: 0, count: ZstdFrameEncoder.blockSize) + Self.text.prefix(12 << 10)
-        let second = Input(name: "second", data: Self.text.subdata(in: (2 << 10)..<(6 << 10)))
-        for level in [1, 3, 7, 9, 12, 13, 19] {
-            let expected = try Self.encodeOnNewThread(Input(name: "first", data: first), level: level)
-            let expectedSecond = try Self.encodeOnNewThread(second, level: level)
-            let thread = SingleThread(), other = SingleThread()
-            defer { thread.join(); other.join() }
-            let nested = try thread.run {
-                let encoder = try ZstdFrameEncoder(level: level, contentSize: UInt64(first.count))
-                var output = Data()
-                try encoder.write(first, finish: true) {
-                    output.append($0)
-                    XCTAssertEqual(try Self.encode(second, level: level), expectedSecond, "level \(level)")
-                }
-                return output
-            }
-            XCTAssertEqual(nested, expected, "level \(level)")
-
-            let encoder = try thread.run { try ZstdFrameEncoder(level: level, contentSize: UInt64(first.count)) }
-            var output = Data()
-            for (index, start) in stride(from: 0, to: first.count, by: 50_000).enumerated() {
-                try (index % 2 == 0 ? thread : other).run {
-                    XCTAssertEqual(try Self.encode(second, level: level), expectedSecond, "level \(level)")
-                    try encoder.write(first.subdata(in: start..<min(first.count, start + 50_000))) { output.append($0) }
-                }
-            }
-            try other.run { try encoder.write(Data(), finish: true) { output.append($0) } }
-            XCTAssertEqual(output, expected, "level \(level)")
-            for thread in [thread, other] {
-                XCTAssertEqual(try thread.run { try Self.encode(second, level: level) }, expectedSecond, "level \(level)")
-            }
-        }
-    }
-
-    func testThreadExitReleasesTheWorkspace() throws {
-        let inputs = [Self.text.prefix(4 << 10), Self.text.prefix(4 << 10) + Data(repeating: 0, count: 200 << 10)]
-        for round in 0..<76 {
-            let level = 1 + round % 19
-            weak var left: ZstdWorkspace?
-            let thread = SingleThread()
-            try thread.run {
-                _ = try ZstdFrameEncoder.encode(inputs[round % 2], level: level)
-                left = ZstdWorkspace.parked
-            }
-            XCTAssertNotNil(left, "level \(level)")
-            XCTAssertEqual(left?.properties.level, level)
-            thread.join()
-            XCTAssertNil(left, "level \(level)")
-        }
-    }
-
-    /// 休んでいる thread に残すのは、段階で決まる表と固定長の buffer、上限までの frame 長に比例する表だけ。
-    func testParkedAndLiveMemoryStayWithinTheDocumentedLimits() throws {
-        let limit = ZstdWorkspace.retainedTableBytes
-        // link・node・sequence・window のそれぞれの上限、価格表、sequence の作業表、literal、探索の候補。
-        let proportional = 4 * limit + 8, fixed = (512 << 10) + 4 + 43_690 * 16 + (128 << 10)
-        for level in 1...19 {
-            let configuration = try ZstdWriterConfiguration(options: WriterOptions(zstdLevel: level), streaming: true, physicalMemory: 8 << 30)
-            let properties = configuration.properties
-            let scratch = 2 * (properties.depth + 4) * 16
-            let thread = SingleThread()
-            defer { thread.join() }
-            for input in Self.inputs where input.data.count >= 4 << 10 {
-                let (parked, tables) = try thread.run {
-                    _ = try Self.encode(input, level: level)
-                    let workspace = try XCTUnwrap(ZstdWorkspace.parked)
-                    return (workspace.allocatedBytes, workspace.parser.finder.tableBytes)
-                }
-                XCTAssertLessThanOrEqual(parked, tables + proportional + fixed + scratch, "level \(level), \(input.name)")
-                XCTAssertLessThanOrEqual(UInt64(parked), configuration.memoryPerThread, "level \(level), \(input.name)")
-            }
-            // 使用中の最大。node と sequence は最大の block を読む時に最も大きい。
-            let live = try thread.run {
-                let workspace = ZstdWorkspace.take(properties: properties, contentSize: nil)
-                defer { workspace.park() }
-                return workspace.allocatedBytes
-            }
-            let nodes = properties.strategy == .optimal ? (ZstdFrameEncoder.blockSize + 1) * 48 : 0
-            XCTAssertLessThanOrEqual(UInt64(live + nodes + 65_536 * 24), configuration.memoryPerThread, "level \(level)")
-        }
-    }
-
     /// 作業領域を thread ごとに持ち回る前（2415abe）の出力。各 frame の長さと byte 列を順に繋いだ SHA-256。
     private static let pinned = [
         "628b07cfa48176998fffb3f133204cacca4492d5626737db1a4ba39db257547c",
@@ -336,8 +154,8 @@ final class ZstdWorkspaceTests: XCTestCase {
     ]
 }
 
-/// closure と Task の job を、一つの pthread だけで順に動かす。join は thread の終了処理まで待つ。
-private final class SingleThread: TaskExecutor, @unchecked Sendable {
+/// closure を、一つの pthread だけで順に動かす。join は thread の終了処理まで待つ。
+private final class SingleThread: @unchecked Sendable {
     private final class Queue: @unchecked Sendable {
         private let condition = NSCondition()
         private var jobs: [() -> Void] = []
@@ -379,9 +197,5 @@ private final class SingleThread: TaskExecutor, @unchecked Sendable {
         queue.submit { result = Result { try body() }; done.signal() }
         done.wait()
         return try result!.get()
-    }
-    func enqueue(_ job: consuming ExecutorJob) {
-        let job = UnownedJob(job)
-        queue.submit { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
     }
 }

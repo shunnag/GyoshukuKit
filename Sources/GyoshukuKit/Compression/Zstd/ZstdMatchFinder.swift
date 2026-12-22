@@ -24,13 +24,10 @@ final class ZstdMatchFinder {
     private let fastTags: UnsafeMutablePointer<UInt8>?
     private let heads: UnsafeMutablePointer<UInt32>
     private let shortHeads: UnsafeMutablePointer<UInt32>
+    private let links: UnsafeMutablePointer<UInt32>?
     private let hashCount: Int
-    private let shortCount: Int
-    // 探索の呼出しごとに一度だけ読む。差し替えるのは frame の間だけなので、排他検査を付けない。
-    @exclusivity(unchecked) private var links: UnsafeMutablePointer<UInt32>?
-    @exclusivity(unchecked) private var linkCount = 0
-    /// positions は挿入する位置の上限。frame の長さが分かる時は、それに足りる link だけを確保する。
-    init(properties: ZstdEncoderProperties, positions: Int = .max) {
+    private let linkCount: Int
+    init(properties: ZstdEncoderProperties) {
         p = properties; hashCount = 1 << p.hashLog
         let rows = p.strategy == .lazy || p.strategy == .lazy2
         rowWidth = p.depth <= 16 ? 16 : p.depth <= 32 ? 32 : p.depth <= 64 ? 64 : 128
@@ -50,90 +47,18 @@ final class ZstdMatchFinder {
             shortPositions = nil; shortTags = nil; shortCursors = nil
         }
         heads = .allocate(capacity: hashCount); heads.initialize(repeating: 0, count: hashCount)
-        shortCount = p.strategy == .fast ? 0 : 1 << 16
+        let shortCount = p.strategy == .fast ? 0 : 1 << 16
         shortHeads = .allocate(capacity: shortCount); shortHeads.initialize(repeating: 0, count: shortCount)
         if p.strategy == .fast {
             fastTags = .allocate(capacity: hashCount); fastTags!.initialize(repeating: 0, count: hashCount)
         } else { fastTags = nil }
-        reserveLinks(positions: positions)
+        linkCount = p.strategy == .optimal ? p.windowSize * 2 : 0
+        links = linkCount > 0 ? zstdAllocate(UInt32.self, count: linkCount + 2) : nil
     }
     deinit {
         heads.deallocate(); fastTags?.deallocate(); shortHeads.deallocate(); free(links)
         rowPositions?.deallocate(); rowTags?.deallocate(); rowCursors?.deallocate()
         shortPositions?.deallocate(); shortTags?.deallocate(); shortCursors?.deallocate()
-    }
-
-    /// 木の link は位置で引く。残せる大きさで足りる frame はそれを使い回し、越える frame は window 全体を確保する。
-    func reserveLinks(positions: Int) {
-        guard p.strategy == .optimal else { return }
-        let retained = min(p.windowSize, ZstdWorkspace.retainedTableBytes / (2 * MemoryLayout<UInt32>.stride))
-        let needed = min(p.windowSize, positions)
-        guard links == nil || 2 * needed > linkCount else { return }
-        free(links)
-        linkCount = 2 * (needed <= retained ? retained : p.windowSize)
-        links = zstdAllocate(UInt32.self, count: linkCount + 2)
-    }
-    func releaseLargeLinks() {
-        guard linkCount * MemoryLayout<UInt32>.stride > ZstdWorkspace.retainedTableBytes else { return }
-        free(links); links = nil; linkCount = 0
-    }
-    /// hash と row の表の大きさ。link は含めない。
-    var tableBytes: Int {
-        4 * (hashCount + shortCount) + (fastTags == nil ? 0 : hashCount) + rowCount * (5 * (rowWidth + shortWidth) + 8)
-    }
-    var allocatedBytes: Int { tableBytes + (links == nil ? 0 : 4 * (linkCount + 2)) }
-
-    /// 全ての表を確保した直後と同じ 0 に戻す。
-    func clear() {
-        heads.update(repeating: 0, count: hashCount); shortHeads.update(repeating: 0, count: shortCount)
-        fastTags?.update(repeating: 0, count: hashCount)
-        links?.update(repeating: 0, count: linkCount + 2)
-        rowPositions?.update(repeating: 0, count: rowCount * rowWidth); rowTags?.update(repeating: 0, count: rowCount * rowWidth)
-        rowCursors?.update(repeating: 0, count: rowCount)
-        shortPositions?.update(repeating: 0, count: rowCount * shortWidth); shortTags?.update(repeating: 0, count: rowCount * shortWidth)
-        shortCursors?.update(repeating: 0, count: rowCount)
-    }
-    /// 位置 0 から始まる一つの block だけの frame が書いた所を、全ての位置の hash を引き直して 0 に戻す。
-    /// 挿入の hash は末尾までの長さにも依るので、count は block の全長を渡す。間引かれて挿入の無い位置も消してよい。
-    func clear(inserted bytes: UnsafePointer<UInt8>, count: Int) {
-        assert(count <= p.windowSize)
-        var index = 0
-        while index + 4 <= count {
-            let current = bytes + index, available = count - index
-            let (h, s) = hash(current, available: available)
-            heads[h] = 0
-            if let fastTags { fastTags[h] = 0 } else { shortHeads[s] = 0 }
-            if let rowPositions, let rowTags, let rowCursors {
-                Self.clearRow(Int(Self.rowHash(current, available: available) >> (64 - rowLog)), width: rowWidth,
-                              positions: rowPositions, tags: rowTags, cursors: rowCursors)
-                Self.clearRow(Int(Self.shortRowHash(current) >> (32 - rowLog)), width: shortWidth,
-                              positions: shortPositions!, tags: shortTags!, cursors: shortCursors!)
-            }
-            index += 1
-        }
-        if let links {
-            links.update(repeating: 0, count: 2 * count)
-            (links + linkCount).update(repeating: 0, count: 2)
-        }
-    }
-    // row は 0 から順に埋まる。末尾が空なら cursor の手前まで、埋まっていれば一周しているので全体を消す。
-    @inline(__always) private static func clearRow(_ row: Int, width: Int, positions: UnsafeMutablePointer<UInt32>,
-                                                   tags: UnsafeMutablePointer<UInt8>, cursors: UnsafeMutablePointer<UInt32>) {
-        let base = row * width, used = positions[base + width - 1] != 0 ? width : Int(cursors[row])
-        guard used > 0 else { return }
-        (positions + base).update(repeating: 0, count: used); (tags + base).update(repeating: 0, count: used)
-        cursors[row] = 0
-    }
-    /// 試験用。表に前の frame の値が一つも残っていないかを全て読んで調べる。
-    var tablesAreZero: Bool {
-        func zero<T: FixedWidthInteger>(_ table: UnsafeMutablePointer<T>?, _ count: Int) -> Bool {
-            guard let table, count > 0 else { return true }
-            let bytes = UnsafeRawPointer(table), size = count * MemoryLayout<T>.stride
-            return bytes.load(as: UInt8.self) == 0 && memcmp(bytes, bytes + 1, size - 1) == 0
-        }
-        return zero(heads, hashCount) && zero(shortHeads, shortCount) && zero(fastTags, hashCount) && zero(links, linkCount + 2)
-            && zero(rowPositions, rowCount * rowWidth) && zero(rowTags, rowCount * rowWidth) && zero(rowCursors, rowCount)
-            && zero(shortPositions, rowCount * shortWidth) && zero(shortTags, rowCount * shortWidth) && zero(shortCursors, rowCount)
     }
 
     /// Extremely long streams periodically renumber table positions, preserving the live window.
@@ -222,16 +147,9 @@ final class ZstdMatchFinder {
         let first = mask32(start)
         return width == 32 ? first : (first << 32) | mask32(start + 32)
     }
-    // 挿入・探索・消去が同じ row を選ぶよう、hash は一か所に置く。
-    @inline(__always) private static func rowHash(_ cur: UnsafePointer<UInt8>, available: Int) -> UInt64 {
-        available >= 8 ? UnsafeRawPointer(cur).loadUnaligned(as: UInt64.self) &* 0xCF1BBCDCB7A56463
-            : UInt64(UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self)) &* 0xCF1BBCDCB7A56463
-    }
-    @inline(__always) private static func shortRowHash(_ cur: UnsafePointer<UInt8>) -> UInt32 {
-        UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self) &* 0x9E3779B1
-    }
     @inline(__always) private func insertRow(_ cur: UnsafePointer<UInt8>, value: UInt32, available: Int) {
-        let v = Self.rowHash(cur, available: available)
+        let v = available >= 8 ? UnsafeRawPointer(cur).loadUnaligned(as: UInt64.self) &* 0xCF1BBCDCB7A56463
+            : UInt64(UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self)) &* 0xCF1BBCDCB7A56463
         let row = Int(v >> (64 - rowLog)), tag = UInt8(truncatingIfNeeded: v >> (56 - rowLog))
         let cursor = Int(rowCursors![row]), slot = row * rowWidth + cursor
         rowPositions![slot] = value; rowTags![slot] = tag
@@ -239,14 +157,14 @@ final class ZstdMatchFinder {
         insertShortRow(cur, value: value)
     }
     @inline(__always) private func insertShortRow(_ cur: UnsafePointer<UInt8>, value: UInt32) {
-        let v = Self.shortRowHash(cur)
+        let v = UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self) &* 0x9E3779B1
         let row = Int(v >> (32 - rowLog)), cursor = Int(shortCursors![row])
         let slot = row * shortWidth + cursor
         shortPositions![slot] = value; shortTags![slot] = UInt8(truncatingIfNeeded: v >> (24 - rowLog))
         shortCursors![row] = UInt32((cursor + 1) & (shortWidth - 1))
     }
     @inline(__always) private func shortRowMatch(_ cur: UnsafePointer<UInt8>, value: UInt32, available: Int, best: Int) -> ZstdMatch {
-        let v = Self.shortRowHash(cur)
+        let v = UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self) &* 0x9E3779B1
         let row = Int(v >> (32 - rowLog)), tag = UInt8(truncatingIfNeeded: v >> (24 - rowLog))
         let base = row * shortWidth, cursor = Int(shortCursors![row])
         var mask = Self.tagMask(shortTags! + base, width: shortWidth, tag: tag)
@@ -478,7 +396,8 @@ final class ZstdMatchFinder {
             }
         }
         if let rowPositions, let rowTags, let rowCursors {
-            let v = Self.rowHash(cur, available: available)
+            let v = available >= 8 ? UnsafeRawPointer(cur).loadUnaligned(as: UInt64.self) &* 0xCF1BBCDCB7A56463
+                : UInt64(UnsafeRawPointer(cur).loadUnaligned(as: UInt32.self)) &* 0xCF1BBCDCB7A56463
             let row = Int(v >> (64 - rowLog)), tag = UInt8(truncatingIfNeeded: v >> (56 - rowLog))
             let base = row * rowWidth, cursor = Int(rowCursors[row])
             // tag の16/32 lane をまとめて比較し、新しい一致候補から辿る。
