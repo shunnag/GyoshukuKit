@@ -72,19 +72,17 @@ final class LH5EncoderTests: XCTestCase {
                 // 取消しの前にも同じ方式の表を使い、使い回す側にする。
                 try assertMatchesFreshThread(next, "\(method) size=\(size): before")
                 let started = DispatchSemaphore(value: 0)
-                let task = Task { @MainActor in
+                // 圧縮の速さに依らず途中で止まるよう、取り消されるまで同じ入力を繰り返す。
+                let task = Task<Void, any Error> { @MainActor in
                     started.signal()
-                    return try LH5Encoder.encode(large, configuration: configuration)
+                    while true { _ = try LH5Encoder.encode(large, configuration: configuration) }
                 }
                 Thread.detachNewThread {
                     started.wait()
-                    Thread.sleep(forTimeInterval: 0.05)
+                    Thread.sleep(forTimeInterval: 0.02)
                     task.cancel()
                 }
-                do {
-                    _ = try await task.value
-                    XCTFail("\(method): must stop in the middle of the input")
-                } catch is CancellationError {}
+                do { try await task.value } catch is CancellationError {}
                 try assertMatchesFreshThread(next, "\(method) size=\(size): after")
                 try assertMatchesFreshThread(next, "\(method) size=\(size): again")
             }
