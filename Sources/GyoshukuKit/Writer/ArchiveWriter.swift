@@ -634,6 +634,14 @@ public final class ArchiveWriter {
     }
 }
 
+// additionFailure と同じ分類。一括追加が、先に受け取った項目の失敗を確かめるかどうかに使う。
+extension Error {
+    /// 取消しと events の throw。呼出側が止めたので、他の項目の失敗を探さない。
+    var isCallerAbort: Bool { self is CancellationError || self is AdditionEventFailure }
+    /// additionFailure が包まずに返す error。呼出側の中止か、帰属の決まった項目の失敗。
+    var isAdditionPassthrough: Bool { isCallerAbort || self is ArchiveAdditionError }
+}
+
 // 全ての名前の予約と出力は呼出側。worker は検証済みの内容だけを返す。
 extension ArchiveWriter {
     private struct BatchEntry {
@@ -814,6 +822,17 @@ extension ArchiveWriter {
         }
     }
 
+    // stream worker の読取は通知を保持しない。完了した項目の順に、項目別の追加と同じ 4 MiB 間隔の通知を再現する。
+    private func replayProgress(for entry: BatchEntry, events: ((ArchiveAdditionEvent) throws -> Void)?) throws {
+        let progress = CommitProgressMeter(total: entry.inputBytes, progress: events.map { events in
+            { try additionEvent(.progress(index: entry.index, $0), events) }
+        })
+        while progress.completed < entry.inputBytes {
+            try progress.advance(min(CommitProgressMeter.notificationInterval, entry.inputBytes - progress.completed))
+        }
+        try progress.finish()
+    }
+
     private func addBatch(_ additions: [ArchiveAddition], expected: [DiskSignature?]?, meter: CommitProgressMeter?,
                           events: ((ArchiveAdditionEvent) throws -> Void)?) throws {
         defer { sevenZipWriter?.clearBatchAttributions() }
@@ -862,14 +881,7 @@ extension ArchiveWriter {
                 do { try meter?.advance(entry.hardLink == nil ? entry.inputBytes : 0) }
                 catch { throw AdditionEventFailure(underlying: error) }
                 if entry.zip != nil, entry.size > zipWriter!.singleBlockLimit(name: entry.name, mode: entry.mode, size: entry.size) {
-                    // stream worker の読取は通知を保持しない。完了した項目の順に従来の4 MiB間隔を再現する。
-                    let progress = CommitProgressMeter(total: entry.inputBytes, progress: events.map { events in
-                        { try additionEvent(.progress(index: entry.index, $0), events) }
-                    })
-                    while progress.completed < entry.inputBytes {
-                        try progress.advance(min(CommitProgressMeter.notificationInterval, entry.inputBytes - progress.completed))
-                    }
-                    try progress.finish()
+                    try replayProgress(for: entry, events: events)
                 } else {
                     try additionEvent(.progress(index: entry.index, .init(completedBytes: entry.inputBytes, totalBytes: entry.inputBytes)), events)
                 }
@@ -889,13 +901,7 @@ extension ArchiveWriter {
                 appendedPaths.append((entry.name, false))
                 pendingBatch.removeFirst()
                 do { try meter?.advance(entry.inputBytes) } catch { throw AdditionEventFailure(underlying: error) }
-                let progress = CommitProgressMeter(total: entry.inputBytes, progress: events.map { events in
-                    { try additionEvent(.progress(index: entry.index, $0), events) }
-                })
-                while progress.completed < entry.inputBytes {
-                    try progress.advance(min(CommitProgressMeter.notificationInterval, entry.inputBytes - progress.completed))
-                }
-                try progress.finish()
+                try replayProgress(for: entry, events: events)
                 try additionEvent(.didFinish(index: entry.index), events)
             } catch { throw additionFailure(error, index: entry.index, addition: entry.addition) }
         }
@@ -981,9 +987,7 @@ extension ArchiveWriter {
                                         try zipWriter?.drain(emit: emit)
                                         try writer.flushOutput()
                                     } catch {
-                                        if !(error is CancellationError || error is AdditionEventFailure || error is ArchiveAdditionError) {
-                                            try sevenZipWriter?.drainPending()
-                                        }
+                                        if !error.isAdditionPassthrough { try sevenZipWriter?.drainPending() }
                                         throw additionFailure(error, index: index, addition: addition, sourceURL: failedSource)
                                     }
                                     try additionEvent(.didFinish(index: index), events)
@@ -992,11 +996,11 @@ extension ArchiveWriter {
                                     try submitBatchEntry(entry, job: job, prefetch: prefetch, emit: emit, receiveStream: receiveStream, receive: receive)
                                 }
                             } catch {
-                                if !(error is CancellationError || error is AdditionEventFailure || error is ArchiveAdditionError) {
+                                if !error.isAdditionPassthrough {
                                     // 準備の失敗より前の worker の失敗を優先する。
                                     try drain()
                                 }
-                                if !(error is CancellationError || error is AdditionEventFailure) {
+                                if !error.isCallerAbort {
                                     // prefetch を受け取った先行folderの失敗も確認してから帰属させる。
                                     try sevenZipWriter?.drainPending()
                                 }
@@ -1008,7 +1012,7 @@ extension ArchiveWriter {
                     try Task.checkCancellation()
                 } catch {
                     var failure = error
-                    if !(error is CancellationError || error is AdditionEventFailure) {
+                    if !error.isCallerAbort {
                         do { try sevenZipWriter?.drainPending() }
                         catch { failure = error }
                     }
