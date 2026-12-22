@@ -31,6 +31,38 @@ final class TarUpdaterCancellationTests: XCTestCase {
         }
     }
 
+    // 追加した byte を書いた通知で取り消す。以後は書かず、出力も作業ファイルも残さない。
+    func testCancellationAtFirstAppendedWrite() async throws {
+        for format in [GyoshukuKit.ArchiveFormat.tar, .tarGzip] {
+            // 0 は項目別に追加した後の commit での取消し。
+            for count in [0, 1, 8] {
+                let root = try TestSupport.directory("tar-append-cancel-\(format)-\(count)")
+                let source = format == .tar ? try TarEditTestSupport.fixture(root)
+                    : try CompressedTarTestSupport.fixture(root, format, large: false)
+                let work = try TestSupport.work(in: root), before = try Data(contentsOf: source)
+                let chunk = try AdditionProgressTestSupport.file(root, "chunk", size: 262_144)
+                let items = try BatchAdditionTestSupport.small(root, count: count, size: 65_536)
+                    + [ArchiveAddition(path: "chunk", source: .contents(of: chunk))]
+                let writes = IOEvents()
+                let task = Task {
+                    let editor = try AdditionProgressTestSupport.editor(source, output: work.appendingPathComponent("out"), format: format)
+                    if count == 0 { try editor.add(data: Data([1]), as: "single", modificationDate: nil, permissions: nil) }
+                    try ZipCopyEngine.$writeObserver.withValue({ offset, count in
+                        writes.write(offset, count)
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }) {
+                        if count == 0 { try editor.commit() } else { try editor.add(items, events: nil) }
+                    }
+                }
+                do { try await task.value; XCTFail("expected cancellation") }
+                catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+                if count > 0 { XCTAssertEqual(writes.events.count, 1) }
+                XCTAssertEqual(try Data(contentsOf: source), before)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
+            }
+        }
+    }
+
     func testProgressThrowsAndAllReentrantOperationsInvalidateCommit() throws {
         for action in 0..<6 {
             let root = try TestSupport.directory("p2-progress-\(action)")
