@@ -21,9 +21,11 @@ struct TarEditPlan {
     let membersEnd: UInt64
     let unitOffsets: [UInt64?]
     let changed: [ChangedUnit]
-    let boundaries: [Boundary]
-    let terminal: Data
-    let isChanged: Bool
+    private(set) var boundaries: [Boundary]
+    private(set) var terminal: Data
+    private(set) var isChanged: Bool
+    /// 末尾追加を除いた変更（削除か header の変更）があるか。
+    private let hasEdits: Bool
 
     static func make(layout: TarLayout, source: any ByteSource, names: [String], rawNames: [Data],
                      hardLinkTargets: [Int: Int], dataTargets: [Int: Int], removed: Set<Int>,
@@ -86,24 +88,32 @@ struct TarEditPlan {
                 try append(.literal(length: UInt64(padding), bytes: { Data(count: padding) }))
             } else { try append(.source(unit.dataStart..<unit.paddedEnd)) }
         }
-        let isChanged = !removed.isEmpty || !changed.isEmpty || additionLength != 0
-        var boundaries: [Boundary] = []
-        if isChanged {
+        // 追加の長さで変わるのは、変更の有無・境界・終端だけ。
+        return try TarEditPlan(prefix: segments, membersEnd: position, unitOffsets: offsets, changed: changed, boundaries: [],
+                               terminal: Data(), isChanged: false, hasEdits: !removed.isEmpty || !changed.isEmpty)
+            .adding(additionLength, layout: layout)
+    }
+
+    /// 削除と改名が同じで、末尾に追加する長さだけが違う計画。header 群は作り直さない。
+    func adding(_ additionLength: UInt64, layout: TarLayout) throws -> TarEditPlan {
+        var plan = self
+        plan.isChanged = hasEdits || additionLength != 0
+        if !plan.isChanged { plan.boundaries = [] }
+        else if !isChanged {
             let unitStarts = Set(layout.units.map(\.groupStart))
             var cursor: UInt64 = 0
-            for segment in segments {
+            for segment in prefix {
                 if case .source(let range) = segment, unitStarts.contains(range.lowerBound) {
-                    boundaries.append(.init(source: range.lowerBound, output: cursor))
+                    plan.boundaries.append(.init(source: range.lowerBound, output: cursor))
                 }
                 cursor += segment.length
             }
         }
-        let end = try checkedAdd(position, additionLength)
+        let end = try checkedAdd(membersEnd, additionLength)
         let afterEOF = try checkedAdd(end, UInt64(TarRecords.endOfArchiveSize))
         let record = UInt64(TarRecords.recordSize)
         let fill = (record - afterEOF % record) % record
-        return TarEditPlan(prefix: segments, membersEnd: position, unitOffsets: offsets, changed: changed,
-                           boundaries: boundaries, terminal: isChanged ? Data(count: TarRecords.endOfArchiveSize + Int(fill)) : Data(),
-                           isChanged: isChanged)
+        plan.terminal = plan.isChanged ? Data(count: TarRecords.endOfArchiveSize + Int(fill)) : Data()
+        return plan
     }
 }

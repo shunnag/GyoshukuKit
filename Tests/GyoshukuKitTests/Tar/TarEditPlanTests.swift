@@ -171,6 +171,70 @@ final class TarEditPlanTests: XCTestCase {
         }
     }
 
+    // 追加を始めた後に予約が変わらなければ、commit は header 群の計画を作り直さない。変わっていれば今の予約で作り直す。
+    func testCommitReusesTheAppendPlanOnlyWhileReservationsAreEqual() throws {
+        let root = try TestSupport.directory("tar-plan-reuse"), output = root.appendingPathComponent("out.tar")
+        let count = 40, source = try TarEditTestSupport.fixture(root, count: count, size: 700)
+        func rename(_ editor: TarUpdater, _ indices: Range<Int>) throws {
+            for index in indices { try editor.rename(entryAt: index, to: String(format: "edit-%06d", index)) }
+        }
+        for sequential in [false, true] {
+            let direct = try commit(source, to: output, sequential: sequential) { try rename($0, 0..<count); try addOne($0) }
+            // 一度変えて戻した予約は、追加を始めた時と等しい。
+            let restored = try commit(source, to: output, sequential: sequential) {
+                try rename($0, 0..<count); try addOne($0)
+                try $0.rename(entryAt: 0, to: "other"); try rename($0, 0..<1)
+            }
+            let late = try commit(source, to: output, sequential: sequential) {
+                try rename($0, 0..<(count - 1)); try addOne($0); try rename($0, (count - 1)..<count)
+            }
+            XCTAssertEqual(direct.strategy, sequential ? .sequential : .splice)
+            XCTAssertEqual(restored.strategy, direct.strategy)
+            XCTAssertEqual(late.strategy, sequential ? .relocatedAppend : .splice)
+            XCTAssertEqual(restored.bytes, direct.bytes)
+            XCTAssertEqual(late.bytes, direct.bytes)
+            XCTAssertEqual(restored.progress, direct.progress)
+            XCTAssertEqual(restored.sourceReads.events.count, direct.sourceReads.events.count)
+            // clone では原本の読取は header 群だけ。計画を作り直す分だけ多い。
+            if !sequential { XCTAssertEqual(late.sourceReads.events.count, direct.sourceReads.events.count + count) }
+
+            let removedBefore = try commit(source, to: output, sequential: sequential) {
+                try rename($0, 0..<count); try $0.remove(entriesAt: [count - 1]); try addOne($0)
+            }
+            let removedAfter = try commit(source, to: output, sequential: sequential) {
+                try rename($0, 0..<count); try addOne($0); try $0.remove(entriesAt: [count - 1])
+            }
+            XCTAssertEqual(removedAfter.strategy, .relocatedAppend)
+            XCTAssertEqual(removedAfter.bytes, removedBefore.bytes)
+            XCTAssertNotEqual(removedAfter.bytes, direct.bytes)
+        }
+    }
+
+    // 追加の長さだけを差し替えた計画は、その長さで最初から作った計画と等しい。
+    func testAddingLengthMatchesAFreshPlan() throws {
+        let root = try TestSupport.directory("tar-plan-adding")
+        let source = try TarEditTestSupport.fixture(root)
+        let (layout, disk, reader) = try TarEditTestSupport.scan(source)
+        for (removed, renamed) in [(Set<Int>(), [Int: String]()), ([2], [4: "new"])] {
+            func make(_ length: UInt64) throws -> TarEditPlan {
+                try TarEditPlan.make(layout: layout, source: disk, names: reader.entries.map(\.name), rawNames: reader.entries.map { Data($0.rawName.bytes) },
+                                     hardLinkTargets: [:], dataTargets: [:], removed: removed, renamed: renamed, additionLength: length)
+            }
+            for from: UInt64 in [0, 1024] {
+                for length: UInt64 in [0, 1024, 9216, 20480] {
+                    let expected = try make(length), actual = try make(from).adding(length, layout: layout)
+                    XCTAssertEqual(actual.isChanged, expected.isChanged)
+                    XCTAssertEqual(actual.terminal, expected.terminal)
+                    XCTAssertEqual(actual.boundaries.map(\.source), expected.boundaries.map(\.source))
+                    XCTAssertEqual(actual.boundaries.map(\.output), expected.boundaries.map(\.output))
+                    XCTAssertEqual(actual.membersEnd, expected.membersEnd)
+                    XCTAssertEqual(actual.unitOffsets, expected.unitOffsets)
+                }
+            }
+            XCTAssertThrowsError(try make(0).adding(.max, layout: layout)) { XCTAssertEqual($0 as? WriterError, .sizeOverflow) }
+        }
+    }
+
     // 計測（opt-in）。全 member の改名と、先頭を消して全体を詰める編集の commit を、clone と逐次の両方で測る。
     // 時間は観測なしの三回で、原本の読取・書込・照合の量は別の一回で数える。
     func testRenameAllCommitTimingsAndSourceReads() throws {
