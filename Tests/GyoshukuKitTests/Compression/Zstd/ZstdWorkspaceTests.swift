@@ -134,7 +134,7 @@ final class ZstdWorkspaceTests: XCTestCase {
                     _ = try Self.encode(input, level: level)
                     let clear = try XCTUnwrap(ZstdWorkspace.parked).isClear
                     // 次の frame と同じ手順で受け取る。消したと記録された表は、ここでは消し直さない。
-                    let workspace = ZstdWorkspace.take(properties: properties)
+                    let workspace = ZstdWorkspace.take(properties: properties, contentSize: 0)
                     XCTAssertNil(ZstdWorkspace.parked)
                     defer { workspace.park() }
                     return (clear, workspace.parser.finder.tablesAreZero)
@@ -296,7 +296,7 @@ final class ZstdWorkspaceTests: XCTestCase {
             }
             // 使用中の最大。node と sequence は最大の block を読む時に最も大きい。
             let live = try thread.run {
-                let workspace = ZstdWorkspace.take(properties: properties)
+                let workspace = ZstdWorkspace.take(properties: properties, contentSize: nil)
                 defer { workspace.park() }
                 return workspace.allocatedBytes
             }

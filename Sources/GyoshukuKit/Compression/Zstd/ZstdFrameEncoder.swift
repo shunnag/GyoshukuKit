@@ -28,7 +28,7 @@ final class ZstdFrameEncoder {
         self.contentSize = contentSize
         self.collectProfile = collectProfile
         capacity = 2 * properties.windowSize + Self.blockSize
-        workspace = .take(properties: properties)
+        workspace = .take(properties: properties, contentSize: contentSize)
     }
     // 書き終えずに捨てられた frame の表は、次の frame が使う前に全て消す。
     deinit { workspace?.park() }
@@ -178,7 +178,7 @@ final class ZstdFrameEncoder {
 /// 使用中は thread の slot から外して frame が所有する。emit の中で別の frame を始めても、write の間に
 /// 実行 thread が替わっても、二つの frame が同じ表を使うことはない。残した分は thread の終了時に解放する。
 final class ZstdWorkspace {
-    /// window か block の大きさで確保する表（木の link、parser の node と sequence、入力の window）を thread に残す上限。
+    /// frame の長さに比例する表（木の link、parser の node と sequence、入力の window）を thread に残す上限。
     /// 越えた表は frame の終わりに一つずつ解放する。段階で決まる hash と row の表は大きさに依らず残す。
     static let retainedTableBytes = 1 << 20
     let properties: ZstdEncoderProperties
@@ -192,19 +192,21 @@ final class ZstdWorkspace {
     // 使い始めに false にし、書いた所を消し終えた時だけ戻す。失敗や中断で返った表は false のまま残る。
     private(set) var isClear = false
 
-    private init(properties: ZstdEncoderProperties) {
+    private init(properties: ZstdEncoderProperties, contentSize: Int) {
         self.properties = properties
-        parser = ZstdParser(properties: properties)
+        parser = ZstdParser(properties: properties, positions: contentSize)
         literalBytes = .allocate(capacity: ZstdFrameEncoder.blockSize)
-        reserveWindow()
+        reserveWindow(contentSize: contentSize)
     }
     deinit { literalBytes.deallocate(); windowStorage?.deallocate() }
 
-    // 履歴の詰め直しは window 二つ分を基準にする。
-    private func reserveWindow() {
-        guard windowStorage == nil else { return }
-        windowCapacity = 2 * properties.windowSize + ZstdFrameEncoder.blockSize
-        windowStorage = .allocate(capacity: windowCapacity)
+    // 履歴の詰め直しは常に window 二つ分を基準にする。それに届かない短い frame は全長が収まればよい。
+    private func reserveWindow(contentSize: Int) {
+        let capacity = contentSize <= Self.retainedTableBytes ? Self.retainedTableBytes
+            : 2 * properties.windowSize + ZstdFrameEncoder.blockSize
+        guard capacity > windowCapacity else { return }
+        windowStorage?.deallocate()
+        windowStorage = .allocate(capacity: capacity); windowCapacity = capacity
     }
 
     // Swift の thread dictionary に依存せず、worker の終了時に解放する。
@@ -214,25 +216,26 @@ final class ZstdWorkspace {
         return key
     }()
 
-    /// 新しい frame の表。
-    static func take(properties: ZstdEncoderProperties) -> ZstdWorkspace {
+    /// 新しい frame の表。contentSize は frame がそれより長くならないことを呼出側が保証する時だけ渡す。
+    static func take(properties: ZstdEncoderProperties, contentSize: UInt64?) -> ZstdWorkspace {
+        let contentSize = Int(clamping: contentSize ?? .max)
         if let parked = pthread_getspecific(key) {
             precondition(pthread_setspecific(key, nil) == 0)
             let workspace = Unmanaged<ZstdWorkspace>.fromOpaque(parked).takeRetainedValue()
             if workspace.properties.level == properties.level {
-                workspace.prepare()
+                workspace.prepare(contentSize: contentSize)
                 return workspace
             }
             // 寸法も探索の深さも段階だけで決まる。違う段階の分は、二つを同時に持たないよう先に解放する。
         }
-        return ZstdWorkspace(properties: properties)
+        return ZstdWorkspace(properties: properties, contentSize: contentSize)
     }
-    private func prepare() {
+    private func prepare(contentSize: Int) {
         if !isClear { parser.finder.clear() }
         isClear = false
         parser.resetPrices()
-        parser.finder.reserveLinks()
-        reserveWindow()
+        parser.finder.reserveLinks(positions: contentSize)
+        reserveWindow(contentSize: contentSize)
     }
 
     /// 一つの block だけで正常に終わった frame が書いた表を消す。入力はまだ window の先頭にある。

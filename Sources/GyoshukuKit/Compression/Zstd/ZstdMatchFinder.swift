@@ -29,7 +29,8 @@ final class ZstdMatchFinder {
     // 探索の呼出しごとに一度だけ読む。差し替えるのは frame の間だけなので、排他検査を付けない。
     @exclusivity(unchecked) private var links: UnsafeMutablePointer<UInt32>?
     @exclusivity(unchecked) private var linkCount = 0
-    init(properties: ZstdEncoderProperties) {
+    /// positions は挿入する位置の上限。frame の長さが分かる時は、それに足りる link だけを確保する。
+    init(properties: ZstdEncoderProperties, positions: Int = .max) {
         p = properties; hashCount = 1 << p.hashLog
         let rows = p.strategy == .lazy || p.strategy == .lazy2
         rowWidth = p.depth <= 16 ? 16 : p.depth <= 32 ? 32 : p.depth <= 64 ? 64 : 128
@@ -54,7 +55,7 @@ final class ZstdMatchFinder {
         if p.strategy == .fast {
             fastTags = .allocate(capacity: hashCount); fastTags!.initialize(repeating: 0, count: hashCount)
         } else { fastTags = nil }
-        reserveLinks()
+        reserveLinks(positions: positions)
     }
     deinit {
         heads.deallocate(); fastTags?.deallocate(); shortHeads.deallocate(); free(links)
@@ -62,10 +63,14 @@ final class ZstdMatchFinder {
         shortPositions?.deallocate(); shortTags?.deallocate(); shortCursors?.deallocate()
     }
 
-    /// 木の link は位置で引き、window 全体の分を確保する。thread に残す上限を越えて解放した後は、次の frame が確保し直す。
-    func reserveLinks() {
-        guard p.strategy == .optimal, links == nil else { return }
-        linkCount = 2 * p.windowSize
+    /// 木の link は位置で引く。残せる大きさで足りる frame はそれを使い回し、越える frame は window 全体を確保する。
+    func reserveLinks(positions: Int) {
+        guard p.strategy == .optimal else { return }
+        let retained = min(p.windowSize, ZstdWorkspace.retainedTableBytes / (2 * MemoryLayout<UInt32>.stride))
+        let needed = min(p.windowSize, positions)
+        guard links == nil || 2 * needed > linkCount else { return }
+        free(links)
+        linkCount = 2 * (needed <= retained ? retained : p.windowSize)
         links = zstdAllocate(UInt32.self, count: linkCount + 2)
     }
     func releaseLargeLinks() {
