@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import KaitoKit
+import Synchronization
 import XCTest
 @testable import GyoshukuKit
 
@@ -45,6 +46,11 @@ final class ArchiveRewriterScratchTests: XCTestCase {
         try bytes.write(to: source)
         XCTAssertNil(try ArchiveReader.open(url: source).entries[0].uncompressedSize)
         return try ArchiveRewriter.open(url: source, output: output, format: format)
+    }
+
+    /// rewriter の作業ディレクトリの中身。まだ無ければ nil。
+    private static func workContents(in root: URL) throws -> [String]? {
+        try workDirectory(in: root).map { try FileManager.default.contentsOfDirectory(atPath: $0.path) }
     }
 
     private static func workDirectory(in root: URL) throws -> URL? {
@@ -180,6 +186,122 @@ final class ArchiveRewriterScratchTests: XCTestCase {
                 try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: work.path)
             })) { XCTAssertEqual($0 as? WriterError, .io(operation: "create entry buffer", code: EACCES)) }
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["source"])
+        }
+    }
+
+    /// 退避が作った ScratchFile。fd の番号は閉じた後に使い回されるので inode と組にする。
+    private struct Scratch: Equatable {
+        let descriptor: Int32
+        let inode: ino_t
+        let links: nlink_t
+        let size: off_t
+
+        init?(_ descriptor: Int32) {
+            var info = stat()
+            guard fstat(descriptor, &info) == 0 else { return nil }
+            self.descriptor = descriptor
+            inode = info.st_ino
+            links = info.st_nlink
+            size = info.st_size
+        }
+
+        /// 今も同じファイルを開いていれば、その状態。閉じていれば nil。
+        var current: Scratch? { Scratch(descriptor).flatMap { $0.inode == inode ? $0 : nil } }
+    }
+
+    /// 退避は書いている間も、後の link が読むまでの間も名前を持たない。参照先が複数でも一つのファイルを共有する。
+    func testHardLinkTargetBuffersShareOneAnonymousFile() throws {
+        for inPlace in [false, true] {
+            let root = try directory("anonymous-\(inPlace)")
+            let size = 5 * Self.mib + 1, small = Data([4, 5, 6])
+            let source = try archive([file("a", Data(repeating: 0x61, count: size)), file("b", small),
+                                      link("a1", to: "a"), link("b1", to: "b"), link("a2", to: "a"), link("a3", to: "a")], in: root)
+            let output = root.appendingPathComponent("output.tar")
+            let rewriter = try ArchiveRewriter.open(url: source, output: inPlace ? nil : output, format: .tar)
+            try rewriter.remove(entriesAt: [0, 1])
+            let created = Mutex<[Scratch?]>([])
+            // tar の writer は scratch を作らないので、観測できるのは退避だけ。
+            let named = inPlace ? ["source"] : []
+            var sizes: [off_t] = []
+            func inspect() throws {
+                XCTAssertEqual(try Self.workContents(in: root), named)
+                let scratch = try XCTUnwrap(created.withLock { $0 }.first??.current)
+                XCTAssertEqual(scratch.links, 0)
+                sizes.append(scratch.size)
+            }
+            try ScratchFile.$testingCreated.withValue({ fd in created.withLock { $0.append(Scratch(fd)) } }) {
+                try rewriter.commit(progress: { update in
+                    if update.completedBytes == UInt64(4 * Self.mib) { try inspect() }
+                }, didCarry: { _, _ in try inspect() })
+            }
+            XCTAssertEqual(sizes, [off_t(4 * Self.mib)] + Array(repeating: off_t(size + small.count), count: 4))
+            XCTAssertEqual(created.withLock { $0.count }, 1)
+            XCTAssertNil(created.withLock { $0 }.first??.current)
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), inPlace ? ["source"] : ["source", "output.tar"])
+            let reader = try ArchiveReader.open(url: inPlace ? source : output)
+            XCTAssertEqual(try reader.entries.map { try reader.read($0).count }, [size, small.count, size, size])
+        }
+    }
+
+    /// 退避を通らない書庫は scratch を作らない。
+    func testRewriteWithoutBufferedEntriesCreatesNoScratch() throws {
+        let root = try directory("unbuffered")
+        let source = try archive([file("a", Data([1])), link("a1", to: "a")], in: root)
+        let created = Mutex(0)
+        try ScratchFile.$testingCreated.withValue({ _ in created.withLock { $0 += 1 } }) {
+            try ArchiveRewriter.open(url: source, output: root.appendingPathComponent("output.tar"), format: .tar).commit()
+        }
+        XCTAssertEqual(created.withLock { $0 }, 0)
+    }
+
+    /// サイズの分からない entry も名前を持たず、取り消しても成功しても閉じる。
+    func testUnknownSizeBufferIsAnonymousAndClosed() async throws {
+        for cancels in [false, true] {
+            let root = try directory("unknown-\(cancels)")
+            let data = TestCorpus.random(700_001)
+            let output = root.appendingPathComponent("output.tar")
+            // rewriter は Task の中で開く。gzip は fixture として先に作る。
+            _ = try buffered(data, unknownSize: true, output: output, format: .tar, in: root)
+            let created = Mutex<[Scratch?]>([])
+            try await Task {
+                let rewriter = try ArchiveRewriter.open(url: root.appendingPathComponent("source"), output: output, format: .tar)
+                try ScratchFile.$testingCreated.withValue({ fd in
+                    created.withLock { $0.append(Scratch(fd)) }
+                    XCTAssertEqual(try? Self.workContents(in: root), [])
+                    if cancels { withUnsafeCurrentTask { $0?.cancel() } }
+                }) {
+                    guard cancels else { return try rewriter.commit() }
+                    XCTAssertThrowsError(try rewriter.commit()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+                }
+            }.value
+            XCTAssertEqual(created.withLock { $0.map { $0?.links } }, [0])
+            XCTAssertNil(created.withLock { $0 }.first??.current)
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), cancels ? ["source"] : ["source", "output.tar"])
+            if !cancels {
+                let reader = try ArchiveReader.open(url: output)
+                XCTAssertTrue(try reader.read(reader.entries[0]) == data)
+            }
+        }
+    }
+
+    /// 退避先の容量不足は、名前付きの一時ファイルを作れない時と同じ WriterError で返す。
+    func testFreeSpaceFaultDuringBufferingKeepsTheErrorType() throws {
+        for unknownSize in [false, true] {
+            let root = try directory("space-\(unknownSize)")
+            let rewriter = try buffered(Data([1, 2, 3]), unknownSize: unknownSize,
+                                        output: root.appendingPathComponent("output.tar"), format: .tar, in: root)
+            try ScratchFile.$testingFreeSpaceReserve.withValue(.max) {
+                XCTAssertThrowsError(try rewriter.commit()) {
+                    XCTAssertEqual($0 as? WriterError, .io(operation: "create entry buffer", code: ENOSPC))
+                }
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["source"])
+        }
+        // 退避の無い同じ形式の書込は、この注入に触れない。
+        let root = try directory("space-unbuffered")
+        let source = try archive([file("a", Data([1])), link("a1", to: "a")], in: root)
+        try ScratchFile.$testingFreeSpaceReserve.withValue(.max) {
+            try ArchiveRewriter.open(url: source, output: root.appendingPathComponent("output.tar"), format: .tar).commit()
         }
     }
 }
