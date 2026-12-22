@@ -23,15 +23,17 @@ final class SevenZipFolderEncoder {
     private(set) var compressedSize: UInt64 = 0
     private(set) var packedSize: UInt64 = 0
 
-    init(aes: SevenZipAESEncryptor?, method: SevenZipCompressionMethod = .lzma2, deflateLevel: Int = 6, bzip2Level: Int = 9,
-         lzma: LZMAWriterConfiguration? = nil, ppmd: PPMd7EncoderProperties? = nil,
-         bzip2Threads: Int = 1, cancellation: CompressionCancellation? = nil, workerActivity: (@Sendable (Bool) -> Void)? = nil,
-         size: UInt64 = 0, filter: SevenZipWriteFilter = .none) {
-        self.aes = aes; self.method = method; self.deflateLevel = deflateLevel; self.bzip2Level = bzip2Level
-        self.lzma = lzma; self.size = size; self.filter = filter
-        self.cancellation = cancellation
-        self.bzip2Threads = bzip2Threads; self.workerActivity = workerActivity
-        ppmdConfiguration = ppmd
+    /// 方式ごとの設定は options から解決する。片を直接渡す writer の逐次経路と `encode` が同じ設定になる。
+    init(size: UInt64, options: WriterOptions, aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
+         workerActivity: (@Sendable (Bool) -> Void)? = nil, cancellation: CompressionCancellation? = nil) throws {
+        let method = options.sevenZipMethod
+        self.aes = aes; self.method = method; deflateLevel = options.deflateLevel; bzip2Level = options.bzip2Level
+        lzma = method == .lzma || method == .lzma2
+            ? try LZMAWriterConfiguration(options: options, raw: method == .lzma, parallelFinder: true, size: size) : nil
+        ppmdConfiguration = method == .ppmd ? try options.ppmd7Properties() : nil
+        bzip2Threads = method == .bzip2 ? ParallelBzip2StreamEncoder.resolvedThreads(options: options) : 1
+        self.size = size; self.filter = filter
+        self.workerActivity = workerActivity; self.cancellation = cancellation
         // 空の solid folder でも選択した辞書を宣言する。Apple 経路の既定値は変えない。
         if method == .lzma2, let properties = lzma?.properties {
             self.properties = LZMA2Encoder.dictionaryProperty(for: properties.dictSize)
@@ -136,14 +138,8 @@ final class SevenZipFolderEncoder {
                        aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
                        workerActivity: (@Sendable (Bool) -> Void)? = nil, cancellation: CompressionCancellation? = nil, read: (Int) throws -> Data,
                        write: (Data) throws -> Void) throws -> SevenZipFolderEncoder {
-        let encoder = SevenZipFolderEncoder(aes: aes, method: options.sevenZipMethod,
-            deflateLevel: options.deflateLevel, bzip2Level: options.bzip2Level,
-            lzma: options.sevenZipMethod == .lzma || options.sevenZipMethod == .lzma2
-                ? try LZMAWriterConfiguration(options: options, raw: options.sevenZipMethod == .lzma, parallelFinder: true, size: size) : nil,
-            ppmd: options.sevenZipMethod == .ppmd ? try options.ppmd7Properties() : nil,
-            bzip2Threads: options.sevenZipMethod == .bzip2
-                ? ParallelBzip2StreamEncoder.resolvedThreads(options: options) : 1,
-            cancellation: cancellation, workerActivity: workerActivity, size: size, filter: filter)
+        let encoder = try SevenZipFolderEncoder(size: size, options: options, aes: aes, filter: filter,
+            workerActivity: workerActivity, cancellation: cancellation)
         let pipeline = try SevenZipChunkPipeline<Void>(options: options, chunkSize: chunkSize, size: size, inlineSingleThread: inlineSingleThread, workerActivity: workerActivity)
         let filtered = filter == .none ? nil : SevenZipFilteredInput(filter: filter, size: size)
         defer { pipeline.abandonAndWait(); encoder.abandon() }

@@ -64,13 +64,7 @@ final class SevenZipWriter {
 
         init(record: SevenZipRecords.Entry, aes: SevenZipAESEncryptor?, options: WriterOptions) throws {
             self.record = record
-            encoder = SevenZipFolderEncoder(aes: aes, method: options.sevenZipMethod,
-                deflateLevel: options.deflateLevel, bzip2Level: options.bzip2Level,
-                lzma: options.sevenZipMethod == .lzma || options.sevenZipMethod == .lzma2
-                    ? try LZMAWriterConfiguration(options: options, raw: options.sevenZipMethod == .lzma, parallelFinder: true, size: record.size) : nil,
-                ppmd: options.sevenZipMethod == .ppmd ? try options.ppmd7Properties() : nil,
-                bzip2Threads: options.sevenZipMethod == .bzip2
-                    ? ParallelBzip2StreamEncoder.resolvedThreads(options: options) : 1, size: record.size)
+            encoder = try SevenZipFolderEncoder(size: record.size, options: options, aes: aes)
             self.record.method = options.sevenZipMethod
             self.record.lzmaProperties = encoder.lzmaProperties
             self.record.ppmdProperties = encoder.ppmdProperties
