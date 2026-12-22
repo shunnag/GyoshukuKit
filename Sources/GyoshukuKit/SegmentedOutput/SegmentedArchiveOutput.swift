@@ -268,6 +268,11 @@ final class SegmentedArchiveOutput {
     }
 
     private func verifySources(_ segments: [OutputSegment], meter: CommitProgressMeter) throws {
+        let capacity = 4 * 1024 * 1024
+        // 読取ごとに確保し直さず、呼出しの間は同じ二つの buffer へ読む。
+        let original = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        let written = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        defer { original.deallocate(); written.deallocate() }
         var outputOffset: UInt64 = 0
         for segment in segments {
             defer { outputOffset += segment.length }
@@ -275,11 +280,13 @@ final class SegmentedArchiveOutput {
             var cursor: UInt64 = 0
             while cursor < segment.length {
                 try Task.checkCancellation()
-                let count = Int(min(4 * 1024 * 1024, segment.length - cursor))
-                let original = try Self.read(snapshot.source.descriptor, at: range.lowerBound + cursor, count: count, counted: true)
-                let written = try Self.read(file.descriptor, at: outputOffset + cursor, count: count, counted: true)
+                let count = Int(min(UInt64(capacity), segment.length - cursor))
+                try Self.read(snapshot.source.descriptor, at: range.lowerBound + cursor, into: .init(rebasing: original[..<count]))
+                try Self.read(file.descriptor, at: outputOffset + cursor, into: .init(rebasing: written[..<count]))
                 try meter.advance(UInt64(count) * 2)
-                guard original == written else { throw UpdaterRouteError.outputVerificationFailed(reason: "V5 source bytes") }
+                guard memcmp(original.baseAddress!, written.baseAddress!, count) == 0 else {
+                    throw UpdaterRouteError.outputVerificationFailed(reason: "V5 source bytes")
+                }
                 cursor += UInt64(count)
             }
         }
@@ -289,6 +296,14 @@ final class SegmentedArchiveOutput {
         let data = try ZipAppendedRecordSelfCheck.read(fd, at: offset, count: count)
         if counted { verificationReadObserver?(offset, count) }
         return data
+    }
+
+    // V5 用。上の counted の読取と同じ失敗と観測で、確保済みの buffer へ読む。
+    private static func read(_ fd: Int32, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
+        try FileRead.preadExactly(fd, into: buffer, at: offset, operation: "pread appended") {
+            UpdaterError.invalidArchive("追加 record が途中で終わっています")
+        }
+        verificationReadObserver?(offset, buffer.count)
     }
 
     func discard() {
