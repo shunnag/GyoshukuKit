@@ -76,10 +76,10 @@ struct TarEditPlan {
             } else { try append(.source(unit.dataStart..<unit.paddedEnd)) }
         }
         let isChanged = !removed.isEmpty || !changed.isEmpty || additionLength != 0
-        let unitStarts = Set(layout.units.map(\.groupStart))
         var boundaries: [Boundary] = []
-        var cursor: UInt64 = 0
         if isChanged {
+            let unitStarts = Set(layout.units.map(\.groupStart))
+            var cursor: UInt64 = 0
             for segment in segments {
                 if case .source(let range) = segment, unitStarts.contains(range.lowerBound) {
                     boundaries.append(.init(source: range.lowerBound, output: cursor))
