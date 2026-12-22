@@ -14,10 +14,10 @@ final class ZstdParser {
     private var ofPrices = [Int](repeating: 0, count: 29)
     init(properties: ZstdEncoderProperties) {
         let capacity = properties.strategy == .optimal ? ZstdFrameEncoder.blockSize + 1 : 0
-        nodes = .allocate(capacity: capacity)
-        nodes.initialize(repeating: Node(), count: capacity)
-        literalCosts = .allocate(capacity: capacity); literalCosts.initialize(repeating: 0, count: capacity)
-        matchCosts = .allocate(capacity: capacity); matchCosts.initialize(repeating: 0, count: capacity)
+        // optimal は読む範囲の node を block ごとに初期値へ戻す。二つの価格表は refreshCosts が全体を書く。
+        nodes = zstdAllocate(Node.self, count: capacity)
+        literalCosts = zstdAllocate(UInt16.self, count: capacity)
+        matchCosts = zstdAllocate(UInt16.self, count: capacity)
         p = properties; finder = ZstdMatchFinder(properties: p)
         scratch = .allocate(capacity: (p.depth + 4) * (p.strategy == .optimal ? 2 : 1))
         func prices(_ distribution: [Int], size: Int) -> [Int] {
@@ -32,10 +32,7 @@ final class ZstdParser {
     }
     deinit {
         scratch.deallocate()
-        let capacity = p.strategy == .optimal ? ZstdFrameEncoder.blockSize + 1 : 0
-        nodes.deinitialize(count: capacity); nodes.deallocate()
-        literalCosts.deinitialize(count: capacity); literalCosts.deallocate()
-        matchCosts.deinitialize(count: capacity); matchCosts.deallocate()
+        free(nodes); free(literalCosts); free(matchCosts)
     }
     private func refreshCosts() {
         guard p.strategy == .optimal else { return }

@@ -2,6 +2,13 @@
 // Hash/row/tree search is an independently designed encoder policy, not part of the wire format.
 import Foundation
 
+/// 0 で満ちた領域を calloc で確保し、free で解放する。大きい表は OS の 0 page のまま使え、触れない範囲を書かずに済む。
+func zstdAllocate<T: BitwiseCopyable>(_ type: T.Type, count: Int) -> UnsafeMutablePointer<T> {
+    // UnsafeMutablePointer.allocate と同じく、確保の失敗は error にせず停止する。
+    guard let p = calloc(max(1, count), MemoryLayout<T>.stride) else { fatalError("zstd allocation failed") }
+    return p.bindMemory(to: T.self, capacity: count)
+}
+
 final class ZstdMatchFinder {
     private let shortPositions: UnsafeMutablePointer<UInt32>?
     private let shortTags: UnsafeMutablePointer<UInt8>?
@@ -46,12 +53,10 @@ final class ZstdMatchFinder {
             fastTags = .allocate(capacity: hashCount); fastTags!.initialize(repeating: 0, count: hashCount)
         } else { fastTags = nil }
         linkCount = p.strategy == .optimal ? p.windowSize * 2 : 0
-        if linkCount > 0 {
-            links = .allocate(capacity: linkCount + 2); links!.initialize(repeating: 0, count: linkCount + 2)
-        } else { links = nil }
+        links = linkCount > 0 ? zstdAllocate(UInt32.self, count: linkCount + 2) : nil
     }
     deinit {
-        heads.deallocate(); fastTags?.deallocate(); shortHeads.deallocate(); links?.deallocate()
+        heads.deallocate(); fastTags?.deallocate(); shortHeads.deallocate(); free(links)
         rowPositions?.deallocate(); rowTags?.deallocate(); rowCursors?.deallocate()
         shortPositions?.deallocate(); shortTags?.deallocate(); shortCursors?.deallocate()
     }
