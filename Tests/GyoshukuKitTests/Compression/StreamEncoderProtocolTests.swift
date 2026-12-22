@@ -7,8 +7,8 @@ final class StreamEncoderProtocolTests: XCTestCase {
     private typealias Write = (Data, Bool, (Data) throws -> Void) throws -> Void
 
     private static let appleEncoders: [(name: String, algorithm: compression_algorithm, make: @Sendable () throws -> Write)] = [
-        ("brotli", COMPRESSION_BROTLI, { let encoder = try BrotliStreamEncoder(); return { try encoder.write($0, finish: $1, emit: $2) } }),
-        ("lzfse", COMPRESSION_LZFSE, { let encoder = try LZFSEStreamEncoder(); return { try encoder.write($0, finish: $1, emit: $2) } })
+        ("brotli", COMPRESSION_BROTLI, { let encoder = try AppleCompressionStreamEncoder(algorithm: .brotli); return { try encoder.write($0, finish: $1, emit: $2) } }),
+        ("lzfse", COMPRESSION_LZFSE, { let encoder = try AppleCompressionStreamEncoder(algorithm: .lzfse); return { try encoder.write($0, finish: $1, emit: $2) } })
     ]
 
     private static let inputs: [(name: String, data: Data)] = [

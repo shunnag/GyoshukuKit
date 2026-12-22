@@ -18,11 +18,11 @@ enum StreamCompressor {
         case .tarZstd: return try ParallelZstdCompressor(options: options)
         case .tarLzip: return try ParallelLzipCompressor(options: options, size: size)
         case .tarLZ4: return try LZ4TarCompressor(threads: options.resolvedCompressionThreads, speedSize: options.prefersSpeed ? size : nil)
-        case .tarBrotli: return try SequentialStreamCompressor(brotli: BrotliStreamEncoder())
+        case .tarBrotli: return try SequentialStreamCompressor(AppleCompressionStreamEncoder(algorithm: .brotli))
         case .tarLZFSE:
             if options.prefersSpeed { return try ParallelLZFSECompressor(threads: options.resolvedCompressionThreads) }
-            return try SequentialStreamCompressor(lzfse: LZFSEStreamEncoder())
-        case .tarCompress: return try SequentialStreamCompressor(compress: LZWStreamEncoder(maxbits: 16))
+            return try SequentialStreamCompressor(AppleCompressionStreamEncoder(algorithm: .lzfse))
+        case .tarCompress: return try SequentialStreamCompressor(LZWStreamEncoder(maxbits: 16))
         default: throw WriterError.unsupportedOption("format")
         }
     }
@@ -79,24 +79,26 @@ private final class LZ4TarCompressor: TarCompressor {
     func abandon() { encoder.abandon() }
 }
 
+/// 入力を受けた順に一つの stream へ圧縮する encoder。終端・失敗・取消しの後の write は拒否する。
+protocol SequentialStreamEncoder: AnyObject {
+    func write(_ input: Data, finish: Bool, emit: (Data) throws -> Void) throws
+}
+
+extension AppleCompressionStreamEncoder: SequentialStreamEncoder {}
+extension LZWStreamEncoder: SequentialStreamEncoder {}
+
 /// 逐次 codec の内部辞書・buffer は pendingInputBytes の対象外。
 private final class SequentialStreamCompressor: TarCompressor {
-    private var brotli: BrotliStreamEncoder?
-    private var lzfse: LZFSEStreamEncoder?
-    private var compress: LZWStreamEncoder?
+    private var encoder: (any SequentialStreamEncoder)?
     var pendingInputBytes: UInt64 { 0 }
-    init(brotli: BrotliStreamEncoder) { self.brotli = brotli }
-    init(lzfse: LZFSEStreamEncoder) { self.lzfse = lzfse }
-    init(compress: LZWStreamEncoder) { self.compress = compress }
+    init(_ encoder: any SequentialStreamEncoder) { self.encoder = encoder }
     func finishAdditions(didEmit: ((UInt64) throws -> Void)?, emit: (Data) throws -> Void) throws {}
     func write(_ input: Data, finish: Bool, emit: (Data) throws -> Void) throws {
-        guard brotli != nil || lzfse != nil || compress != nil else { throw WriterError.invalidState }
+        guard let encoder else { throw WriterError.invalidState }
         do {
-            if let brotli { try brotli.write(input, finish: finish, emit: emit) }
-            if let lzfse { try lzfse.write(input, finish: finish, emit: emit) }
-            if let compress { try compress.write(input, finish: finish, emit: emit) }
+            try encoder.write(input, finish: finish, emit: emit)
             if finish { abandon() }
         } catch { abandon(); throw error }
     }
-    func abandon() { brotli = nil; lzfse = nil; compress = nil }
+    func abandon() { encoder = nil }
 }
