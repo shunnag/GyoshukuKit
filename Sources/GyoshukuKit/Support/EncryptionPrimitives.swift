@@ -17,24 +17,6 @@ enum EncryptionPrimitives {
         return bytes
     }
 
-    static func zipKeyMaterial(passwordBytes password: Data, salt: Data) throws -> Data {
-        var result = Data(count: 66)
-        let status: Int32 = password.withUnsafeBytes { passwordBytes in
-            salt.withUnsafeBytes { saltBytes in
-                result.withUnsafeMutableBytes { output in
-                    CCKeyDerivationPBKDF(
-                        CCPBKDFAlgorithm(kCCPBKDF2),
-                        passwordBytes.baseAddress?.assumingMemoryBound(to: CChar.self), Int(password.count),
-                        saltBytes.baseAddress?.assumingMemoryBound(to: UInt8.self), Int(salt.count),
-                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), UInt32(1_000),
-                        output.baseAddress?.assumingMemoryBound(to: UInt8.self), Int(66))
-                }
-            }
-        }
-        guard status == Int32(kCCSuccess) else { throw WriterError.io(operation: "derive ZIP key", code: status) }
-        return result
-    }
-
     static func sevenZipKey(password: String) throws -> Data {
         var passwordBytes = Data()
         for unit in password.utf16 { passwordBytes.le(unit) }

@@ -268,10 +268,7 @@ final class ZipReencryption {
                   emit: (ZipRebuild.PlannedRecord, Keys?) throws -> Void) throws {
         let pipeline = OrderedChunkPipeline<Job, Keys, (ZipRebuild.PlannedRecord, Job?)>(threads: options.resolvedCompressionThreads) { job in
             let input = try job.input.map { try ZipAESKeyMaterial.derive(passwordBytes: $0.password, salt: $0.salt, strength: $0.strength) }
-            let output = try job.output.map {
-                try ZipAESKeyMaterial(salt: $0.salt, strength: 3,
-                    bytes: EncryptionPrimitives.zipKeyMaterial(passwordBytes: $0.password, salt: $0.salt))
-            }
+            let output = try job.output.map { try ZipAESEncryptor.KeyInput(password: $0.password, salt: $0.salt).derive().material }
             return Keys(input: input, output: output)
         }
         defer { pipeline.abandon() }
@@ -393,7 +390,7 @@ final class ZipReencryption {
 
     private func outputKey(_ conversion: ZipConversion) throws -> ZipAESKeyMaterial? {
         guard let slot = conversion.keySlot else { return nil }
-        return try ZipAESKeyMaterial(salt: outputSalts.subdata(in: (slot * 16)..<(slot * 16 + 16)), strength: 3,
+        return try ZipAESKeyMaterial(salt: outputSalts.subdata(in: (slot * 16)..<(slot * 16 + 16)), strength: ZipAESEncryptor.strength,
                                      bytes: outputKeys.subdata(in: (slot * 66)..<(slot * 66 + 66)))
     }
 

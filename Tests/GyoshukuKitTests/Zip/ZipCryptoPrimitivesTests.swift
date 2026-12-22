@@ -45,6 +45,15 @@ final class ZipCryptoPrimitivesTests: XCTestCase {
         }
     }
 
+    /// 呼出側は 16 byte の salt だけを渡す。導出の失敗は、読取側の KaitoError ではなく書込の error で返す。
+    func testDerivationFailureIsWriterError() {
+        for count in [0, 8, 15, 17] {
+            XCTAssertThrowsError(try ZipAESEncryptor.KeyInput(password: Data("password".utf8), salt: Data(count: count)).derive()) {
+                XCTAssertEqual($0 as? WriterError, .io(operation: "derive ZIP key", code: Int32(kCCParamError)), "salt=\(count) byte")
+            }
+        }
+    }
+
     // MARK: ZipCrypto
 
     func testZipCryptoCiphertextMatchesReferenceForRandomLengthsAndKeyStates() throws {

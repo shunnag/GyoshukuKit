@@ -1,21 +1,32 @@
 import Foundation
+@_spi(ZipRawLayout) internal import KaitoKit
 private import CommonCrypto
 
 /// WinZip AES-256: 圧縮 chunk ごとに CTR 暗号化し、暗号文だけを HMAC へ加える。
 final class ZipAESEncryptor {
+    /// 書込は常に AES-256。
+    static let strength: UInt8 = 3
+
     // salt は投入側で確保し、PBKDF2 だけを圧縮 worker へ渡す。
+    // 書込と再暗号化の出力の鍵は全てここで導出する。計算は読取と同じ KaitoKit の PBKDF2-HMAC-SHA1。
     struct KeyInput: Sendable {
         let password: Data
         let salt: Data
 
         func derive() throws -> KeyMaterial {
-            KeyMaterial(bytes: try EncryptionPrimitives.zipKeyMaterial(passwordBytes: password, salt: salt), salt: salt)
+            do {
+                return KeyMaterial(material: try .derive(passwordBytes: password, salt: salt, strength: ZipAESEncryptor.strength))
+            } catch is KaitoError {
+                // KaitoKit は CommonCrypto の status を文言にだけ残す。固定の引数で起こり得るのは引数の誤りだけ。
+                throw WriterError.io(operation: "derive ZIP key", code: Int32(kCCParamError))
+            }
         }
     }
 
     struct KeyMaterial: Sendable {
-        let bytes: Data
-        let salt: Data
+        let material: ZipAESKeyMaterial
+        var bytes: Data { material.bytes }
+        var salt: Data { material.salt }
 
         func encryptor() throws -> ZipAESEncryptor { try ZipAESEncryptor(material: bytes, salt: salt) }
     }
