@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import XCTest
 @testable import GyoshukuKit
@@ -55,6 +56,48 @@ final class LZ4FrameEncoderTests: XCTestCase {
         XCTAssertThrowsError(try parallel.write(Data(), finish: true) { _ in }) {
             XCTAssertEqual($0 as? WriterError, .invalidState)
         }
+    }
+
+    // block ごとに語・本体・検査値を別々に組み立てた参照と、frame の全 byte を比べる。
+    func testFramesEqualSeparatelyAssembledBlocks() throws {
+        let limit = 256 << 10
+        let text = LZMAEncoderCorpus.text(size: limit), random = TestCorpus.random(limit)
+        let inputs: [(name: String, data: Data)] = [
+            ("empty", Data()), ("one", Data([0xA7])), ("two", Data([0, 0])), ("tiny", Data(repeating: 0, count: 13)),
+            ("short", text.prefix(65_537)), ("noise", random.prefix(65_537)),
+            // 圧縮・stored・圧縮の順に並べ、末尾は圧縮先の容量が0になる1 byteの block にする。
+            ("mixed", text + random + Data(repeating: 0x5A, count: limit) + Data([1]))
+        ]
+        for (name, input) in inputs {
+            for checksums in [false, true] {
+                let expected = Self.referenceFrame(input, blockLimit: limit, checksums: checksums)
+                for threads in [1, 3] {
+                    let encoder = try LZ4FrameEncoder(blockChecksums: checksums, threads: threads, speedSize: UInt64(input.count))
+                    let encoded = try StreamEncoderTestSupport.encode(input) { try encoder.write($0, finish: $1, emit: $2) }
+                    XCTAssertEqual(encoded, expected, "\(name), checksums \(checksums), threads \(threads)")
+                }
+            }
+        }
+    }
+
+    private static func referenceFrame(_ input: Data, blockLimit: Int, checksums: Bool) -> Data {
+        let descriptor = Data([0x64 | (checksums ? 0x10 : 0), 0x50])
+        var frame = Data([0x04, 0x22, 0x4D, 0x18]) + descriptor
+        frame.append(UInt8(truncatingIfNeeded: XXH32.digest(descriptor) >> 8))
+        let bytes = [UInt8](input)
+        for start in stride(from: 0, to: bytes.count, by: blockLimit) {
+            let block = Array(bytes[start..<min(start + blockLimit, bytes.count)])
+            var packed = [UInt8](repeating: 0, count: block.count)
+            let count = block.count == 1 ? 0
+                : compression_encode_buffer(&packed, block.count - 1, block, block.count, nil, COMPRESSION_LZ4_RAW)
+            let payload = Data(count > 0 ? Array(packed[..<count]) : block)
+            frame.le(UInt32(payload.count) | (count > 0 ? 0 : 0x8000_0000))
+            frame.append(payload)
+            if checksums { frame.le(XXH32.digest(payload)) }
+        }
+        frame.le(UInt32(0))
+        frame.le(XXH32.digest(input))
+        return frame
     }
 
     func testDeclaredSizeValidationAndSinkFailureAreTerminal() throws {
