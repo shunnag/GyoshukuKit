@@ -1,4 +1,3 @@
-private import Darwin
 import Foundation
 import Synchronization
 
@@ -57,13 +56,7 @@ final class LZMAMatchFinderPipeline: @unchecked Sendable {
         worker.name = "GyoshukuKit.LZMA.finder"
         worker.stackSize = 512 << 10
         // GCD の cooperative pool を使わず、呼出側と同じ QoS を保つ。
-        switch qos_class_self() {
-        case QOS_CLASS_USER_INTERACTIVE: worker.qualityOfService = .userInteractive
-        case QOS_CLASS_USER_INITIATED: worker.qualityOfService = .userInitiated
-        case QOS_CLASS_UTILITY: worker.qualityOfService = .utility
-        case QOS_CLASS_BACKGROUND: worker.qualityOfService = .background
-        default: worker.qualityOfService = .default
-        }
+        worker.qualityOfService = CallerQoS.current.thread
         thread = worker
         worker.start()
     }
