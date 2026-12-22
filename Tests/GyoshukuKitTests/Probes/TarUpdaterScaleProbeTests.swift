@@ -52,4 +52,59 @@ final class TarUpdaterScaleProbeTests: XCTestCase {
             }
         }
     }
+
+    // 1 KiB の file を並べた木の末尾追加。時間は観測なしの回で、書込の回数は別の回で測る。
+    // 長さ 0 の通知は書込ではないので数えない。
+    func testSmallMemberAppendTimingsAndWriteCalls() throws {
+        let count = try OptInGate.count("GYOSHUKU_TAR_APPEND_ENTRIES", minimum: 1)
+        let root = try TestSupport.directory("tar-append-scale-\(count)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try TarEditTestSupport.fixture(root), tree = root.appendingPathComponent("tree")
+        let body = Data(repeating: 0x61, count: 1024)
+        var files: [ArchiveAddition] = []
+        for index in 0..<count {
+            try autoreleasepool {
+                let name = String(format: "%03d/%06d", index / 1000, index), url = tree.appendingPathComponent(name)
+                if index % 1000 == 0 {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                }
+                try body.write(to: url)
+                files.append(.init(path: "flat/" + name, source: .contents(of: url)))
+            }
+        }
+        let folder = [ArchiveAddition(path: "tree", source: .contents(of: tree))]
+        let folderEntries = count + (count + 999) / 1000 + 1
+        // 項目ごとに通知する一括追加は、通知の前に毎回書き出す。
+        let cases = [("tree", folder, false, folderEntries), ("tree-events", folder, true, folderEntries),
+                     ("flat", files, false, count), ("flat-events", files, true, count)]
+        func now() -> Double { ProcessInfo.processInfo.systemUptime }
+        func append(_ additions: [ArchiveAddition], notifies: Bool, to output: URL) throws -> [Double] {
+            let start = now()
+            let editor = try TarUpdater.open(url: source, output: output)
+            let opened = now()
+            try editor.add(additions, events: notifies ? { _ in } : nil)
+            let added = now()
+            try editor.commit()
+            let end = now()
+            return [opened - start, added - opened, end - added, end - opened]
+        }
+        let output = root.appendingPathComponent("out.tar")
+        ScaleProbe.report(tag: "TAR-APPEND", columns: ["case", "round", "entries", "open_ms", "add_ms", "commit_ms", "add_commit_ms"])
+        for round in 0..<3 {
+            for (name, additions, notifies, _) in cases {
+                let times = try append(additions, notifies: notifies, to: output)
+                ScaleProbe.report(tag: "TAR-APPEND", columns: [name, "\(round)", "\(count)"] + times.map { String(format: "%.3f", $0 * 1000) })
+                try FileManager.default.removeItem(at: output)
+            }
+        }
+        ScaleProbe.report(tag: "TAR-APPEND-IO", columns: ["case", "entries", "write_calls", "written_bytes", "output_bytes"])
+        for (name, additions, notifies, entries) in cases {
+            let writes = IOEvents()
+            _ = try ZipCopyEngine.$writeObserver.withValue(writes.write) { try append(additions, notifies: notifies, to: output) }
+            ScaleProbe.report(tag: "TAR-APPEND-IO", columns: [name, "\(count)", "\(writes.events.count { $0.count > 0 })", "\(writes.bytes)",
+                "\(try ArchiveFileSource(url: output).length)"])
+            XCTAssertEqual(try ArchiveReader.open(url: output).entries.count, 6 + entries, name)
+            try FileManager.default.removeItem(at: output)
+        }
+    }
 }
