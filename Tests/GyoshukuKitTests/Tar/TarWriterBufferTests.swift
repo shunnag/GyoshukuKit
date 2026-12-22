@@ -247,9 +247,12 @@ final class TarWriterBufferTests: XCTestCase {
         XCTAssertThrowsError(try ZipCopyEngine.$writeObserver.withValue(writes.write) { try writer.add(items, events: nil) }) {
             let failure = $0 as? ArchiveAdditionError
             XCTAssertEqual(failure?.index, accounting.accepted / 1_536)
+            XCTAssertEqual(failure?.index, 170)
             XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure)
         }
         XCTAssertEqual(accounting.calls, 1)
+        // 170 項目と次の項目の header まで。まだ書いていない最初の byte は 170 番の本文になる。
+        XCTAssertEqual(accounting.accepted, 261_632)
         XCTAssertEqual(writes.ranges, [UInt64(Accounting.start)..<UInt64(Accounting.start + accounting.accepted)])
         XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
     }
