@@ -42,6 +42,7 @@ extension WriterOptions {
         return result
     }
 
+    // test seam
     func resolvedCompressionThreads(activeProcessorCount: Int, physicalMemory: UInt64) -> Int {
         compressionThreads ?? Self.automaticCompressionThreads(topology: .init(activeLogicalCPUs: activeProcessorCount),
             physicalMemory: physicalMemory, lowPowerMode: false, thermalState: .nominal, policy: powerPolicy)
