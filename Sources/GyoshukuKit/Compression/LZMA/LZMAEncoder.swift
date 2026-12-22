@@ -13,12 +13,12 @@ final class LZMAEncoder {
 
     init(properties: LZMAEncoderProperties = .preset(6), expectedSize: UInt64? = nil,
          endMarker: Bool = true, memoryLimit: Int = 768 << 20, finderThreads: Int = 1,
-         legacyRawWindowSlack: Bool = false) throws {
+         usesCompactRawWindow: Bool = false) throws {
         try properties.validate()
         guard finderThreads == 1 || finderThreads == 2 else { throw LZMAEncodingError.invalidProperties }
         self.properties = properties; self.expectedSize = expectedSize; self.endMarker = endMarker
         engine = try LZMAEncodingEngine(properties: properties, sizeHint: expectedSize, memoryLimit: memoryLimit,
-            finderThreads: finderThreads, legacyRawWindowSlack: legacyRawWindowSlack)
+            finderThreads: finderThreads, usesCompactRawWindow: usesCompactRawWindow)
     }
     deinit { engine.release() }
 
@@ -96,11 +96,13 @@ final class LZMAEncoder {
 /// 所有する pointer は release まで有効。hot loop から class/closure 呼出しを取り除く。
 struct LZMAEncodingEngine {
     static let lookahead = 4096 + 273
-    // byte 同一性の試験だけで旧 raw window を使う。LZMA2 の容量には影響しない。
+    // 試験で raw window を強制的に小さくし、通常の window と byte を比べる。
     @TaskLocal static var testingLegacyRawWindowSlack = false
-    static func windowSlack(dictionary: Int, chunked: Bool = false, legacyRawWindowSlack: Bool = false) -> Int {
+    /// 履歴と先読みの他に window へ足す余裕。履歴を移動する間隔だけを変え、出力 byte は変えない。
+    /// raw は、広い window が予算に入らない設定なら usesCompactRawWindow で64 KiBに抑える。LZMA2 は常に2 MiB。
+    static func windowSlack(dictionary: Int, chunked: Bool = false, usesCompactRawWindow: Bool = false) -> Int {
         if chunked { return 2 << 20 }
-        if legacyRawWindowSlack || testingLegacyRawWindowSlack { return 65536 }
+        if usesCompactRawWindow || testingLegacyRawWindowSlack { return 65536 }
         // 履歴の移動を数 MiB ごとにまとめ、push の64 KiB処理境界は保つ。
         return min(4 << 20, max(65536, dictionary / 2))
     }
@@ -148,8 +150,8 @@ struct LZMAEncodingEngine {
     var modelNeedsReset = false
 
     static func memorySize(properties: LZMAEncoderProperties, dictionary: Int, chunked: Bool = false, finderThreads: Int = 1,
-                           legacyRawWindowSlack: Bool = false) -> Int {
-        dictionary + windowSlack(dictionary: dictionary, chunked: chunked, legacyRawWindowSlack: legacyRawWindowSlack) + lookahead + 65536
+                           usesCompactRawWindow: Bool = false) -> Int {
+        dictionary + windowSlack(dictionary: dictionary, chunked: chunked, usesCompactRawWindow: usesCompactRawWindow) + lookahead + 65536
             + LZMAMatchFinder.memorySize(dictionary: dictionary, tree: properties.matchFinder == .bt4)
             + (literalOffset + (768 << (properties.lc + properties.lp))) * 2
             + 131072 + 4096 * (MemoryLayout<LZMAOptimal>.stride + MemoryLayout<LZMAAction>.stride)
@@ -158,15 +160,15 @@ struct LZMAEncodingEngine {
             + (finderThreads == 2 ? LZMAMatchFinderPipeline.memorySize : 0)
     }
     init(properties p: LZMAEncoderProperties, sizeHint: UInt64?, memoryLimit: Int, chunked: Bool = false, finderThreads: Int = 1,
-         legacyRawWindowSlack: Bool = false) throws {
+         usesCompactRawWindow: Bool = false) throws {
         properties = p
         posMask = UInt8((1 << p.pb) - 1); literalPosMask = UInt8((1 << p.lp) - 1)
         literalContextWidth = UInt16(1 << p.lc); literalShift = UInt8(8 - p.lc)
         dictionary = min(p.dictSize, Int(min(UInt64(p.dictSize), max(4096, sizeHint ?? UInt64(p.dictSize)))))
         capacity = dictionary + Self.windowSlack(dictionary: dictionary, chunked: chunked,
-            legacyRawWindowSlack: legacyRawWindowSlack) + Self.lookahead + 65536
+            usesCompactRawWindow: usesCompactRawWindow) + Self.lookahead + 65536
         let required = Self.memorySize(properties: p, dictionary: dictionary, chunked: chunked, finderThreads: finderThreads,
-            legacyRawWindowSlack: legacyRawWindowSlack)
+            usesCompactRawWindow: usesCompactRawWindow)
         guard memoryLimit >= required else { throw LZMAEncodingError.memoryLimit(required: required, limit: memoryLimit) }
         // 確保を一つの group として扱い、途中の失敗時も全 pointer を解放する。
         var allocated: [UnsafeMutableRawPointer] = []
