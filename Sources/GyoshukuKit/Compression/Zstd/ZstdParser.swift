@@ -88,7 +88,7 @@ final class ZstdParser {
         return result
     }
     @inline(__always) private func best(_ bytes: UnsafePointer<UInt8>, index: Int, count: Int,
-                                       position: Int, repeats: ZstdRepeatOffsets, literals: Int) -> ZstdMatch {
+                                       position: Int, repeats: ZstdRepeatOffsets) -> ZstdMatch {
         var match = ZstdMatch(length: 0, distance: 0)
         let available = count - index
         let maximumDistance = min(p.windowSize, position + index)
@@ -329,15 +329,17 @@ final class ZstdParser {
     private func greedy(_ bytes: UnsafePointer<UInt8>, count: Int, position: Int, repeats: ZstdRepeatOffsets) -> [ZstdSequence] {
         var reps = repeats, sequences = takeSequences(count)
         var index = 0, anchor = 0
-        let lazy = p.strategy == .lazy ? 1 : p.strategy == .lazy2 ? 2 : 0
+        // 他の方式は parse が別の経路へ振り分ける。先読みは必ず1か2。
+        assert(p.strategy == .lazy || p.strategy == .lazy2)
+        let lazy = p.strategy == .lazy ? 1 : 2
         while index + 4 <= count {
-            var match = best(bytes, index: index, count: count, position: position, repeats: reps, literals: index - anchor)
+            var match = best(bytes, index: index, count: count, position: position, repeats: reps)
             guard match.length >= 3 else {
                 index += 1
                 continue
             }
             var inserted = index, start = index
-            if lazy > 0 && match.length < p.niceLength {
+            if match.length < p.niceLength {
                 for ahead in 1...lazy where index + ahead + 4 <= count {
                     // 先読み1で長い改善一致を得たら、先読み2は辞書挿入だけにする。
                     // 挿入位置を保ち、一致内のサンプリングの位相を変えない。
@@ -346,8 +348,7 @@ final class ZstdParser {
                         inserted = index + ahead
                         break
                     }
-                    let next = best(bytes, index: index + ahead, count: count, position: position, repeats: reps,
-                                    literals: index + ahead - anchor)
+                    let next = best(bytes, index: index + ahead, count: count, position: position, repeats: reps)
                     inserted = index + ahead
                     if next.length > match.length + ahead {
                         match = next; start = index + ahead

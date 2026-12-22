@@ -25,7 +25,6 @@ final class ZstdFrameEncoder {
     private let collectProfile: Bool
     private(set) var profile = ZstdEncoderProfile()
     var pendingInputBytes: UInt64 { UInt64(pendingCount) }
-    var estimatedMemoryBytes: Int { properties.estimatedMemoryBytes }
 
     init(level: Int = 3, contentSize: UInt64? = nil, collectProfile: Bool = false) throws {
         properties = try .preset(level)
