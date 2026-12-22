@@ -338,9 +338,8 @@ final class ZipReencryption {
         var prefix = Data()
         if let aes { prefix = aes.prefix }
         else if traditional != nil {
-            prefix = try EncryptionPrimitives.testingRandomBytes?(11) ?? EncryptionPrimitives.random(count: 11)
-            guard prefix.count == 11 else { throw conversion.failure("暗号ヘッダーの長さが一致しません") }
-            prefix.append(UInt8(truncatingIfNeeded: conversion.crc >> 24))
+            prefix = try ZipCryptoEncryptor.header(crc: conversion.crc)
+            guard prefix.count == 12 else { throw conversion.failure("暗号ヘッダーの長さが一致しません") }
             prefix = traditional!.encrypt(prefix)
         }
         let small = conversion.storedLength <= UInt64(Self.chunk)

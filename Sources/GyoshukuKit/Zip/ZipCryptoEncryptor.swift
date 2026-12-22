@@ -14,6 +14,14 @@ struct ZipCryptoEncryptor {
 
     init(password: String) { for byte in password.utf8 { update(byte) } }
 
+    /// 暗号化する前の 12 byte の暗号ヘッダー。乱数 11 byte に、復号側が password の照合に使う CRC の最上位 byte を続ける。
+    /// 乱数は呼出しごとに 1 度だけ取る。CRC の確定後、local header を書く前に呼ぶ。
+    static func header(crc: UInt32) throws -> Data {
+        var header = try EncryptionPrimitives.testingRandomBytes?(11) ?? EncryptionPrimitives.random(count: 11)
+        header.append(UInt8(truncatingIfNeeded: crc >> 24))
+        return header
+    }
+
     mutating func encrypt(_ input: Data) -> Data {
         var result = input
         result.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in

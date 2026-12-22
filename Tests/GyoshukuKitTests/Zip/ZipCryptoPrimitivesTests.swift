@@ -70,6 +70,19 @@ final class ZipCryptoPrimitivesTests: XCTestCase {
         }
     }
 
+    func testZipCryptoHeaderIsElevenRandomBytesAndCheckByte() throws {
+        let log = DrawLog()
+        try EncryptionPrimitives.$testingRandomBytes.withValue({ log.draw($0) }) {
+            XCTAssertEqual(try ZipCryptoEncryptor.header(crc: 0xA1B2_C3D4), DrawLog.bytes(1, count: 11) + Data([0xA1]))
+            XCTAssertEqual(try ZipCryptoEncryptor.header(crc: 0x00FF_FFFF), DrawLog.bytes(2, count: 11) + Data([0]))
+        }
+        XCTAssertEqual(log.draws.map(\.count), [11, 11])
+        let first = try ZipCryptoEncryptor.header(crc: 0x5A00_0000), second = try ZipCryptoEncryptor.header(crc: 0x5A00_0000)
+        XCTAssertEqual([first.count, second.count], [12, 12])
+        XCTAssertEqual([first.last, second.last], [0x5A, 0x5A])
+        XCTAssertNotEqual(first, second)
+    }
+
     /// 乱数は 1 項目に 11 byte を 1 度だけ、圧縮の後・local header の前に取る。payload は参照の暗号文と一致する。
     func testZipCryptoHeaderIsDrawnOncePerEntryBetweenCompressionAndLocalHeader() throws {
         let root = try TestSupport.directory("zipcrypto-header-draws")
