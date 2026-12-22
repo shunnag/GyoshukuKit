@@ -7,6 +7,10 @@ struct EntryCompressionConfiguration {
     static var inputLimit: Int { testingInputLimit ?? (16 << 20) }
     @TaskLocal static var testingEntryThreadLimit: Int?
     static var maximumEntryThreads: Int { testingEntryThreadLimit ?? CompressionWorkerPool.maximumEntryThreads }
+    /// Apple の LZMA encoder が thread ごとに使う作業メモリの見積り。
+    private static let appleLZMAState: UInt64 = 130 << 20
+    /// 完全な項目入力と、圧縮・spool コピーの I/O buffer。入力上限は試験で差し替わるので都度求める。
+    private static var ioReservation: UInt64 { UInt64(inputLimit + OrderedEntrySpool.memoryLimit + 4 * IOChunk.size) }
     let threads: Int
     let codecThreads: Int
     // 7zでは専用jobのcodec core数（LZMAのparser+finderは2）、ZIPでは追加finder core数。
@@ -30,8 +34,7 @@ struct EntryCompressionConfiguration {
         switch method {
         case .lzma, .lzma2:
             let configuration = try? LZMAWriterConfiguration(options: options, raw: method == .lzma, physicalMemory: physicalMemory)
-            state = configuration?.properties == nil ? 130 << 20 : configuration?.memoryPerThread ?? UInt64.max
-            budget = configuration?.memoryBudget ?? 0
+            (state, budget) = Self.lzmaReservation(configuration)
             pieceSize = chunkSize ?? (options.prefersSpeed && method == .lzma2
                 ? LZMAWriterConfiguration.testingPieceSize ?? (2 << 20) : configuration?.pieceSize ?? ParallelXZCompressor.defaultBlockSize)
         case .bzip2:
@@ -43,14 +46,13 @@ struct EntryCompressionConfiguration {
             state = UInt64((try? options.ppmd7Properties().memorySize) ?? (16 << 20)) + (2 << 20)
             budget = physicalMemory / 2
         case .deflate, .copy:
-            state = 4 << 20
-            budget = physicalMemory / 2
+            (state, budget) = Self.deflateReservation(physicalMemory: physicalMemory)
             pieceSize = min(chunkSize ?? ParallelXZCompressor.defaultBlockSize, options.deflatePieceSize)
         }
         let requested = max(1, min(WriterOptions.compressionThreadsRange.upperBound, options.resolvedCompressionThreads))
         let available = min(budget, Self.testingMemoryBudget ?? budget)
         let singleStream = method == .lzma || method == .ppmd || method == .copy
-        let io = UInt64(Self.inputLimit + OrderedEntrySpool.memoryLimit + 4 * IOChunk.size)
+        let io = Self.ioReservation
         let (reservation, reserveOverflow) = state.addingReportingOverflow(io)
         let finderMemory = method == .lzma && requested >= 3 ? UInt64(LZMAMatchFinderPipeline.memorySize) : 0
         // LZMAの二coreは要求数の内側で確保する。要求2では通常窓をdrainして二枠を貸す。
@@ -83,8 +85,7 @@ struct EntryCompressionConfiguration {
         switch options.compressionMethod {
         case .lzma, .xz:
             let configuration = try? LZMAWriterConfiguration(options: options, raw: options.compressionMethod == .lzma, physicalMemory: physicalMemory)
-            state = configuration?.properties == nil ? 130 << 20 : configuration?.memoryPerThread ?? UInt64.max
-            budget = configuration?.memoryBudget ?? 0
+            (state, budget) = Self.lzmaReservation(configuration)
         case .zstd:
             let configuration = try? ZstdWriterConfiguration.zip(options: options, physicalMemory: physicalMemory)
             state = configuration?.memoryPerThread ?? UInt64.max
@@ -96,8 +97,7 @@ struct EntryCompressionConfiguration {
             state = ParallelBzip2StreamEncoder.memoryReservation(level: options.bzip2Level, threads: 1)
             budget = min(physicalMemory / 2, options.memoryLimit ?? UInt64.max)
         case .deflate, .stored:
-            state = 4 << 20
-            budget = physicalMemory / 2
+            (state, budget) = Self.deflateReservation(physicalMemory: physicalMemory)
         }
         // ZIP LZMA は一coreとbuffer一組を大項目用に確保する。通常窓の項目はfinder=1。
         let extra = UInt64(LZMAMatchFinderPipeline.memorySize)
@@ -113,10 +113,19 @@ struct EntryCompressionConfiguration {
                 || (options.compressionMethod == .zstd && !options.prefersSpeed)) ? 1 : 0
     }
 
+    // ZIP と 7z で同じ予約。解決できない設定は予算0とし、逐次経路に任せる。
+    private static func lzmaReservation(_ configuration: LZMAWriterConfiguration?) -> (state: UInt64, budget: UInt64) {
+        guard let configuration else { return (appleLZMAState, 0) }
+        return (configuration.properties == nil ? appleLZMAState : configuration.memoryPerThread, configuration.memoryBudget)
+    }
+
+    private static func deflateReservation(physicalMemory: UInt64) -> (state: UInt64, budget: UInt64) {
+        (4 << 20, physicalMemory / 2)
+    }
+
     private static func resolve(requested: Int, state: UInt64, budget: UInt64) -> Int {
-        // 完全な項目入力と圧縮・spool コピーの I/O buffer を追加予約する。
         // 一枠も入らない場合は既存の逐次経路を使い、従来受理した memoryLimit を拒否しない。
-        let (reservation, overflow) = state.addingReportingOverflow(UInt64(inputLimit + OrderedEntrySpool.memoryLimit + 4 * IOChunk.size))
+        let (reservation, overflow) = state.addingReportingOverflow(ioReservation)
         guard !overflow, reservation > 0 else { return 1 }
         return max(1, min(requested, Int(min(UInt64(maximumEntryThreads), min(budget, testingMemoryBudget ?? budget) / reservation))))
     }
