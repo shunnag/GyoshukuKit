@@ -414,16 +414,7 @@ final class SevenZipWriter {
         if options.encryptsSevenZipHeaders {
             let encryptor = try blocks != nil ? blocks!.makeEncryptor() : encryptors.make()
             guard let aes = encryptor else { throw WriterError.invalidOption("encryptsSevenZipHeaders") }
-            let plainSize = UInt64(header.count)
-            let crc = SevenZipRecords.checksum(header)
-            let start = position
-            for offset in stride(from: 0, to: header.count, by: IOChunk.size) {
-                try Task.checkCancellation()
-                try write(aes.encrypt(header[offset..<min(offset + IOChunk.size, header.count)]))
-            }
-            try write(aes.finish())
-            header = SevenZipRecords.encodedHeader(packOffset: packedSize, packedSize: position - start,
-                                                   unpackedSize: plainSize, crc: crc, properties: aes.properties)
+            header = try SevenZipHeaderEncryption.wrap(header, aes: aes, packOffset: packedSize, write: write)
             packedSize = position - 32
         }
         try write(header)

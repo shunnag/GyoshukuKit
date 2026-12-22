@@ -176,6 +176,31 @@ final class SevenZipHeaderDifferentialTests: XCTestCase {
         }
     }
 
+    /// 256 KiB ごとに書いても、一度に暗号化した場合と同じ pack と EncodedHeader になる。IV は一回だけ引く。
+    func testWrapDoesNotDependOnTheWriteBoundaries() throws {
+        let key = Data(repeating: 7, count: 32), iv = Data((0..<16).map { UInt8($0) })
+        for count in [1, 2, 15, 16, 17, IOChunk.size - 1, IOChunk.size, IOChunk.size + 1, 2 * IOChunk.size + 5] {
+            let plain = Data(repeating: 0xEE, count: 3) + TestCorpus.random(count)
+            // 先頭が 0 でない slice も受け取る。
+            let slice = plain.dropFirst(3)
+            let draws = Mutex(0)
+            try SevenZipAESEncryptor.$testingIV.withValue({ draws.withLock { $0 += 1 }; return iv }) {
+                let whole = try SevenZipAESEncryptor(key: key)
+                let expected = try whole.encrypt(slice) + whole.finish()
+                let folder = SevenZipEditModel.Folder(coders: [.aes(properties: Array(whole.properties))], bindPairs: [], packedInputs: [0],
+                    unpackSizes: [UInt64(count)], finalOutput: 0, crc32: SevenZipRecords.checksum(slice), packIndices: 0..<1, substreamIndices: 0..<1)
+                var pack = Data()
+                let header = try SevenZipHeaderEncryption.wrap(slice, aes: SevenZipAESEncryptor(key: key), packOffset: 1234) { pack.append($0) }
+                XCTAssertEqual(pack, expected, "\(count)")
+                XCTAssertEqual(header, SevenZipHeaderSerializer.encodedHeader(folder: folder, packOffset: 1234, length: UInt64(expected.count)), "\(count)")
+            }
+            XCTAssertEqual(draws.withLock { $0 }, 2)
+        }
+        XCTAssertThrowsError(try SevenZipHeaderEncryption.wrap(Data([1, 0]), aes: SevenZipAESEncryptor(key: key), packOffset: 0) { _ in
+            throw WriterError.compression(-77)
+        }) { XCTAssertEqual($0 as? WriterError, .compression(-77)) }
+    }
+
     /// 改名と追加をした updater の書庫は、同じ項目を最初から書いた writer の書庫と byte 単位で一致する。
     /// IV は folder の順、最後に header の一回。期待値の hash は暗号化を共有する前（2415abe）の出力から凍結した。
     func testWriterAndUpdaterStoreTheSameEncryptedHeader() throws {

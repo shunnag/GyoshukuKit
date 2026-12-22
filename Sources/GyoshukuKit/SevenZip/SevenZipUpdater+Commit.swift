@@ -119,7 +119,6 @@ extension SevenZipUpdater {
         var pack = Data(), next = plain
         if policy.encoded {
             let aes = try workset.makeEncryptor(enabled: policy.encrypted)
-            let folder: SevenZipEditModel.Folder
             if policy.compressed {
                 var position = 0
                 let encoder = try SevenZipFolderEncoder.encode(size: UInt64(plain.count), options: WriterOptions(compressionThreads: options.resolvedCompressionThreads),
@@ -128,15 +127,12 @@ extension SevenZipUpdater {
                         defer { position = end }
                         return plain.subdata(in: position..<end)
                     }, write: { pack.append($0) })
-                folder = encoder.folder(size: UInt64(plain.count), crc: SevenZipRecords.checksum(plain))
+                next = SevenZipHeaderSerializer.encodedHeader(folder: encoder.folder(size: UInt64(plain.count), crc: SevenZipRecords.checksum(plain)),
+                                                              packOffset: mainEnd - 32, length: UInt64(pack.count))
             } else {
                 guard let aes else { throw WriterError.invalidState }
-                pack = try aes.encrypt(plain); pack.append(try aes.finish())
-                folder = .init(coders: [.aes(properties: Array(aes.properties))],
-                    bindPairs: [], packedInputs: [0], unpackSizes: [UInt64(plain.count)], finalOutput: 0,
-                    crc32: SevenZipRecords.checksum(plain), packIndices: 0..<1, substreamIndices: 0..<1)
+                next = try SevenZipHeaderEncryption.wrap(plain, aes: aes, packOffset: mainEnd - 32) { pack.append($0) }
             }
-            next = SevenZipHeaderSerializer.encodedHeader(folder: folder, packOffset: mainEnd - 32, length: UInt64(pack.count))
         }
         let start = try checkedAdd(mainEnd, UInt64(pack.count))
         return (pack + next, SevenZipRecords.signature(packedSize: start - 32, header: next), start..<(try checkedAdd(start, UInt64(next.count))))
