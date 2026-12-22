@@ -8,7 +8,6 @@ import Foundation
 enum LH5Encoder {
     private typealias Chain = SIMD4<UInt32>
 
-    static let windowSize = 8192
     static let blockCommands = 32_768
 
     struct Configuration: Sendable {
