@@ -36,7 +36,8 @@ permissions:
 jobs:
   # main への push では、同じ tree（と KaitoKit の tag 集合）が PR の完全な CI を通っていれば重い job を省く。
   # 少しでも曖昧なら全部実行する。tree は全 shard と網羅検査の通過後にだけ記録する。
-  # 照合は ci.yml 自身も含む tree hash なので、細工した ci.yml で異なる tree の実行を省くことはできない。
+  # 照合は ci.yml と、それが使う .github/ci・.github/actions も含む tree hash なので、
+  # 細工した CI で異なる tree の実行を省くことはできない。
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -169,35 +170,7 @@ jobs:
           set -euo pipefail
           rm -rf ../KaitoKit "$RUNNER_TEMP/swiftpm-cache" "$RUNNER_TEMP/shard" "$RUNNER_TEMP/large.log"
       - name: Install differential-test oracles
-        # gnu-tar は image にあっても明示する（無いと GNU tar との互換の検査が黙って 0 件になる）。
-        run: |
-          set -euo pipefail
-          missing=()
-          for tool in 7zz zstd xz lzip lz4 brotli lha gtar autoconf autoreconf autoheader automake aclocal; do
-            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-              printf 'error: self-hosted runner に必要なツールがありません: %s\n' "${missing[*]}" >&2
-              exit 1
-            fi
-            brew install sevenzip zstd xz lzip lz4 brotli lhasa gnu-tar autoconf automake
-          fi
-      - name: Install LHa for UNIX oracle
-        # Lhasa は展開専用。逆方向の -o6 / -o7 試験には別の実行ファイルを置く。
-        # source は runner の一時領域でビルドするだけで、製品・fixture へ取り込まない。
-        run: |
-          set -euo pipefail
-          rm -rf "$RUNNER_TEMP/lha-unix-source" "$RUNNER_TEMP/lha-unix-install"
-          git clone https://github.com/jca02266/lha.git "$RUNNER_TEMP/lha-unix-source"
-          git -C "$RUNNER_TEMP/lha-unix-source" checkout 16619b066b189ef289bb8b07b37d1c38d550da99
-          cd "$RUNNER_TEMP/lha-unix-source"
-          autoreconf -fi
-          ./configure --prefix="$RUNNER_TEMP/lha-unix-install"
-          make -j2
-          make install
-          mkdir -p "$HOME/.local/bin"
-          ln -sfn "$RUNNER_TEMP/lha-unix-install/bin/lha" "$HOME/.local/bin/lha-unix"
+        uses: ./.github/actions/install-oracles
       - name: Show toolchain versions
         run: |
           sw_vers
@@ -239,11 +212,7 @@ jobs:
           python3 .github/ci/verify-fullsize.py --log "$RUNNER_TEMP/large.log" --expected "$expected"
       - name: Clean up LHa for UNIX oracle
         if: always()
-        run: |
-          if [ -L "$HOME/.local/bin/lha-unix" ] && \
-             [ "$(readlink "$HOME/.local/bin/lha-unix")" = "$RUNNER_TEMP/lha-unix-install/bin/lha" ]; then
-            rm "$HOME/.local/bin/lha-unix"
-          fi
+        run: bash .github/ci/lha-unix.sh remove-link
       - name: Collect release log
         if: always() && matrix.shard == 1
         run: |
@@ -461,35 +430,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install differential-test oracles
-        # gnu-tar は image にあっても明示する（無いと GNU tar との互換の検査が黙って 0 件になる）。
-        run: |
-          set -euo pipefail
-          missing=()
-          for tool in 7zz zstd xz lzip lz4 brotli lha gtar autoconf autoreconf autoheader automake aclocal; do
-            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-              printf 'error: self-hosted runner に必要なツールがありません: %s\n' "${missing[*]}" >&2
-              exit 1
-            fi
-            brew install sevenzip zstd xz lzip lz4 brotli lhasa gnu-tar autoconf automake
-          fi
-      - name: Install LHa for UNIX oracle
-        # Lhasa は展開専用。逆方向の -o6 / -o7 試験には別の実行ファイルを置く。
-        # source は runner の一時領域でビルドするだけで、製品・fixture へ取り込まない。
-        run: |
-          set -euo pipefail
-          rm -rf "$RUNNER_TEMP/lha-unix-source" "$RUNNER_TEMP/lha-unix-install"
-          git clone https://github.com/jca02266/lha.git "$RUNNER_TEMP/lha-unix-source"
-          git -C "$RUNNER_TEMP/lha-unix-source" checkout 16619b066b189ef289bb8b07b37d1c38d550da99
-          cd "$RUNNER_TEMP/lha-unix-source"
-          autoreconf -fi
-          ./configure --prefix="$RUNNER_TEMP/lha-unix-install"
-          make -j2
-          make install
-          mkdir -p "$HOME/.local/bin"
-          ln -sfn "$RUNNER_TEMP/lha-unix-install/bin/lha" "$HOME/.local/bin/lha-unix"
+        uses: ./.github/actions/install-oracles
       - name: Show runtime versions
         run: |
           sw_vers
@@ -536,11 +477,7 @@ jobs:
           fi
       - name: Clean up LHa for UNIX oracle
         if: always()
-        run: |
-          if [ -L "$HOME/.local/bin/lha-unix" ] && \
-             [ "$(readlink "$HOME/.local/bin/lha-unix")" = "$RUNNER_TEMP/lha-unix-install/bin/lha" ]; then
-            rm "$HOME/.local/bin/lha-unix"
-          fi
+        run: bash .github/ci/lha-unix.sh remove-link
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
