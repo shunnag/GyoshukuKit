@@ -1,5 +1,6 @@
 import Foundation
 import KaitoKit
+import Synchronization
 import XCTest
 @_spi(Testing) @testable import GyoshukuKit
 
@@ -96,6 +97,51 @@ final class TarEditPlanTests: XCTestCase {
                 XCTAssertEqual(result.progress.map(\.completedBytes), [0, result.writes.bytes + result.verificationReads.bytes])
                 XCTAssertEqual(Set(result.progress.map(\.totalBytes)), [result.writes.bytes + result.verificationReads.bytes])
             }
+        }
+    }
+
+    // 計測（opt-in）。全 member の改名と、先頭を消して全体を詰める編集の commit を、clone と逐次の両方で測る。
+    // 時間は観測なしの三回で、原本の読取・書込・照合の量は別の一回で数える。
+    func testRenameAllCommitTimingsAndSourceReads() throws {
+        let count = try OptInGate.count("GYOSHUKU_TAR_RENAME_ALL_ENTRIES", minimum: 2)
+        let root = try TestSupport.directory("tar-rename-all-\(count)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try TarEditTestSupport.fixture(root, count: count, size: 1024), output = root.appendingPathComponent("out.tar")
+        func now() -> Double { ProcessInfo.processInfo.systemUptime }
+        func apply(_ operation: String, _ editor: TarUpdater) throws {
+            if operation == "add-rename" { try addOne(editor) }
+            if operation == "delete-first" { try editor.remove(entriesAt: [0]) }
+            else { for index in 0..<count { try editor.rename(entryAt: index, to: String(format: "edit-%06d", index)) } }
+            if operation == "rename-add" { try addOne(editor) }
+        }
+        func measure(_ operation: String, sequential: Bool) throws {
+            let mode = sequential ? "sequential" : "clone"
+            for round in 0..<3 {
+                let verification = Mutex(0.0)
+                let times = try TarUpdater.$testingDisablesClone.withValue(sequential) {
+                    let editor = try TarUpdater.open(url: source, output: output)
+                    let start = now()
+                    try apply(operation, editor)
+                    let edited = now()
+                    try SegmentedArchiveOutput.$testingVerificationElapsed.withValue({ seconds in verification.withLock { $0 = seconds } }) {
+                        try editor.commit()
+                    }
+                    return [edited - start, now() - edited]
+                }
+                ScaleProbe.report(tag: "TAR-RENAME-ALL", columns: [mode, operation, "\(round)", "\(count)"]
+                    + (times + [verification.withLock { $0 }]).map { String(format: "%.3f", $0 * 1000) })
+                try FileManager.default.removeItem(at: output)
+            }
+            let result = try commit(source, to: output, sequential: sequential) { try apply(operation, $0) }
+            ScaleProbe.report(tag: "TAR-RENAME-ALL-IO", columns: [mode, operation, "\(count)", "\(result.sourceReads.events.count)",
+                "\(result.sourceReads.bytes)", "\(result.writes.bytes)", "\(result.verificationReads.events.count)",
+                "\(result.verificationReads.bytes)", result.strategy.map { "\($0)" } ?? "-"])
+        }
+        ScaleProbe.report(tag: "TAR-RENAME-ALL", columns: ["mode", "op", "round", "entries", "edit_ms", "commit_ms", "verification_ms"])
+        ScaleProbe.report(tag: "TAR-RENAME-ALL-IO", columns: ["mode", "op", "entries", "commit_source_reads", "commit_source_bytes",
+            "commit_written_bytes", "verification_reads", "verification_bytes", "strategy"])
+        for sequential in [false, true] {
+            for operation in ["rename", "rename-add", "add-rename", "delete-first"] { try measure(operation, sequential: sequential) }
         }
     }
 }
