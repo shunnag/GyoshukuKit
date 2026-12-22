@@ -51,6 +51,16 @@ final class ZstdWorkspaceTests: XCTestCase {
         if window <= 4 << 20 { result.append(Input(name: "beyond-window-unsized", data: long, sized: false)) }
         return result + [Input(name: "after-long-4k", data: part(3 << 10, 4 << 10)), Input(name: "after-long-1", data: Data([0]))]
     }
+    /// thread に残す window をちょうど埋める長さと、その前後の1 byte。後ろに小さい frame を続ける。
+    /// 最後の block は先頭の text を参照し、一致を最後の byte まで続ける。1 byte 長い frame は window を確保し直す。
+    private static let windowEdgeInputs: [Input] = {
+        let limit = ZstdWorkspace.retainedTableBytes
+        let head = part(0, 8 << 10), tail = binary.prefix(3000) + part(0, 8 << 10) + binary.prefix(9)
+        return [limit - 1, limit, limit + 1].enumerated().flatMap { index, size in
+            [Input(name: "\(size)", data: head + Data(repeating: 0, count: size - head.count - tail.count) + tail),
+             Input(name: "after-\(size)", data: part(index * 100, (1 << 10) + index * 1500))]
+        }
+    }()
 
     private static func encode(_ input: Input, level: Int) throws -> Data {
         if input.sized { return try ZstdFrameEncoder.encode(input.data, level: level) }
@@ -93,6 +103,10 @@ final class ZstdWorkspaceTests: XCTestCase {
     func testFramesBeyondTheWindowOnOneThreadMatchNewThreadsAndPinnedOutputFullSize() throws {
         try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
         for level in 1...19 { try verify(Self.longInputs(level: level), level: level, pinned: Self.pinnedLong[level - 1]) }
+    }
+    /// 方式ごとに一つの段階で、window の確保の境目を同じ thread で行き来する。
+    func testFramesAtTheRetainedWindowEdgeMatchNewThreadsAndPinnedOutput() throws {
+        for (level, pinned) in Self.pinnedWindowEdge { try verify(Self.windowEdgeInputs, level: level, pinned: pinned) }
     }
 
     func testLevelChangesOnOneThreadMatchNewThreads() throws {
@@ -333,6 +347,13 @@ final class ZstdWorkspaceTests: XCTestCase {
         "002ff10fa43d507bf90e5284912e461fa33bc8d7f11f00c88a4218d523b36c0a",
         "002ff10fa43d507bf90e5284912e461fa33bc8d7f11f00c88a4218d523b36c0a",
         "002ff10fa43d507bf90e5284912e461fa33bc8d7f11f00c88a4218d523b36c0a",
+    ]
+    private static let pinnedWindowEdge = [
+        (1, "6acc87be67dbb0f4a51dbdf50414215078de1f398e9663a5184c2f0775ded618"),
+        (3, "72af6da7bd8f6a101b54f32ca6778bd0149d360046e2c87fe2aac57da73b8f19"),
+        (6, "26f931b7109dd28b14c4b2e6974be0f0b4a906bf233d23da2acfe0aac4685ab9"),
+        (9, "92fbc6d48865f30b7abb06b7cff023a40a270ca262db57538d026dec87366022"),
+        (13, "b311c4d788b1e0e38b54a582b715ae6d86ceadafb418d36aa148723253b99be8"),
     ]
 }
 
