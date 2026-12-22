@@ -256,4 +256,32 @@ final class TarWriterBufferTests: XCTestCase {
         XCTAssertEqual(writes.ranges, [UInt64(Accounting.start)..<UInt64(Accounting.start + accounting.accepted)])
         XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
     }
+
+    // folder を追加した時の、溜めた分の失敗の現在の値を固定する。
+    // index と path は追加した項目のまま、sourceURL は書いていた子孫ではなく追加した folder になる。
+    func testAppendFlushFailureInsideFolderReportsFolder() throws {
+        let root = try TestSupport.directory("tar-append-folder-space")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("tree")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        _ = try BatchAdditionTestSupport.small(folder, count: 400, size: 1_024)
+        let item = ArchiveAddition(path: "added", source: .contents(of: folder))
+        // 512 + 400 * 1,536 byte は三度に分けて書く。最初と途中の書き出し、再帰を終えた後の最後の書き出しで失敗させる。
+        for limit in [0, 262_144, 524_288] {
+            for notifies in [false, true] {
+                let label = "limit \(limit), events \(notifies)"
+                let accounting = try Accounting(root.appendingPathComponent("\(limit)-\(notifies).tar"), limit: limit)
+                let writer = try accounting.writer()
+                XCTAssertThrowsError(try writer.add([item], events: notifies ? { _ in } : nil), label) {
+                    let failure = $0 as? ArchiveAdditionError
+                    XCTAssertEqual(failure?.index, 0, label)
+                    XCTAssertEqual(failure?.path, "added", label)
+                    XCTAssertEqual(failure?.sourceURL, folder, label)
+                    XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure, label)
+                }
+                XCTAssertEqual(accounting.accepted, limit, label)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path), label)
+            }
+        }
+    }
 }
