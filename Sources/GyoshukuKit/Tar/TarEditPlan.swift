@@ -2,6 +2,8 @@ import Foundation
 internal import KaitoKit
 
 struct TarEditPlan {
+    /// 一つの計画が保持する header 群の合計 byte の上限。
+    @TaskLocal static var testingHeaderCacheLimit = 8 * 1024 * 1024
     struct ChangedUnit {
         let index: Int
         let outputOffset: UInt64
@@ -9,6 +11,10 @@ struct TarEditPlan {
         let name: Data?
         let link: Data?
         let materializedTarget: Int?
+        /// 計画で生成した header 群。commit の書込と、追加開始時の prefix との比較が使い回す。
+        /// 合計が上限に収まらない member は nil で、要るたびに原本から生成する。
+        /// TarSelfCheck の V1 はこれを使わず、独立に再生成して照合する。
+        let header: Data?
     }
     struct Boundary { let source: UInt64; let output: UInt64 }
     let prefix: [OutputSegment]
@@ -27,6 +33,8 @@ struct TarEditPlan {
         var changed: [ChangedUnit] = []
         var position: UInt64 = 0
         var holders: [Int: Int] = [:]
+        let cacheLimit = testingHeaderCacheLimit
+        var cachedBytes = 0
         for target in dataTargets.values where !removed.contains(target) { holders[target] = target }
         func finalBytes(_ index: Int) -> Data {
             if let name = renamed[index], name != names[index] { return Data(name.utf8) }
@@ -64,10 +72,13 @@ struct TarEditPlan {
                 try TarHeaderRewrite.rewrite(source: source, unit: unit, name: newName, link: newLink,
                                              materializedSize: materializedSize)
             }
-            let length = UInt64(try generate().count)
+            let generated = try generate()
+            let length = UInt64(generated.count)
+            let header = generated.count <= cacheLimit - cachedBytes ? generated : nil
+            cachedBytes += header?.count ?? 0
             changed.append(ChangedUnit(index: index, outputOffset: position, headerLength: length,
-                                       name: newName, link: newLink, materializedTarget: materialized))
-            try append(.literal(length: length, bytes: generate))
+                                       name: newName, link: newLink, materializedTarget: materialized, header: header))
+            try append(.literal(length: length, bytes: { try header ?? generate() }))
             if let target = materialized {
                 let data = layout.member(target)
                 try append(.source(data.dataStart..<(data.dataStart + data.storedSize)))

@@ -67,6 +67,77 @@ final class TarEditPlanTests: XCTestCase {
         XCTAssertEqual(plan.membersEnd, layout.membersEnd - (layout.member(2).paddedEnd - layout.member(2).groupStart))
     }
 
+    // 保持した header 群は一度しか原本から読まず、上限を超えた分だけが要るたびに読み直す。byte は変わらない。
+    func testPlanReadsEachRenamedHeaderOnceWithinTheCacheLimit() throws {
+        let root = try TestSupport.directory("tar-plan-cache")
+        let count = 200, source = try TarEditTestSupport.fixture(root, count: count, size: 100)
+        let (layout, disk, reader) = try TarEditTestSupport.scan(source)
+        // 先頭だけは pax を要し、header 群が 2048 byte になる。
+        let renamed = Dictionary(uniqueKeysWithValues: (0..<count).map { ($0, String(format: "edit-%06d", $0) + ($0 == 0 ? String(repeating: "n", count: 600) : "")) })
+        func make(limit: Int?) throws -> (plan: TarEditPlan, literals: [Data], reads: Int) {
+            let reads = IOEvents()
+            let (plan, literals) = try reads.measureReads {
+                let plan = try TarEditPlan.$testingHeaderCacheLimit.withValue(limit ?? TarEditPlan.testingHeaderCacheLimit) {
+                    try TarEditPlan.make(layout: layout, source: disk, names: reader.entries.map(\.name), rawNames: reader.entries.map { Data($0.rawName.bytes) },
+                                         hardLinkTargets: [:], dataTargets: [:], removed: [], renamed: renamed)
+                }
+                // 追加開始時の書込と commit の比較に当たる三回の取出し。
+                let rounds = try (0..<3).map { _ in
+                    try plan.prefix.compactMap { segment -> Data? in
+                        guard case .literal(_, let bytes) = segment else { return nil }
+                        return try bytes()
+                    }
+                }
+                XCTAssertEqual(Set(rounds).count, 1)
+                return (plan, rounds[0])
+            }
+            return (plan, literals, reads.events.count)
+        }
+        let regenerated = try make(limit: 0), cached = try make(limit: nil), capped = try make(limit: 1024 + 511)
+        XCTAssertEqual(regenerated.plan.changed.count, count)
+        XCTAssertEqual([regenerated.reads, cached.reads, capped.reads], [4 * count, count, 4 * count - 3 * 2])
+        XCTAssertEqual(regenerated.plan.changed.compactMap(\.header), [])
+        XCTAssertEqual(cached.plan.changed.map(\.header), regenerated.literals)
+        // 入らない先頭を飛ばして、続く二つだけが上限に収まる。
+        XCTAssertEqual(capped.plan.changed.filter { $0.header != nil }.map(\.index), [1, 2])
+        for plan in [cached, capped] {
+            XCTAssertEqual(plan.literals, regenerated.literals)
+            XCTAssertEqual(plan.plan.changed.map(\.headerLength), regenerated.literals.map { UInt64($0.count) })
+            XCTAssertEqual(plan.plan.changed.map(\.outputOffset), regenerated.plan.changed.map(\.outputOffset))
+        }
+    }
+
+    // 上限 0 は従来どおり毎回生成する経路。上限内・途中で上限を超える計画のどちらも、同じ書込・照合・進捗で同じ書庫になる。
+    func testCommitsMatchRegenerationWithinAndBeyondTheCacheLimit() throws {
+        let root = try TestSupport.directory("tar-plan-cache-commit"), output = root.appendingPathComponent("out.tar")
+        let source = try TarEditTestSupport.fixture(root, count: Self.mixedCount, size: 700)
+        let (layout, _, _) = try TarEditTestSupport.scan(source)
+        let starts = Self.mixedRenamed.keys.sorted().map { layout.member($0).groupStart }
+        for addition in Addition.allCases {
+            for sequential in [false, true] {
+                func run(limit: Int) throws -> (outcome: Outcome, headerReads: [Int]) {
+                    let outcome = try TarEditPlan.$testingHeaderCacheLimit.withValue(limit) {
+                        try commit(source, to: output, sequential: sequential) { try applyMixedEdits($0, addition) }
+                    }
+                    return (outcome, starts.map { start in outcome.sourceReads.events.count { $0.offset == start } })
+                }
+                // 512 byte の header 一つと、その次の pax 付きの header 群だけが収まる上限。
+                let regenerated = try run(limit: 0), cached = try run(limit: TarEditPlan.testingHeaderCacheLimit), capped = try run(limit: 2048 + 511)
+                for result in [cached, capped] {
+                    let label = "\(addition) \(sequential)"
+                    XCTAssertEqual(result.outcome.bytes, regenerated.outcome.bytes, label)
+                    XCTAssertEqual(result.outcome.strategy, regenerated.outcome.strategy, label)
+                    XCTAssertEqual(result.outcome.progress, regenerated.outcome.progress, label)
+                    XCTAssertEqual(result.outcome.writes.ranges, regenerated.outcome.writes.ranges, label)
+                    XCTAssertEqual(result.outcome.verificationReads.ranges, regenerated.outcome.verificationReads.ranges, label)
+                }
+                XCTAssertTrue(zip(cached.headerReads, regenerated.headerReads).allSatisfy { $0 >= 1 && $0 < $1 })
+                XCTAssertEqual(Array(capped.headerReads.prefix(2)), Array(cached.headerReads.prefix(2)))
+                XCTAssertEqual(Array(capped.headerReads.dropFirst(2)), Array(regenerated.headerReads.dropFirst(2)))
+            }
+        }
+    }
+
     // 変えた header を原本から作り直した byte と、そのまま運んだ範囲を並べて、出力の全 byte を確かめる。
     func testManyRenamesCommitExpectedBytesInEveryAdditionOrder() throws {
         let root = try TestSupport.directory("tar-plan-renames")
@@ -108,6 +179,7 @@ final class TarEditPlanTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let source = try TarEditTestSupport.fixture(root, count: count, size: 1024), output = root.appendingPathComponent("out.tar")
         func now() -> Double { ProcessInfo.processInfo.systemUptime }
+        let limit = OptInGate.integer("GYOSHUKU_TAR_HEADER_CACHE_BYTES", default: TarEditPlan.testingHeaderCacheLimit)
         func apply(_ operation: String, _ editor: TarUpdater) throws {
             if operation == "add-rename" { try addOne(editor) }
             if operation == "delete-first" { try editor.remove(entriesAt: [0]) }
@@ -141,7 +213,9 @@ final class TarEditPlanTests: XCTestCase {
         ScaleProbe.report(tag: "TAR-RENAME-ALL-IO", columns: ["mode", "op", "entries", "commit_source_reads", "commit_source_bytes",
             "commit_written_bytes", "verification_reads", "verification_bytes", "strategy"])
         for sequential in [false, true] {
-            for operation in ["rename", "rename-add", "add-rename", "delete-first"] { try measure(operation, sequential: sequential) }
+            for operation in ["rename", "rename-add", "add-rename", "delete-first"] {
+                try TarEditPlan.$testingHeaderCacheLimit.withValue(limit) { try measure(operation, sequential: sequential) }
+            }
         }
     }
 }
