@@ -168,6 +168,40 @@ final class SevenZipFolderEncoder {
     }
 }
 
+/// 項目窓（SevenZipWriter）と folder 窓（SevenZipBlockWriter）の worker が共有する本体。
+/// 一つの job を、予約された codec 数だけで spool へ符号化する。入力の開き方・CRC・結果の形と、
+/// 失敗した時に spool を閉じる処理は窓ごとに残す。
+struct SevenZipFolderWorker: Sendable {
+    private let chunkSize: Int?
+    private let cancellation: CompressionCancellation
+    private let workerActivity: (@Sendable (Bool) -> Void)?
+    // task-local は worker の thread へ引き継がれないので、窓を作った時点の注入を捕捉する。
+    private let bzip2Encoder = ParallelBzip2StreamEncoder.testingEncoder
+    private let workerRead = SevenZipWriter.testingWorkerRead
+
+    init(chunkSize: Int?, cancellation: CompressionCancellation, workerActivity: (@Sendable (Bool) -> Void)? = nil) {
+        self.chunkSize = chunkSize; self.cancellation = cancellation; self.workerActivity = workerActivity
+    }
+
+    func encode(name: String, size: UInt64, options: WriterOptions, threads: Int, aes: SevenZipAESEncryptor?,
+                filter: SevenZipWriteFilter = .none, to spool: OrderedEntrySpool,
+                read: (Int) throws -> Data) throws -> SevenZipFolderEncoder {
+        var workerOptions = options
+        workerOptions.compressionThreads = threads
+        return try ParallelBzip2StreamEncoder.$testingEncoder.withValue(bzip2Encoder) {
+            try SevenZipFolderEncoder.encode(size: size, options: workerOptions, chunkSize: chunkSize, inlineSingleThread: true,
+                aes: aes, filter: filter, workerActivity: workerActivity, cancellation: cancellation, read: { count in
+                    try cancellation.check()
+                    try workerRead?(name, size)
+                    return try read(count)
+                }, write: { bytes in
+                    try cancellation.check()
+                    try spool.append(bytes)
+                })
+        }
+    }
+}
+
 /// 作り直した solid folder の scratch と、その folder が持つ file・置換後の定義。
 struct SevenZipReencodedFolder {
     let files: [Int]

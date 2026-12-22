@@ -60,32 +60,22 @@ final class SevenZipBlockWriter {
         folderThreads = threads
         codecThreads = configuration.codecThreads
         longPoleThreads = configuration.longPoleThreads
-        let cancellation = self.cancellation
-        let bzip2Encoder = ParallelBzip2StreamEncoder.testingEncoder
-        let workerRead = SevenZipWriter.testingWorkerRead
+        let worker = SevenZipFolderWorker(chunkSize: chunkSize, cancellation: cancellation, workerActivity: workerActivity)
 
         pipeline = threads > 1 || configuration.longPoleThreads > 0 ? OrderedChunkPipeline(threads: threads, failure: { tag, error in
             guard let attribution = tag.attribution else { return error }
             return additionFailure(error, index: attribution.index, addition: attribution.addition)
         }) { job in
             do {
-                var workerOptions = options
-                workerOptions.compressionThreads = job.threads
-                workerOptions.sevenZipMethod = job.method
+                var folderOptions = options
+                folderOptions.sevenZipMethod = job.method
                 var crc: UInt32 = 0
                 func encode(read: (Int) throws -> Data) throws -> SevenZipFolderEncoder {
-                    try ParallelBzip2StreamEncoder.$testingEncoder.withValue(bzip2Encoder) {
-                        try SevenZipFolderEncoder.encode(size: job.size, options: workerOptions, chunkSize: chunkSize, inlineSingleThread: true,
-                            aes: job.aes, filter: job.filter, workerActivity: workerActivity, cancellation: cancellation, read: { count in
-                                try cancellation.check()
-                                try workerRead?(job.name, job.size)
-                                let bytes = try read(count)
-                                if case .file = job.input { crc = updateCRC(crc, bytes) }
-                                return bytes
-                            }, write: { bytes in
-                                try cancellation.check()
-                                try job.output.append(bytes)
-                            })
+                    try worker.encode(name: job.name, size: job.size, options: folderOptions, threads: job.threads,
+                                      aes: job.aes, filter: job.filter, to: job.output) { count in
+                        let bytes = try read(count)
+                        if case .file = job.input { crc = updateCRC(crc, bytes) }
+                        return bytes
                     }
                 }
                 let encoder: SevenZipFolderEncoder
