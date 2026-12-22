@@ -62,9 +62,8 @@ final class LZMAEncoder {
     }
     /// error / 取消し / writer abandon でも window 解放より先に join する。
     func abandon() { finished = true; engine.finderPipeline?.stopAndWait() }
+    /// 終了済みと長さの検査は finish が済ませている。
     private func finishInput() throws -> Data {
-        guard !finished else { throw LZMAEncodingError.finished }
-        guard expectedSize.map({ received == $0 }) ?? true else { throw LZMAEncodingError.sizeMismatch }
         finished = true
         var output = Data()
         // 出力 buffer を drain しながら終端付近を処理する。

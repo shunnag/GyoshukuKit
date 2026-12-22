@@ -113,10 +113,6 @@ struct EntryCompressionConfiguration {
                 || (options.compressionMethod == .zstd && !options.prefersSpeed)) ? 1 : 0
     }
 
-    private static func resolve(options: WriterOptions, state: UInt64, budget: UInt64) -> Int {
-        resolve(requested: options.resolvedCompressionThreads, state: state, budget: budget)
-    }
-
     private static func resolve(requested: Int, state: UInt64, budget: UInt64) -> Int {
         // 完全な項目入力と圧縮・spool コピーの I/O buffer を追加予約する。
         // 一枠も入らない場合は既存の逐次経路を使い、従来受理した memoryLimit を拒否しない。
