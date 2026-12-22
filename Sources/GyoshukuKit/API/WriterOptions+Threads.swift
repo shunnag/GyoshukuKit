@@ -47,4 +47,9 @@ extension WriterOptions {
         compressionThreads ?? Self.automaticCompressionThreads(topology: .init(activeLogicalCPUs: activeProcessorCount),
             physicalMemory: physicalMemory, lowPowerMode: false, thermalState: .nominal, policy: powerPolicy)
     }
+
+    /// 待ち入力の上界に使う並列数。解決できなかった設定は逐次の1とし、検証前の値も受理範囲へ収める。
+    static func clampedThreads(_ threads: Int?) -> UInt64 {
+        UInt64(max(1, min(compressionThreadsRange.upperBound, threads ?? 1)))
+    }
 }
