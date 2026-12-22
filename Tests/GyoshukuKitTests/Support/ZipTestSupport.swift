@@ -69,6 +69,10 @@ enum ZipTestSupport {
             XCTAssertEqual(entry.crc32, CRC32.checksum(item.data), item.name)
         }
         try EncoderTestTiming.measure("test.zip-verify.extracted-files") {
+            if !empty, expected.allSatisfy({ $0.kind == .file && $0.data.isEmpty }) {
+                try assertOnlyEmptyFiles(in: extracted, names: expected.map(\.name))
+                return
+            }
             for item in expected {
                 let file = extracted.appendingPathComponent(item.name)
                 switch item.kind {
@@ -84,6 +88,25 @@ enum ZipTestSupport {
                 }
             }
         }
+    }
+
+    /// 期待する entry がすべて空ファイルのときの照合。65,536 個を開いて読む代わりに展開先を一度たどり、
+    /// directory 以外の名前の集合と、各項目が読取り可能で大きさ 0 の通常ファイルであることを確かめる。
+    static func assertOnlyEmptyFiles(in directory: URL, names: [String]) throws {
+        let root = directory.path + "/"
+        var found: Set<String> = [], rejected: [String] = []
+        for case let name as String in try XCTUnwrap(FileManager.default.enumerator(atPath: directory.path)) {
+            var info = stat()
+            guard lstat(root + name, &info) == 0 else { rejected.append(name); continue }
+            if info.st_mode & S_IFMT == S_IFDIR { continue }
+            found.insert(name)
+            if info.st_mode & S_IFMT != S_IFREG || info.st_mode & S_IRUSR == 0 || info.st_size != 0 { rejected.append(name) }
+        }
+        // 食い違いの名前だけを出し、65,536 件の集合を失敗の文面に載せない。
+        let expected = Set(names)
+        XCTAssertEqual(expected.subtracting(found).sorted().prefix(20), [], "missing from \(directory.path)")
+        XCTAssertEqual(found.subtracting(expected).sorted().prefix(20), [], "unexpected in \(directory.path)")
+        XCTAssertEqual(rejected.sorted().prefix(20), [], "not an empty regular file in \(directory.path)")
     }
 }
 
