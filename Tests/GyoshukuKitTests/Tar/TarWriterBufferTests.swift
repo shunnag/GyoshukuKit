@@ -197,4 +197,24 @@ final class TarWriterBufferTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
         }
     }
+
+    // 項目別の追加は戻る前に書き終え、書込の失敗もその呼出しで返す。
+    func testPerItemAppendIsWrittenBeforeReturning() throws {
+        let root = try TestSupport.directory("tar-append-per-item")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let accounting = try Accounting(root.appendingPathComponent("out.tar"), limit: 1_536), writes = IOEvents()
+        let writer = try accounting.writer()
+        try ZipCopyEngine.$writeObserver.withValue(writes.write) {
+            for (index, name) in ["first/", "second/", "third/"].enumerated() {
+                try writer.addDirectory(name, modificationDate: TestSupport.date, ownerIDs: nil)
+                XCTAssertEqual(accounting.accepted, (index + 1) * 512)
+                XCTAssertEqual(writes.bytes, UInt64(accounting.accepted))
+                XCTAssertEqual(Int(try ZipEditTestSupport.info(accounting.output).st_size), Accounting.start + accounting.accepted)
+            }
+            XCTAssertThrowsError(try writer.add(data: Data([1]), as: "fourth", modificationDate: TestSupport.date)) {
+                XCTAssertEqual($0 as? WriterError, Self.spaceFailure)
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
+    }
 }
