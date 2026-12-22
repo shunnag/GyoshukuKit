@@ -112,32 +112,36 @@ final class LZ4FrameEncoder {
 
     private static func encodeBlock(_ input: Data, checksum: Bool) throws -> Data {
         try Task.checkCancellation()
+        // block の語・本体・検査値を一つの buffer に置き、本体を語の直後へ直接圧縮する。
         // 縮む場合だけ採用するので、出力は元の長さ - 1 まで。0 は容量不足か native error。
-        // どちらでも stored block に退避すれば内容を失わず、再試行や容量増加も不要。
-        var compressed = Data(count: max(0, input.count - 1))
-        let count: Int = compressed.isEmpty ? 0 : input.withUnsafeBytes { source in
-            compressed.withUnsafeMutableBytes { destination in
-                compression_encode_buffer(destination.baseAddress!.assumingMemoryBound(to: UInt8.self), destination.count,
+        // どちらでも同じ場所へ入力を写した stored block に退避すれば内容を失わず、再試行や容量増加も不要。
+        let wordSize = 4, capacity = max(0, input.count - 1)
+        var block = Data(count: wordSize + input.count + (checksum ? 4 : 0))
+        let compressed: Int = capacity == 0 ? 0 : input.withUnsafeBytes { source in
+            block.withUnsafeMutableBytes { destination in
+                compression_encode_buffer(destination.baseAddress!.advanced(by: wordSize).assumingMemoryBound(to: UInt8.self), capacity,
                                           source.baseAddress!.assumingMemoryBound(to: UInt8.self), source.count,
                                           nil, COMPRESSION_LZ4_RAW)
             }
         }
         try Task.checkCancellation()
-        let payload: Data
-        let word: UInt32
-        if count > 0 {
-            compressed.removeSubrange(count..<compressed.count)
-            payload = compressed
-            word = UInt32(count)
+        let end: Int
+        if compressed > 0 {
+            block.leSet(UInt32(compressed), at: 0)
+            end = wordSize + compressed
         } else {
-            payload = input
-            word = UInt32(input.count) | 0x8000_0000
+            block.leSet(UInt32(input.count) | 0x8000_0000, at: 0)
+            end = wordSize + input.count
+            input.withUnsafeBytes { source in
+                block.withUnsafeMutableBytes { UnsafeMutableRawBufferPointer(rebasing: $0[wordSize..<end]).copyMemory(from: source) }
+            }
         }
-        var result = Data()
-        result.reserveCapacity(payload.count + 8)
-        result.le(word)
-        result.append(payload)
-        if checksum { result.le(XXH32.digest(payload)) }
-        return result
+        if checksum {
+            // slice を先に手放し、続く書込みで buffer を複製させない。
+            let digest = XXH32.digest(block[wordSize..<end])
+            block.leSet(digest, at: end)
+        }
+        block.count = end + (checksum ? 4 : 0)
+        return block
     }
 }
