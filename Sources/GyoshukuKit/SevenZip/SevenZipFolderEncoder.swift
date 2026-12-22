@@ -202,6 +202,39 @@ struct SevenZipFolderWorker: Sendable {
     }
 }
 
+/// 一つの job へ貸す codec 数。項目窓と folder 窓が同じ予算を同じ規則で分ける。
+/// 片数と、投入の前に空ける最低数は窓ごとに違うので呼出側が決める。上限は要求した並列数から求め、固定の core 数で打ち切らない。
+struct SevenZipThreadShare {
+    /// 長い単一 stream は専用の codec を使い、通常窓の空きを待たず、通常窓の予約にも数えない。
+    let usesReservedCodec: Bool
+    /// 専用の codec を除いた、通常窓が分け合う数。
+    let normalCodecs: Int
+    /// 単一 stream の片数に当たる数。長い LZMA だけが parser と finder の二つを使う。
+    let finderThreads: Int
+    private let isLongPole: Bool
+    private let longPoleThreads: Int
+    private let requestedThreads: Int
+
+    init(method: SevenZipCompressionMethod, isLongPole: Bool, requestedThreads: Int, codecThreads: Int, longPoleThreads: Int) {
+        self.isLongPole = isLongPole; self.longPoleThreads = longPoleThreads; self.requestedThreads = requestedThreads
+        usesReservedCodec = isLongPole && longPoleThreads > 0
+        normalCodecs = codecThreads - longPoleThreads
+        finderThreads = isLongPole && method == .lzma ? min(2, normalCodecs) : 1
+    }
+
+    /// 先行する job の予約が返るまで投入を待つか。
+    func mustWait(assigned: Int, minimum: Int) -> Bool { !usesReservedCodec && normalCodecs - assigned < minimum }
+
+    /// 長い job は空いている枠まで使い、通常の job 向けの等分で逐次化しない。
+    func threads(pieces: Int, assigned: Int, pending: Int) -> Int {
+        if usesReservedCodec { return longPoleThreads }
+        return min(pieces, normalCodecs - assigned, isLongPole ? normalCodecs : max(1, requestedThreads / (pending + 1)))
+    }
+
+    /// 通常窓の予約として数える分。専用の codec は pipeline の専用枠の返却で再利用する。
+    func normalThreads(_ threads: Int) -> Int { usesReservedCodec ? 0 : threads }
+}
+
 /// 作り直した solid folder の scratch と、その folder が持つ file・置換後の定義。
 struct SevenZipReencodedFolder {
     let files: [Int]

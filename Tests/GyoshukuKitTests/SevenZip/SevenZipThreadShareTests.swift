@@ -5,6 +5,86 @@ import XCTest
 
 /// 7z の項目窓と folder 窓が一つの job へ渡す codec 数を固定する。
 final class SevenZipThreadShareTests: XCTestCase {
+    /// 計算だけの表。行は「窓 方式 要求数 codec 数 専用数 長さ 片数 最低数 : 予約済み,待ち件数=codec 数/通常窓の予約」、
+    /// `wait` は先行 job を待つ組。値は、窓ごとに式を持っていた 2415abe の式で作った。
+    /// 要求数に比例して 128 まで伸び、固定の上限が無いことも示す。
+    func testSharesMatchTheSeparateWindowFormulas() throws {
+        let methods: [Substring: SevenZipCompressionMethod] = ["lzma": .lzma, "lzma2": .lzma2, "ppmd": .ppmd, "bzip2": .bzip2]
+        for row in Self.shares.split(separator: "\n") {
+            let halves = row.split(separator: ":"), head = halves[0].split(separator: " ")
+            let numbers = [head[2], head[3], head[4], head[6], head[7]].compactMap { Int($0) }
+            guard numbers.count == 5 else { XCTFail(String(row)); continue }
+            let share = SevenZipThreadShare(method: try XCTUnwrap(methods[head[1]]), isLongPole: head[5] == "long",
+                requestedThreads: numbers[0], codecThreads: numbers[1], longPoleThreads: numbers[2])
+            let pieces = numbers[3], minimum = numbers[4]
+            // 単一 stream の片数は表の入力ではなく、この型が決める。
+            if head[1] == "lzma" || head[1] == "ppmd" { XCTAssertEqual(share.finderThreads, pieces, String(row)) }
+            let actual = halves[1].split(separator: " ").map { cell in
+                let input = cell.prefix { $0 != "=" }, values = input.split(separator: ",").compactMap { Int($0) }
+                guard !share.mustWait(assigned: values[0], minimum: minimum) else { return "\(input)=wait" }
+                let threads = share.threads(pieces: pieces, assigned: values[0], pending: values[1])
+                return "\(input)=\(threads)/\(share.normalThreads(threads))"
+            }
+            XCTAssertEqual(actual, halves[1].split(separator: " ").map(String.init), String(row))
+        }
+    }
+
+    private static let shares = """
+        entry lzma 1 1 0 normal 1 1 : 0,0=1/1 0,3=1/1 0,1=1/1 1,4=wait
+        entry lzma 2 2 0 normal 1 1 : 0,0=1/1 0,3=1/1 1,1=1/1 1,3=1/1 2,4=wait
+        entry lzma 4 4 2 normal 1 1 : 0,0=1/1 0,3=1/1 1,1=1/1 1,3=1/1 2,4=wait
+        entry lzma 10 10 2 normal 1 1 : 0,0=1/1 0,3=1/1 4,1=1/1 7,3=1/1 8,4=wait
+        entry lzma 36 36 2 normal 1 1 : 0,0=1/1 0,3=1/1 17,1=1/1 33,3=1/1 34,4=wait
+        entry lzma 128 128 2 normal 1 1 : 0,0=1/1 0,3=1/1 63,1=1/1 125,3=1/1 126,4=wait
+        entry lzma 36 3 0 normal 1 1 : 0,0=1/1 0,3=1/1 1,1=1/1 2,3=1/1 3,4=wait
+        entry ppmd 1 1 0 normal 1 1 : 0,0=1/1 0,3=1/1 0,1=1/1 1,4=wait
+        entry ppmd 2 3 1 normal 1 1 : 0,0=1/1 0,3=1/1 1,1=1/1 1,3=1/1 2,4=wait
+        entry ppmd 4 5 1 normal 1 1 : 0,0=1/1 0,3=1/1 2,1=1/1 3,3=1/1 4,4=wait
+        entry ppmd 10 11 1 normal 1 1 : 0,0=1/1 0,3=1/1 5,1=1/1 9,3=1/1 10,4=wait
+        entry ppmd 36 37 1 normal 1 1 : 0,0=1/1 0,3=1/1 18,1=1/1 35,3=1/1 36,4=wait
+        entry ppmd 128 129 1 normal 1 1 : 0,0=1/1 0,3=1/1 64,1=1/1 127,3=1/1 128,4=wait
+        folder lzma2 1 1 0 normal 1 1 : 0,0=1/1 0,3=1/1 0,1=1/1 1,4=wait
+        folder lzma2 2 2 0 normal 2 1 : 0,0=2/2 0,3=1/1 1,1=1/1 1,3=1/1 2,4=wait
+        folder lzma2 4 4 0 normal 4 1 : 0,0=4/4 0,3=1/1 2,1=2/2 3,3=1/1 4,4=wait
+        folder lzma2 10 10 0 normal 10 1 : 0,0=10/10 0,3=2/2 5,1=5/5 9,3=1/1 10,4=wait
+        folder lzma2 36 36 0 normal 36 1 : 0,0=36/36 0,3=9/9 18,1=18/18 35,3=1/1 36,4=wait
+        folder lzma2 128 128 0 normal 128 1 : 0,0=128/128 0,3=32/32 64,1=64/64 127,3=1/1 128,4=wait
+        folder lzma2 128 20 0 normal 128 1 : 0,0=20/20 0,3=20/20 10,1=10/10 19,3=1/1 20,4=wait
+        folder bzip2 4 4 0 normal 12 1 : 0,0=4/4 0,3=1/1 2,1=2/2 3,3=1/1 4,4=wait
+        folder bzip2 36 36 0 normal 12 1 : 0,0=12/12 0,3=9/9 18,1=12/12 35,3=1/1 36,4=wait
+        folder bzip2 128 128 0 normal 12 1 : 0,0=12/12 0,3=12/12 64,1=12/12 127,3=1/1 128,4=wait
+        entry lzma 1 1 0 long 1 1 : 0,0=1/1 0,3=1/1 0,1=1/1 1,4=wait
+        entry lzma 2 2 0 long 2 2 : 0,0=2/2 0,3=2/2 1,1=wait 1,3=wait 2,4=wait
+        entry lzma 4 4 2 long 2 2 : 0,0=2/0 0,3=2/0 1,1=2/0 1,3=2/0 2,4=2/0
+        entry lzma 10 10 2 long 2 2 : 0,0=2/0 0,3=2/0 4,1=2/0 7,3=2/0 8,4=2/0
+        entry lzma 36 36 2 long 2 2 : 0,0=2/0 0,3=2/0 17,1=2/0 33,3=2/0 34,4=2/0
+        entry lzma 128 128 2 long 2 2 : 0,0=2/0 0,3=2/0 63,1=2/0 125,3=2/0 126,4=2/0
+        entry lzma 36 3 0 long 2 2 : 0,0=2/2 0,3=2/2 1,1=2/2 2,3=wait 3,4=wait
+        entry ppmd 1 1 0 long 1 1 : 0,0=1/1 0,3=1/1 0,1=1/1 1,4=wait
+        entry ppmd 2 3 1 long 1 1 : 0,0=1/0 0,3=1/0 1,1=1/0 1,3=1/0 2,4=1/0
+        entry ppmd 4 5 1 long 1 1 : 0,0=1/0 0,3=1/0 2,1=1/0 3,3=1/0 4,4=1/0
+        entry ppmd 10 11 1 long 1 1 : 0,0=1/0 0,3=1/0 5,1=1/0 9,3=1/0 10,4=1/0
+        entry ppmd 36 37 1 long 1 1 : 0,0=1/0 0,3=1/0 18,1=1/0 35,3=1/0 36,4=1/0
+        entry ppmd 128 129 1 long 1 1 : 0,0=1/0 0,3=1/0 64,1=1/0 127,3=1/0 128,4=1/0
+        entry bzip2 1 1 0 long 40 1 : 0,0=1/1 0,3=1/1 0,1=1/1 1,4=wait
+        entry bzip2 2 2 0 long 40 1 : 0,0=2/2 0,3=2/2 1,1=1/1 1,3=1/1 2,4=wait
+        entry bzip2 4 4 0 long 40 3 : 0,0=4/4 0,3=4/4 2,1=wait 3,3=wait 4,4=wait
+        entry bzip2 10 10 0 long 40 9 : 0,0=10/10 0,3=10/10 5,1=wait 9,3=wait 10,4=wait
+        entry bzip2 36 36 0 long 40 35 : 0,0=36/36 0,3=36/36 18,1=wait 35,3=wait 36,4=wait
+        entry bzip2 128 128 0 long 40 40 : 0,0=40/40 0,3=40/40 64,1=40/40 127,3=wait 128,4=wait
+        entry bzip2 36 5 0 long 40 4 : 0,0=5/5 0,3=5/5 2,1=wait 4,3=wait 5,4=wait
+        folder lzma2 1 1 0 long 1 1 : 0,0=1/1 0,3=1/1 0,1=1/1 1,4=wait
+        folder lzma2 2 2 0 long 2 1 : 0,0=2/2 0,3=2/2 1,1=1/1 1,3=1/1 2,4=wait
+        folder lzma2 4 4 0 long 4 2 : 0,0=4/4 0,3=4/4 2,1=2/2 3,3=wait 4,4=wait
+        folder lzma2 10 10 0 long 10 5 : 0,0=10/10 0,3=10/10 5,1=5/5 9,3=wait 10,4=wait
+        folder lzma2 36 36 0 long 36 18 : 0,0=36/36 0,3=36/36 18,1=18/18 35,3=wait 36,4=wait
+        folder lzma2 128 128 0 long 128 64 : 0,0=128/128 0,3=128/128 64,1=64/64 127,3=wait 128,4=wait
+        folder lzma2 128 20 0 long 128 10 : 0,0=20/20 0,3=20/20 10,1=10/10 19,3=wait 20,4=wait
+        folder bzip2 4 4 0 long 40 2 : 0,0=4/4 0,3=4/4 2,1=2/2 3,3=wait 4,4=wait
+        folder bzip2 36 36 0 long 40 18 : 0,0=36/36 0,3=36/36 18,1=18/18 35,3=wait 36,4=wait
+        folder bzip2 128 128 0 long 40 40 : 0,0=40/40 0,3=40/40 64,1=40/40 127,3=wait 128,4=wait
+        """
+
     private struct Scenario {
         let name: String
         let method: SevenZipCompressionMethod

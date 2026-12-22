@@ -320,26 +320,23 @@ final class SevenZipWriter {
             self.earlyEntry?.threads = 0
         }
         try entryPipeline.waitForCapacity(reserved: streamed, emit: emitEntry)
-        let reservedCodec = streamed && entryConfiguration.longPoleThreads > 0
-        let normalCodecs = entryConfiguration.codecThreads - entryConfiguration.longPoleThreads
-        let finderThreads = streamed && options.sevenZipMethod == .lzma ? min(2, normalCodecs) : 1
+        let share = SevenZipThreadShare(method: options.sevenZipMethod, isLongPole: streamed, requestedThreads: options.resolvedCompressionThreads,
+            codecThreads: entryConfiguration.codecThreads, longPoleThreads: entryConfiguration.longPoleThreads)
         let pieces = streamed && options.sevenZipMethod == .bzip2
-            ? ParallelBzip2StreamEncoder.estimatedChunkCount(size: record.size, level: options.bzip2Level) : finderThreads
+            ? ParallelBzip2StreamEncoder.estimatedChunkCount(size: record.size, level: options.bzip2Level) : share.finderThreads
         // LZMAの追加finderも、BZip2の片と同じcodec予算の内側から借りる。
-        let minimum = streamed ? max(finderThreads, entryConfiguration.minimumLongPoleCodecs(pieces: pieces)) : 1
-        while !reservedCodec && normalCodecs - assignedEntryThreads < minimum { try entryPipeline.emitNext(emitEntry) }
-        let share = streamed ? normalCodecs : max(1, options.resolvedCompressionThreads / (entryPipeline.pendingCount + 1))
-        let threads = reservedCodec ? entryConfiguration.longPoleThreads : min(pieces, normalCodecs - assignedEntryThreads, share)
+        let minimum = streamed ? max(share.finderThreads, entryConfiguration.minimumLongPoleCodecs(pieces: pieces)) : 1
+        while share.mustWait(assigned: assignedEntryThreads, minimum: minimum) { try entryPipeline.emitNext(emitEntry) }
+        let threads = share.threads(pieces: pieces, assigned: assignedEntryThreads, pending: entryPipeline.pendingCount)
         let attribution = Self.additionAttribution
         let spool = record.size == 0 ? nil : try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "7z-entry",
             diskBacked: streamed, maximumLength: OrderedEntrySpool.sevenZipMaximumLength(size: record.size))
         let job = try spool.map { EntryJob(input: input, size: record.size, name: record.name, threads: threads,
             aes: try encryptors.make(), spool: $0) }
-        let normalThreads = reservedCodec ? 0 : threads
         let verification: FileJob?
         if case .file(let file) = input { verification = file } else { verification = nil }
-        let tag = EntryTag(record: record, threads: normalThreads, attribution: attribution, verification: verification)
-        if !streamed, options.sevenZipMethod == .bzip2, normalCodecs > 1, entries.isEmpty, appendedEntries.isEmpty,
+        let tag = EntryTag(record: record, threads: share.normalThreads(threads), attribution: attribution, verification: verification)
+        if !streamed, options.sevenZipMethod == .bzip2, share.normalCodecs > 1, entries.isEmpty, appendedEntries.isEmpty,
            earlyEntry == nil, entryPipeline.pendingCount == 0, case .data(let data) = input, let job,
            ParallelBzip2StreamEncoder.prefersSplice(data, level: options.bzip2Level) {
             waitingBzip2 = (job, tag)
