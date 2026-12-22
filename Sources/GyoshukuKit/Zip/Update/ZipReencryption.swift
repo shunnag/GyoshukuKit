@@ -99,6 +99,8 @@ final class ZipConversion {
             switch raw.compressionMethod {
             case 9: methodVersion = 21
             case 12: methodVersion = 46
+            // 95（XZ）はここでは 63 だが、writer の ZipRecords.Entry.version と design.md は 20 を使う。
+            // どちらに揃えるかは未決なので、値は変えない。
             case 14, 19, 20, 93, 95, 97, 98: methodVersion = 63
             default: methodVersion = 20
             }
