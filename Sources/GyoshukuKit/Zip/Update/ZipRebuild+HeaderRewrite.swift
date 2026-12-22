@@ -44,19 +44,6 @@ extension ZipRebuild {
         let name: Data
         let extra: Data
         let comment: Data
-        var byteCount: Int { ZipRecords.FixedLength.central + name.count + extra.count + comment.count }
-
-        init(source: ArchiveFileSource, at offset: UInt64, end: UInt64) throws {
-            let fixedLength = UInt64(ZipRecords.FixedLength.central)
-            guard offset <= end, end - offset >= fixedLength else { throw UpdaterError.invalidArchive("CD が途中で終わっています") }
-            fixed = try source.bytes(at: offset, count: Int(fixedLength))
-            guard fixed.le32(0) == ZipRecords.Signature.central else { throw UpdaterError.invalidArchive("CD signature がありません") }
-            let n = Int(fixed.le16(28)), e = Int(fixed.le16(30)), c = Int(fixed.le16(32))
-            guard UInt64(n + e + c) <= end - offset - fixedLength else { throw UpdaterError.invalidArchive("CD metadata が範囲外です") }
-            name = try source.bytes(at: offset + fixedLength, count: n)
-            extra = try source.bytes(at: offset + fixedLength + UInt64(n), count: e)
-            comment = try source.bytes(at: offset + fixedLength + UInt64(n + e), count: c)
-        }
 
         init(bytes: Data, range: Range<Int>? = nil) throws {
             let fixedLength = ZipRecords.FixedLength.central

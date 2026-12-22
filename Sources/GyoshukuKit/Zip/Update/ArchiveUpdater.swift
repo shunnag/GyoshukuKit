@@ -68,6 +68,7 @@ public final class ArchiveUpdater: ArchiveEditing {
 
     // ZIP の open と自己検査（追加 record・再暗号化の出力）が共有する reader の設定。
     // AppleDouble を entry として見せ、呼び出し元の読取制限を引き継ぐ。
+    // test seam: 制限を渡さないこの形は試験だけが使う（design.md §2.1）。
     static var readerOptions: ReaderOptions { readerOptions(limits: nil) }
     static func readerOptions(limits: ReadLimits?, expansion: ArchiveExpansionLimit? = nil) -> ReaderOptions {
         EditingReaderOptions.make(limits: limits, expansion: expansion)

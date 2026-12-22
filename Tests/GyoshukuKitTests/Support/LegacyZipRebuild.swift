@@ -229,3 +229,17 @@ enum LegacyZipRebuild {
         return result
     }
 }
+
+// 製品は CD を一度に読み、CentralHeader(bytes:range:) だけを使う。source から一件ずつ読む形は試験だけのもの。
+extension ZipRebuild.CentralHeader {
+    var byteCount: Int { ZipRecords.FixedLength.central + name.count + extra.count + comment.count }
+
+    init(source: ArchiveFileSource, at offset: UInt64, end: UInt64) throws {
+        let fixedLength = UInt64(ZipRecords.FixedLength.central)
+        guard offset <= end, end - offset >= fixedLength else { throw UpdaterError.invalidArchive("CD が途中で終わっています") }
+        let fixed = try source.bytes(at: offset, count: Int(fixedLength))
+        let variableLength = UInt64(fixed.le16(28)) + UInt64(fixed.le16(30)) + UInt64(fixed.le16(32))
+        // signature と可変長部の範囲は init(bytes:) が検査する。
+        try self.init(bytes: source.bytes(at: offset, count: Int(min(fixedLength + variableLength, end - offset))))
+    }
+}
