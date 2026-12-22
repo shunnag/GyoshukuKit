@@ -1,9 +1,59 @@
 import Foundation
 import KaitoKit
 import XCTest
-@testable import GyoshukuKit
+@_spi(Testing) @testable import GyoshukuKit
 
 final class TarEditPlanTests: XCTestCase {
+    /// 末尾追加を編集に対していつ行うか。
+    private enum Addition: CaseIterable { case none, afterEdits, beforeEdits }
+
+    /// 一つの commit の結果と、その間に観測した I/O。
+    private struct Outcome {
+        var bytes = Data()
+        var strategy: TarUpdater.CommitStrategy?
+        var progress: [ArchiveUpdater.CommitProgress] = []
+        let sourceReads = IOEvents(), writes = IOEvents(), verificationReads = IOEvents()
+    }
+
+    private func commit(_ source: URL, to output: URL, sequential: Bool, edits: (TarUpdater) throws -> Void) throws -> Outcome {
+        var outcome = Outcome()
+        try TarUpdater.$testingDisablesClone.withValue(sequential) {
+            let editor = try TarUpdater.open(url: source, output: output)
+            try edits(editor)
+            try ArchiveFileSource.$readObserver.withValue(outcome.sourceReads.read) {
+                try ZipCopyEngine.$writeObserver.withValue(outcome.writes.write) {
+                    try SegmentedArchiveOutput.$verificationReadObserver.withValue(outcome.verificationReads.write) {
+                        try editor.commit { outcome.progress.append($0) }
+                    }
+                }
+            }
+            outcome.strategy = editor.lastCommitStrategy
+        }
+        outcome.bytes = try Data(contentsOf: output)
+        try FileManager.default.removeItem(at: output)
+        return outcome
+    }
+
+    private func addOne(_ editor: TarUpdater) throws {
+        try editor.add(data: Data([7]), as: "added", modificationDate: TestSupport.date, permissions: 0o644)
+    }
+
+    // 同じ長さの名前、pax が要る長い名前、変えない member、削除を混ぜた 60 member の編集。
+    private static let mixedCount = 60, mixedRemoved = [5, 40]
+    private static let mixedRenamed: [Int: String] = {
+        var renamed: [Int: String] = [:]
+        for index in 0..<mixedCount where !mixedRemoved.contains(index) && index % 4 != 3 {
+            renamed[index] = String(format: "edit-%06d", index) + (index % 4 == 1 ? String(repeating: "名", count: 60) : "")
+        }
+        return renamed
+    }()
+    private func applyMixedEdits(_ editor: TarUpdater, _ addition: Addition) throws {
+        if addition == .beforeEdits { try addOne(editor) }
+        try editor.remove(entriesAt: Self.mixedRemoved)
+        for (index, name) in Self.mixedRenamed.sorted(by: { $0.key < $1.key }) { try editor.rename(entryAt: index, to: name) }
+        if addition == .afterEdits { try addOne(editor) }
+    }
+
     func testContiguousSourcesMergeAndHeaderOnlyPatches() throws {
         let root = try TestSupport.directory("p2-plan")
         let source = try TarEditTestSupport.fixture(root)
@@ -14,5 +64,38 @@ final class TarEditPlanTests: XCTestCase {
         XCTAssertEqual(plan.prefix.count, 4)
         XCTAssertEqual(plan.unitOffsets[2], nil)
         XCTAssertEqual(plan.membersEnd, layout.membersEnd - (layout.member(2).paddedEnd - layout.member(2).groupStart))
+    }
+
+    // 変えた header を原本から作り直した byte と、そのまま運んだ範囲を並べて、出力の全 byte を確かめる。
+    func testManyRenamesCommitExpectedBytesInEveryAdditionOrder() throws {
+        let root = try TestSupport.directory("tar-plan-renames")
+        let source = try TarEditTestSupport.fixture(root, count: Self.mixedCount, size: 700)
+        let (layout, disk, _) = try TarEditTestSupport.scan(source)
+        let single = root.appendingPathComponent("single.tar")
+        let writer = try ArchiveWriter.create(url: single, format: .tar)
+        try writer.add(data: Data([7]), as: "added", modificationDate: TestSupport.date, permissions: 0o644)
+        try writer.finish()
+        for addition in Addition.allCases {
+            var expected = Data()
+            for index in 0..<Self.mixedCount where !Self.mixedRemoved.contains(index) {
+                let unit = layout.member(index)
+                if let name = Self.mixedRenamed[index] {
+                    expected += try TarHeaderRewrite.rewrite(source: disk, unit: unit, name: Data(name.utf8), link: nil, materializedSize: nil)
+                    expected += try disk.bytes(at: unit.dataStart, count: Int(unit.paddedEnd - unit.dataStart))
+                } else { expected += try disk.bytes(at: unit.groupStart, count: Int(unit.paddedEnd - unit.groupStart)) }
+            }
+            if addition != .none { expected += try Data(contentsOf: single).prefix(1024) }
+            expected += Data(count: 1024)
+            expected += Data(count: (10240 - expected.count % 10240) % 10240)
+            for sequential in [false, true] {
+                let result = try commit(source, to: root.appendingPathComponent("out.tar"), sequential: sequential) {
+                    try applyMixedEdits($0, addition)
+                }
+                XCTAssertEqual(result.bytes, expected, "\(addition) \(sequential)")
+                XCTAssertEqual(result.strategy, addition == .beforeEdits ? .relocatedAppend : sequential ? .sequential : .splice)
+                XCTAssertEqual(result.progress.map(\.completedBytes), [0, result.writes.bytes + result.verificationReads.bytes])
+                XCTAssertEqual(Set(result.progress.map(\.totalBytes)), [result.writes.bytes + result.verificationReads.bytes])
+            }
+        }
     }
 }

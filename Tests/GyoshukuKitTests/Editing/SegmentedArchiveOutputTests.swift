@@ -5,10 +5,11 @@ import XCTest
 @testable import GyoshukuKit
 
 final class SegmentedArchiveOutputTests: XCTestCase {
-    private func setup(_ label: String, sequential: Bool) throws -> (URL, URL, SegmentedArchiveOutput) {
+    private func setup(_ label: String, sequential: Bool, bytes: Data = Data((0..<100).map(UInt8.init))) throws
+        -> (URL, URL, SegmentedArchiveOutput) {
         let root = try TestSupport.directory("p2-output-" + label)
         let source = root.appendingPathComponent("source.bin")
-        try Data((0..<100).map(UInt8.init)).write(to: source)
+        try bytes.write(to: source)
         let output = root.appendingPathComponent("output.bin")
         let snapshot = try ArchiveSourceSnapshot(url: source, directory: root, pathExtension: "bin", disablesClone: sequential)
         return (root, output, SegmentedArchiveOutput(snapshot: snapshot, output: output, pathExtension: "bin", sequential: sequential))
@@ -63,6 +64,70 @@ final class SegmentedArchiveOutputTests: XCTestCase {
                 XCTAssertEqual(result, (!sameLength || sequential) ? .relocatedAppend : .splice)
                 XCTAssertEqual(try Data(contentsOf: path), Data((10..<Int(10 + length)).map(UInt8.init)) + Data([201, 202, 254]))
                 XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["source.bin", "output.bin"])
+            }
+        }
+    }
+
+    // V5 の計画。動かない範囲、4 MiB 二つと端数 1000 byte に分かれる範囲、その後の短い範囲を持つ。
+    private static let verificationStep = 4 * 1024 * 1024
+    private static let verificationSource = Data((0..<(2 * verificationStep + 2000)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 9) })
+    private static func verificationPlan() -> SegmentCommitPlan {
+        SegmentCommitPlan(prefix: [.source(0..<10), .literal(length: 3, bytes: { Data([1, 2, 3]) }),
+                                   .source(20..<UInt64(20 + 2 * verificationStep + 1000)), .source(3..<8)],
+                          appended: nil, terminal: Data([255]), finalLength: UInt64(2 * verificationStep + 1019), formatVerificationUnits: 0)
+    }
+
+    func testSourceVerificationReadsAndProgressSequence() throws {
+        let step = Self.verificationStep, bytes = Self.verificationSource, plan = Self.verificationPlan()
+        for sequential in [false, true] {
+            let (_, path, output) = try setup("v5-reads-\(sequential)", sequential: sequential, bytes: bytes)
+            let reads = IOEvents()
+            var progress: [UInt64] = []
+            let meter = CommitProgressMeter(total: output.units(for: plan)) { progress.append($0.completedBytes) }
+            try meter.start()
+            try SegmentedArchiveOutput.$verificationReadObserver.withValue(reads.write) {
+                _ = try output.commit(plan, meter: meter) { _, _ in }
+            }
+            try meter.finish()
+            // 範囲ごとに原本・出力の順。clone で動かない先頭は読まない。
+            var expected = [(20, step), (13, step), (20 + step, step), (13 + step, step), (20 + 2 * step, 1000), (13 + 2 * step, 1000),
+                            (3, 5), (1013 + 2 * step, 5)]
+            if sequential { expected = [(0, 10), (0, 10)] + expected }
+            XCTAssertEqual(reads.ranges, expected.map { UInt64($0.0)..<UInt64($0.0 + $0.1) })
+            XCTAssertEqual(progress, sequential ? [0, 4_194_304, 8_388_608, 16_778_255, 25_166_863, 25_168_873]
+                : [0, 4_194_304, 8_388_608, 16_778_225, 25_166_833, 25_168_843])
+            XCTAssertEqual(try Data(contentsOf: path), bytes[0..<10] + Data([1, 2, 3]) + bytes[20..<(2 * step + 1020)] + bytes[3..<8] + Data([255]))
+        }
+    }
+
+    func testSourceVerificationRejectsEveryBufferPositionAndShortOutput() throws {
+        let step = Self.verificationStep
+        // 壊す出力の位置（nil は末尾の切詰め）と、clone で失敗までに読む回数。
+        let cases: [(offset: Int?, reads: Int)] = [(13, 2), (12 + step, 2), (13 + step, 4), (13 + 2 * step, 6), (1012 + 2 * step, 6),
+                                                   (1013 + 2 * step, 8), (1017 + 2 * step, 8), (nil, 5)]
+        for sequential in [false, true] {
+            for (index, fault) in cases.enumerated() {
+                let (root, _, output) = try setup("v5-fault-\(sequential)-\(index)", sequential: sequential, bytes: Self.verificationSource)
+                let reads = IOEvents(), plan = Self.verificationPlan()
+                let meter = CommitProgressMeter(total: output.units(for: plan), progress: nil)
+                XCTAssertThrowsError(try SegmentedArchiveOutput.$testingBeforeSynchronize.withValue({ fd in
+                    guard let offset = fault.offset else {
+                        guard ftruncate(fd, off_t(1012 + 2 * step)) == 0 else { throw WriterError.io(operation: "fault", code: errno) }
+                        return
+                    }
+                    var byte = try SegmentedArchiveOutput.read(fd, at: UInt64(offset), count: 1)
+                    byte[0] ^= 1
+                    try byte.withUnsafeBytes { try ZipCopyEngine.pwrite(fd, bytes: $0, at: UInt64(offset)) }
+                }) {
+                    try SegmentedArchiveOutput.$verificationReadObserver.withValue(reads.write) {
+                        _ = try output.commit(plan, meter: meter) { _, _ in XCTFail("format verification ran") }
+                    }
+                }) {
+                    if fault.offset == nil { XCTAssertEqual($0 as? UpdaterError, .invalidArchive("追加 record が途中で終わっています")) }
+                    else { XCTAssertEqual($0 as? UpdaterRouteError, .outputVerificationFailed(reason: "V5 source bytes")) }
+                }
+                XCTAssertEqual(reads.events.count, fault.reads + (sequential ? 2 : 0), "case \(index)")
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["source.bin"])
             }
         }
     }
