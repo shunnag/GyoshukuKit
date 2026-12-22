@@ -17,10 +17,6 @@ enum EncryptionPrimitives {
         return bytes
     }
 
-    static func zipKeyMaterial(password: String, salt: Data) throws -> Data {
-        try zipKeyMaterial(passwordBytes: Data(password.utf8), salt: salt)
-    }
-
     static func zipKeyMaterial(passwordBytes password: Data, salt: Data) throws -> Data {
         var result = Data(count: 66)
         let status: Int32 = password.withUnsafeBytes { passwordBytes in

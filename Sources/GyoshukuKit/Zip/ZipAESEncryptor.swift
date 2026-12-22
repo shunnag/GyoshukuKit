@@ -29,13 +29,6 @@ final class ZipAESEncryptor {
     private var pendingOffset = 16
     private var finished = false
 
-    convenience init(password: String, salt: Data? = nil) throws {
-        let salt = try salt ?? EncryptionPrimitives.random(count: 16)
-        precondition(salt.count == 16)
-        let material = try EncryptionPrimitives.zipKeyMaterial(password: password, salt: salt)
-        try self.init(material: material, salt: salt)
-    }
-
     init(material: Data, salt: Data) throws {
         guard material.count == 66, salt.count == 16 else { throw WriterError.invalidOption("ZIP AES material") }
         key = Data(material.prefix(32))
