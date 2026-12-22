@@ -154,6 +154,8 @@ final class TarWriter {
     private func emit(_ data: Data) throws {
         try Task.checkCancellation()
         if buffersOutput {
+            // 長さ 0 の padding を溜めた扱いにすると、次の項目の書込の失敗が書き終えた項目へ帰属する。
+            guard !data.isEmpty else { return }
             if data.count >= IOChunk.size {
                 try flushOutput()
                 try output.write(contentsOf: data)

@@ -167,4 +167,34 @@ final class TarWriterBufferTests: XCTestCase {
         XCTAssertThrowsError(try editor.commit()) { XCTAssertEqual($0 as? UpdaterError, .invalidState) }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
     }
+
+    // 256 KiB ちょうどの file は本文を直接書き、長さ 0 の padding で終わる。
+    func testWriteFailureAfterFullChunkBelongsToNextAddition() throws {
+        let root = try TestSupport.directory("tar-buffer-full-chunk")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try [262_144, 1_024].map { size in
+            let url = try AdditionProgressTestSupport.file(root, "file-\(size)", size: size)
+            return ArchiveAddition(path: url.lastPathComponent, source: .contents(of: url))
+        }
+        for appending in [false, true] {
+            let output = root.appendingPathComponent("\(appending).tar")
+            try Data().write(to: output)
+            let handle = try FileHandle(forWritingTo: output)
+            let tar = TarWriter(output: handle, url: output, compressor: nil, recordsMemberLayout: appending,
+                                observesWrites: appending, willWrite: appending ? { _ in } : nil)
+            let writer = ArchiveWriter(output: handle, url: output, format: .tar,
+                                       options: .init(compressionThreads: 4), tarWriter: tar)
+            XCTAssertThrowsError(try writer.add(items, events: { event in
+                guard event == .didFinish(index: 0) else { return }
+                let descriptor = Darwin.open(output.path, O_RDONLY | O_CLOEXEC)
+                defer { Darwin.close(descriptor) }
+                XCTAssertEqual(dup2(descriptor, handle.fileDescriptor), handle.fileDescriptor)
+            })) {
+                let failure = $0 as? ArchiveAdditionError
+                XCTAssertEqual(failure?.index, 1, "appending: \(appending)")
+                XCTAssertEqual(failure?.path, items[1].path, "appending: \(appending)")
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        }
+    }
 }
