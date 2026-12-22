@@ -276,6 +276,51 @@ final class ZipRecordLengthTests: XCTestCase {
         try check("overlapping directory", "CD の開始位置が local record の終端より前です: folder/file.txt", dropping: 1) { _ in }
     }
 
+    // 期待値は c0df9fb の走査を extra だけの複製に掛けたもの。複製しない走査は、前後に ZIP64 field に見える byte を置いた data の中で行う。
+    func testExtraWalkInPlaceMatchesCopiedExtra() {
+        func check(_ extra: Data, _ label: @autoclosure () -> String, line: UInt = #line) {
+            let expected = LegacyZipRebuild.extraFields(extra)
+            let fields = ZipRebuild.extraFields(extra)
+            XCTAssertEqual(fields.map(\.id), expected.map(\.id), label(), line: line)
+            XCTAssertEqual(fields.map(\.range), expected.map(\.range), label(), line: line)
+            let neighbour = Self.field(1, Self.offsets(1, 2, 3))
+            let data = neighbour + extra + neighbour
+            // 先頭が 0 でない slice でも、range は data の index で受け取る。
+            for bytes in [data, data.dropFirst(5)] {
+                let range = neighbour.count..<(neighbour.count + extra.count)
+                for id: UInt16 in [0x0001, 0x5455, 0x9901, 0xFFFF] {
+                    let first = expected.first { $0.id == id }.map { ($0.range.lowerBound + range.lowerBound)..<($0.range.upperBound + range.lowerBound) }
+                    XCTAssertEqual(ZipRebuild.firstExtra(id: id, in: bytes, range: range), first, label(), line: line)
+                    XCTAssertEqual(ZipRebuild.containsExtra(id: id, in: bytes, range: range), first != nil, label(), line: line)
+                }
+            }
+        }
+        let wide = Self.field(1, Self.offsets(7, 8)), timestamp = Self.field(0x5455, Data([1, 2, 3, 4, 5]))
+        let formed = timestamp + wide + Self.field(0x9901, Data(count: 7)) + wide + Self.field(0xFFFF)
+        for count in 0...formed.count { check(Data(formed.prefix(count)), "prefix \(count)") }
+        for count in 0..<4 { check(timestamp + Data(repeating: 1, count: count), "\(count) trailing bytes") }
+        check(Self.field(1, length: 1), "overrun by one")
+        check(Self.field(1, length: 65_535) + wide, "maximum length")
+        check(Self.field(0x9901, Data(count: 3), length: 4) + wide, "overrun into the next field")
+        check(wide + Self.field(0x9901, length: 30), "match before a malformed tail")
+
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func random(_ bound: Int) -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int(state >> 33) % bound
+        }
+        for round in 0..<5_000 {
+            var extra = Data()
+            for _ in 0..<random(5) {
+                let body = Data((0..<random(12)).map { _ in UInt8(random(4)) })
+                let id: UInt16 = [0x0001, 0x5455, 0x9901, 0xFFFF, 0x0100, 0x0000][random(6)]
+                extra += Self.field(id, body, length: random(8) == 0 ? random(40) : nil)
+            }
+            if random(4) == 0 { extra = Data(extra.prefix(random(extra.count + 1))) }
+            check(extra, "round \(round): \(Array(extra))")
+        }
+    }
+
     // MARK: DOS 日時
 
     private static let zones = ["Europe/London", "Asia/Tokyo", "America/New_York", "Australia/Lord_Howe", "Asia/Kolkata"]

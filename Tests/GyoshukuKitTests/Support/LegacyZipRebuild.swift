@@ -192,7 +192,7 @@ enum LegacyZipRebuild {
         }
     }
 
-    private static func extraFields(_ data: Data) -> [(id: UInt16, range: Range<Int>)] {
+    static func extraFields(_ data: Data) -> [(id: UInt16, range: Range<Int>)] {
         var fields: [(UInt16, Range<Int>)] = []
         var cursor = 0
         while data.count - cursor >= 4 {
