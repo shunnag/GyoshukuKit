@@ -442,12 +442,10 @@ public final class ArchiveWriter {
         } catch { sourceFailure?(url); throw error }
     }
 
-    // 子を名前順に addDisk へ渡す。
-    private func addDirectoryChildren(_ url: URL, as path: String, ownerIDs: ArchiveOwnerIDs?, meter: CommitProgressMeter?,
-                                      sourceFailure: ((URL) -> Void)?, read: (FileHandle, Int) throws -> Data) throws {
-        let base = path.hasSuffix("/") ? String(path.dropLast()) : path
-        // 名前は一度だけ取得し、ソート中の Foundation 呼出しを避ける。
-        let children = try autoreleasepool {
+    // directory の子と名前を名前順に返す。追加と進捗の事前走査は、同じ子を同じ順で訪れる。
+    private static func sortedChildren(of url: URL) throws -> [(url: URL, name: String)] {
+        try autoreleasepool {
+            // 名前は一度だけ取得し、ソート中の Foundation 呼出しを避ける。
             try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
                 .map { child in autoreleasepool {
                     var name = child.lastPathComponent
@@ -456,7 +454,13 @@ public final class ArchiveWriter {
                 } }
                 .sorted(by: { $0.name < $1.name })
         }
-        for child in children {
+    }
+
+    // 子を名前順に addDisk へ渡す。
+    private func addDirectoryChildren(_ url: URL, as path: String, ownerIDs: ArchiveOwnerIDs?, meter: CommitProgressMeter?,
+                                      sourceFailure: ((URL) -> Void)?, read: (FileHandle, Int) throws -> Data) throws {
+        let base = path.hasSuffix("/") ? String(path.dropLast()) : path
+        for child in try Self.sortedChildren(of: url) {
             try autoreleasepool {
                 try addDisk(child.url, as: base + "/" + child.name, ownerIDs: ownerIDs, meter: meter, sourceFailure: sourceFailure, read: read)
             }
@@ -534,10 +538,8 @@ public final class ArchiveWriter {
                 try Task.checkCancellation()
                 if info.st_mode & S_IFMT == S_IFREG { return UInt64(max(0, info.st_size)) }
                 guard info.st_mode & S_IFMT == S_IFDIR else { return 0 }
-                let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
-                    .map { (url: $0, name: $0.lastPathComponent) }.sorted { $0.name < $1.name }
                 var total: UInt64 = 0
-                for child in children {
+                for child in try sortedChildren(of: url) {
                     try autoreleasepool {
                         var childInfo = stat()
                         guard lstat(child.url.path, &childInfo) == 0 else {
