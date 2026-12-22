@@ -18,11 +18,11 @@ public final class ArchiveWriter {
     private let options: WriterOptions
     private let output: FileHandle
     private let outputURL: URL
+    // format に対応する唯一の writer。下の三つは、その形式だけの操作に使う同じ instance。
+    private let writer: any FormatWriter
     private let zipWriter: ZipWriter?
     private let tarWriter: TarWriter?
     private let sevenZipWriter: SevenZipWriter?
-    private let lhaWriter: LHAWriter?
-    private let appleArchiveWriter: AppleArchiveWriter?
     private(set) var appendedPaths: [(String, Bool)] = []
     private var pendingBatch: [BatchEntry] = []
     private var names: Set<String> = []
@@ -50,20 +50,18 @@ public final class ArchiveWriter {
         self.options = options
         self.tarWriter = tarWriter
         self.sevenZipWriter = sevenZipWriter
-        self.lhaWriter = lhaWriter
-        self.appleArchiveWriter = appleArchiveWriter
         precondition((1...DeflateBlock.size).contains(deflateBlockSize))
         zipWriter = format == .zip
             ? ZipWriter(output: output, url: url, options: options, deflateBlockSize: deflateBlockSize,
                         deflateEncoder: deflateEncoder, salt: zipSalt) : nil
+        let candidates: [(any FormatWriter)?] = [zipWriter, tarWriter, sevenZipWriter, lhaWriter, appleArchiveWriter]
+        let writers = candidates.compactMap { $0 }
+        precondition(writers.count == 1)
+        writer = writers[0]
     }
 
     deinit {
-        zipWriter?.abort()
-        tarWriter?.abort()
-        sevenZipWriter?.abort()
-        lhaWriter?.abort()
-        appleArchiveWriter?.abort()
+        writer.abort()
         try? output.close()
     }
 
@@ -225,11 +223,7 @@ public final class ArchiveWriter {
         }
     }
 
-    var pendingInputBytes: UInt64 {
-        (zipWriter?.pendingInputBytes ?? 0) + (tarWriter?.pendingInputBytes ?? 0)
-            + (sevenZipWriter?.pendingInputBytes ?? 0) + (lhaWriter?.pendingInputBytes ?? 0)
-            + (appleArchiveWriter?.pendingInputBytes ?? 0)
-    }
+    var pendingInputBytes: UInt64 { writer.pendingInputBytes }
 
     /// 受取済みの入力を出力し、追加を閉じる。終端は finish() が書く。
     /// total は呼出し時の待ちの入力 byte で、maximumPendingInputBytes(for:) 以下。
@@ -239,21 +233,27 @@ public final class ArchiveWriter {
             additionsClosed = true
             let meter = progress.map { CommitProgressMeter(total: pendingInputBytes, progress: $0) }
             try meter?.start()
-            try finishAdditions(meter: meter)
+            // 開始の通知の中で取り消された・失敗した writer は、待ちの入力を出力しない。
+            guard state == .writing else { throw WriterError.invalidState }
+            try Task.checkCancellation()
+            try drainAdditions(meter: meter)
+            // 最後の通知の時点で、溜めた出力も書き終えている。
+            try writer.flushOutput()
             try meter?.finish()
         }
     }
 
+    /// updater が commit の進捗と同じ meter で待ちの入力を出力する。失敗すれば公開の入口と同じく失敗状態になる。
     func finishAdditions(meter: CommitProgressMeter?) throws {
         try perform {
             additionsClosed = true
-            let advance = meter.map { meter in { (count: UInt64) in try meter.advance(count) } }
-            try zipWriter?.finishAdditions(didEmit: advance)
-            try tarWriter?.finishAdditions(didEmit: advance)
-            try sevenZipWriter?.finishAdditions(didEmit: advance)
-            try lhaWriter?.finishAdditions(didEmit: advance)
-            try appleArchiveWriter?.finishAdditions(didEmit: advance)
+            try drainAdditions(meter: meter)
         }
+    }
+
+    // 失敗状態への遷移と出力の始末は、呼出側の perform が行う。
+    private func drainAdditions(meter: CommitProgressMeter?) throws {
+        try writer.finishAdditions(didEmit: meter.map { meter in { try meter.advance($0) } })
     }
 
     private func performAddition(_ body: () throws -> Void) throws {
@@ -288,18 +288,9 @@ public final class ArchiveWriter {
 
     /// 形式ごとの終端 record を書き、出力を閉じる。成功後の再呼出しは何もしない。
     public func finish() throws {
-        if let appleArchiveWriter { return try finishSubWriter { try appleArchiveWriter.finish() } }
-        if let lhaWriter { return try finishSubWriter { try lhaWriter.finish() } }
-        if let sevenZipWriter { return try finishSubWriter { try sevenZipWriter.finish() } }
-        if let tarWriter { return try finishSubWriter { try tarWriter.finish() } }
-        try finish(existingCount: 0, comment: Data()) { _ in }
-    }
-
-    // tar / 7z / LHA / Apple Archive の終端は各 writer が書く。成功後の再呼出しは何もしない。
-    private func finishSubWriter(_ finish: () throws -> Void) throws {
         if state == .finished { return }
         try perform {
-            try finish()
+            try writer.finish()
             state = .finished
         }
     }
@@ -347,9 +338,11 @@ public final class ArchiveWriter {
     func endAppendedMembers() throws -> UInt64 {
         var end: UInt64 = 0
         try perform {
-            if let tarWriter { end = try tarWriter.endMembers() }
-            else if let lhaWriter { end = try lhaWriter.endMembers() }
-            else { throw WriterError.invalidState }
+            switch writer {
+            case let tarWriter as TarWriter: end = try tarWriter.endMembers()
+            case let lhaWriter as LHAWriter: end = try lhaWriter.endMembers()
+            default: throw WriterError.invalidState
+            }
             state = .finished
         }
         return end
@@ -357,7 +350,7 @@ public final class ArchiveWriter {
 
     // tarAppend(recordsMemberLayout: true) と lhaAppend が記録した追加 member。endAppendedMembers の後に読む。
     var appendedTarMemberLayouts: [(groupStart: UInt64, dataStart: UInt64, end: UInt64)] { tarWriter?.memberLayouts ?? [] }
-    var appendedLHAMemberRecords: [LHAWriter.MemberRecord] { lhaWriter?.memberRecords ?? [] }
+    var appendedLHAMemberRecords: [LHAWriter.MemberRecord] { (writer as? LHAWriter)?.memberRecords ?? [] }
 
     func endSevenZipEntries() throws -> [SevenZipWriter.AppendedEntry] {
         var records: [SevenZipWriter.AppendedEntry] = []
@@ -389,14 +382,11 @@ public final class ArchiveWriter {
         do {
             try Task.checkCancellation()
             try autoreleasepool { try body() }
+            // tar は項目をまたいで溜めるので、ここで書くのは ZIP だけ。
             try zipWriter?.flushOutput()
         } catch {
             state = .failed
-            zipWriter?.abort()
-            tarWriter?.abort()
-            sevenZipWriter?.abort()
-            lhaWriter?.abort()
-            appleArchiveWriter?.abort()
+            writer.abort()
             try? output.close()
             throw error
         }
@@ -598,18 +588,19 @@ public final class ArchiveWriter {
                              owners: owners, hardLink: hardLink, read: read)
     }
 
-    // format に対応する writer は一つだけ。予約済みの名前を渡し、成功した名前を appendedPaths に記録する。
+    // 形式ごとに受け取る情報が違う。予約済みの名前を渡し、成功した名前を appendedPaths に記録する。
     private func addReservedEntry(name: String, mode: UInt16, size: UInt64, date: Date, atime: Date?,
                                   owners: (UInt32, UInt32)?, hardLink: String?, read: (Int) throws -> Data) throws {
-        if let tarWriter {
+        switch writer {
+        case let tarWriter as TarWriter:
             try tarWriter.add(name: name, mode: mode, size: size, date: date, owners: owners, hardLink: hardLink, read: read)
-        } else if let appleArchiveWriter {
+        case let appleArchiveWriter as AppleArchiveWriter:
             try appleArchiveWriter.add(name: name, mode: mode, size: size, date: date, owners: owners, read: read)
-        } else if let sevenZipWriter {
+        case let sevenZipWriter as SevenZipWriter:
             try sevenZipWriter.add(name: name, mode: mode, size: size, date: date, read: read)
-        } else if let lhaWriter {
+        case let lhaWriter as LHAWriter:
             try lhaWriter.add(name: name, mode: mode, size: size, date: date, read: read)
-        } else {
+        default:
             try requireZipWriter().add(name: name, mode: mode, size: size, date: date, atime: atime, owners: owners, read: read)
         }
         appendedPaths.append((name, mode.isDirectoryMode))
@@ -792,10 +783,9 @@ extension ArchiveWriter {
                 try receiveStream(entry, job)
                 return
             }
-            if options.sevenZipMethod == .copy || (options.sevenZipSolid == .off && entry.size <= 64 << 10) {
+            if SevenZipWriter.prefetchesBatchEntry(size: entry.size, options: options) {
                 try prefetch!.submit(job, tag: entry, weight: entry.inputBytes, emit: receive)
             } else {
-                // 大きい LZMA2 入力は追加の reader と encoder の競合を避ける。
                 try prefetch!.drain(emit: receive)
                 try receive(entry, job.map { try $0.run { _ in throw WriterError.invalidState } })
             }
@@ -866,8 +856,7 @@ extension ArchiveWriter {
                 }
                 // 通知の時点と add の戻りでは実際の出力が揃っている。
                 if events != nil || entry.index == additions.count - 1 {
-                    try zipWriter?.flushOutput()
-                    try tarWriter?.flushOutput()
+                    try writer.flushOutput()
                 }
                 pendingBatch.removeFirst()
                 do { try meter?.advance(entry.hardLink == nil ? entry.inputBytes : 0) }
@@ -990,8 +979,7 @@ extension ArchiveWriter {
                                         }
                                         // ZIP の遅延 block の失敗も、この fallback 項目へ帰属させる。
                                         try zipWriter?.drain(emit: emit)
-                                        try zipWriter?.flushOutput()
-                                        try tarWriter?.flushOutput()
+                                        try writer.flushOutput()
                                     } catch {
                                         if !(error is CancellationError || error is AdditionEventFailure || error is ArchiveAdditionError) {
                                             try sevenZipWriter?.drainPending()
