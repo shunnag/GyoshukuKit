@@ -61,12 +61,11 @@ enum LH5Encoder {
             throw WriterError.invalidState
         }
         guard initialOffset < input.count else { return }
+        let workspace = Workspace.current(windowSize: windowSize)
+        defer { withExtendedLifetime(workspace) {} }
         try input.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let bytes = raw.bindMemory(to: UInt8.self)
-            let heads = UnsafeMutablePointer<Chain>.allocate(capacity: 65_536)
-            let previous = UnsafeMutablePointer<Chain>.allocate(capacity: windowSize)
-            heads.initialize(repeating: .zero, count: 65_536)
-            defer { heads.deallocate(); previous.deallocate() }
+            let heads = workspace.emptyHeads(), previous = workspace.previous
             var commands: [Command] = []
             commands.reserveCapacity(blockCommands)
             var offset = initialOffset
@@ -133,6 +132,65 @@ enum LH5Encoder {
             }
             if !commands.isEmpty { try writeBlock(commands, configuration: configuration, to: &bits) }
             try Task.checkCancellation()
+            workspace.clearHeads(after: bytes)
+        }
+    }
+
+    /// 一致探索の表。thread ごとに一組を保ち、入力のたびの確保と 1 MiB の消去を省く。
+    /// `previous` は今の入力が登録した位置からだけ辿るので、前の入力の値を消さずに使える。
+    private final class Workspace {
+        private static let bucketCount = 65_536
+        // 表全体の消去より、登録した位置の hash を求め直して消す方が安いと見なす入力の上限。
+        private static let selectiveClearLimit = 16_384
+
+        // pthread key は初期化後に変わらず、値は各 thread の destructor が解放する。
+        nonisolated(unsafe) private static var key: pthread_key_t = {
+            var key = pthread_key_t()
+            precondition(pthread_key_create(&key, { value in
+                Unmanaged<Workspace>.fromOpaque(value).release()
+            }) == 0)
+            return key
+        }()
+
+        let previous: UnsafeMutablePointer<Chain>
+        private let heads: UnsafeMutablePointer<Chain>
+        private let windowSize: Int
+        // 全 bucket が空と確かめた時だけ true。throw で終わった入力や大きい入力の後は false のまま残る。
+        private var headsAreEmpty = false
+
+        private init(windowSize: Int) {
+            self.windowSize = windowSize
+            heads = .allocate(capacity: Self.bucketCount)
+            previous = .allocate(capacity: windowSize)
+        }
+
+        deinit { heads.deallocate(); previous.deallocate() }
+
+        static func current(windowSize: Int) -> Workspace {
+            let cached = pthread_getspecific(key).map { Unmanaged<Workspace>.fromOpaque($0).takeUnretainedValue() }
+            if let cached, cached.windowSize == windowSize { return cached }
+            let workspace = Workspace(windowSize: windowSize)
+            let retained = Unmanaged.passRetained(workspace)
+            guard pthread_setspecific(key, retained.toOpaque()) == 0 else {
+                // thread に預けられなければ、この入力だけで使って解放する。
+                retained.release()
+                return workspace
+            }
+            if let cached { Unmanaged.passUnretained(cached).release() }
+            return workspace
+        }
+
+        func emptyHeads() -> UnsafeMutablePointer<Chain> {
+            if !headsAreEmpty { memset(heads, 0, Self.bucketCount * MemoryLayout<Chain>.stride) }
+            headsAreEmpty = false
+            return heads
+        }
+
+        /// 最後まで登録した入力にだけ呼ぶ。履歴の prefix を含む全位置の bucket を空へ戻す。
+        func clearHeads(after bytes: UnsafeBufferPointer<UInt8>) {
+            guard bytes.count <= Self.selectiveClearLimit else { return }
+            for index in 0..<max(0, bytes.count - 2) { heads[LH5Encoder.hash(bytes, index)] = .zero }
+            headsAreEmpty = true
         }
     }
 
