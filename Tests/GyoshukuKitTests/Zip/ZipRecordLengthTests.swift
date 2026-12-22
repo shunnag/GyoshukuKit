@@ -131,6 +131,30 @@ final class ZipRecordLengthTests: XCTestCase {
         }
     }
 
+    // 計算した長さは直列化と並ぶ二つ目の定義なので、writer が作り得る形の全てで byte 数と照合する。
+    // data descriptor と comment は ZipRecords.Entry では表せず、writer も書かない。それらを持つ旧 entry は上の試験が扱う。
+    func testComputedLengthsMatchSerialisedHeaders() {
+        let longest = String(repeating: "あ", count: 21_845)
+        XCTAssertEqual(longest.utf8.count, Int(UInt16.max))
+        for shape in Self.shapes(names: ["", "x", "folder/", "名前.txt", longest]) where shape.name.count < 100 || shape.method == .stored {
+            for size in Self.boundarySizes {
+                for compressed in Self.boundarySizes {
+                    for offset in Self.boundaryOffsets {
+                        var entry = shape
+                        entry.size = size
+                        entry.compressedSize = compressed
+                        entry.offset = offset
+                        guard entry.localHeaderLength == entry.local().count, entry.centralLength == entry.central().count else {
+                            return XCTFail("\(entry.method) \(String(describing: entry.encryption)) name=\(entry.name.count) reserved=\(entry.reservedZIP64) "
+                                + "size=\(size) compressed=\(compressed) offset=\(offset): local \(entry.localHeaderLength)/\(entry.local().count), "
+                                + "central \(entry.centralLength)/\(entry.central().count)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: extra field の走査
 
     private struct CentralRecord {

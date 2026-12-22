@@ -414,7 +414,7 @@ public final class ArchiveUpdater: ArchiveEditing {
                                   progress: ((CommitProgress) throws -> Void)?) throws {
         lastCommitStrategy = .appendOnly
         var size = layout.centralSize
-        for entry in appended.entries { size = try checkedAdd(size, UInt64(entry.central().count)) }
+        for entry in appended.entries { size = try checkedAdd(size, UInt64(entry.centralLength)) }
         let end = try ZipRecords.end(count: checkedAdd(layout.count, UInt64(appended.entries.count)),
             centralSize: size, centralOffset: appended.end, comment: layout.comment)
         let total = try checkedAdd(size, UInt64(end.count))

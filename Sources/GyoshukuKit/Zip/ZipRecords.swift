@@ -139,6 +139,21 @@ enum ZipRecords {
             return result
         }
 
+        // 長さだけが要る呼出し側のために、直列化せずに名前と extras(local:) の field から数える。
+        // extras / local / central の構成を変えるときはここも合わせる（ZipRecordLengthTests が両者の一致を確かめる）。
+        var localHeaderLength: Int {
+            FixedLength.local + name.count + (needsSize64 || reservedZIP64 ? 4 + 16 : 0) + commonExtraLength(timestamp: 9)
+        }
+
+        var centralLength: Int {
+            let zip64 = (size >= limit ? 8 : 0) + (compressedSize >= limit ? 8 : 0) + (offset >= limit ? 8 : 0)
+            return FixedLength.central + name.count + (zip64 > 0 ? 4 + zip64 : 0) + commonExtraLength(timestamp: 5)
+        }
+
+        private func commonExtraLength(timestamp: Int) -> Int {
+            4 + timestamp + (owners != nil ? 4 + 11 : 0) + (aesVersion != nil ? 4 + 7 : 0)
+        }
+
         func local() -> Data {
             let extra = extras(local: true)
             var result = Data()
