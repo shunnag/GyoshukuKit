@@ -193,6 +193,38 @@ final class ZipCryptoPrimitivesTests: XCTestCase {
         }
     }
 
+    // MARK: AES-CTR
+
+    /// 境界の長さを、一度に・細かく分けて・短い呼出しの後に続けて暗号化し、参照の暗号文・認証 tag と比べる。
+    func testInPlaceAESMatchesReferenceAndDataAPIAcrossCalls() throws {
+        let salt = Data(0..<16), material = TestCorpus.random(66)
+        let sizes = [0, 1, 15, 16, 17, IOChunk.size - 1, IOChunk.size, IOChunk.size + 1]
+        // 最後の列は一つの instance で続けて呼び、作業領域の伸長・再利用と counter の継続を確かめる。
+        for calls in sizes.map({ [$0] }) + [[5, 11, 16, 1, 40_000, 7]] + [sizes + sizes.reversed()] {
+            let reference = ZipAESEncryptorTests.OriginalCTR(material: material)
+            let copying = try ZipAESEncryptor(material: material, salt: salt)
+            let inPlace = try ZipAESEncryptor(material: material, salt: salt)
+            for (call, size) in calls.enumerated() {
+                let context = "calls=\(calls), call=\(call)"
+                let input = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 29 &+ call) })
+                let expected = try reference.encrypt(input)
+                XCTAssertEqual(try copying.encrypt(input), expected, context)
+                // 前後 1 byte を番兵にし、整列していない開始位置でも範囲の外を書かないことを確かめる。
+                var bytes = [0xEE] + [UInt8](input) + [0xEE]
+                try bytes.withUnsafeMutableBytes { try inPlace.encrypt(inPlace: UnsafeMutableRawBufferPointer(rebasing: $0[1..<(size + 1)])) }
+                XCTAssertEqual(Data(bytes[1..<(size + 1)]), expected, context)
+                XCTAssertEqual([bytes[0], bytes[size + 1]], [0xEE, 0xEE], context)
+            }
+            let tag = reference.finish()
+            XCTAssertEqual(try copying.finish(), tag, "calls=\(calls)")
+            XCTAssertEqual(try inPlace.finish(), tag, "calls=\(calls)")
+            var byte: UInt8 = 0
+            try withUnsafeMutableBytes(of: &byte) { buffer in
+                XCTAssertThrowsError(try inPlace.encrypt(inPlace: buffer)) { XCTAssertEqual($0 as? WriterError, .invalidState) }
+            }
+        }
+    }
+
     // MARK: 書庫全体の byte
 
     /// 鍵導出・AES-CTR・ZipCrypto・暗号ヘッダーを変える前（2415abe、Swift 6.4）の出力で固定した SHA-256。

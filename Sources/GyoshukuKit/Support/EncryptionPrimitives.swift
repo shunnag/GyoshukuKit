@@ -45,22 +45,17 @@ enum EncryptionPrimitives {
     }
 
     // ECB は WinZip の little-endian CTR counter block の暗号化にだけ使う。
-    static func ecb(_ blocks: Data, key: Data) throws -> Data {
-        var result = Data(count: blocks.count)
+    // output は blocks と同じ長さで、重ならない領域。
+    static func ecb(_ blocks: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer, key: Data) throws {
         var moved: Int = 0 // SDK の size_t * は Swift では UnsafeMutablePointer<Int>。
         let status: CCCryptorStatus = key.withUnsafeBytes { keyBytes in
-            blocks.withUnsafeBytes { input in
-                result.withUnsafeMutableBytes { output in
-                    CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
-                            keyBytes.baseAddress, Int(key.count), nil, input.baseAddress, Int(blocks.count),
-                            output.baseAddress, Int(output.count), &moved)
-                }
-            }
+            CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
+                    keyBytes.baseAddress, Int(key.count), nil, blocks.baseAddress, Int(blocks.count),
+                    output.baseAddress, Int(output.count), &moved)
         }
         guard status == CCCryptorStatus(kCCSuccess), moved == Int(blocks.count) else {
             throw WriterError.io(operation: "AES ECB",
                                  code: status == CCCryptorStatus(kCCSuccess) ? Int32(kCCParamError) : status)
         }
-        return result
     }
 }

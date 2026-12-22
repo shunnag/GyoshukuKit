@@ -38,6 +38,9 @@ final class ZipAESEncryptor {
     private var counterHigh: UInt64 = 0
     private var pending = [UInt8](repeating: 0, count: 16)
     private var pendingOffset = 16
+    // counter block と鍵 stream の作業領域。必要になった長さまで伸ばし（最大 IOChunk.size）、呼出しをまたいで使い回す。
+    private var counters: [UInt8] = []
+    private var keystream: [UInt8] = []
     private var finished = false
 
     init(material: Data, salt: Data) throws {
@@ -53,53 +56,65 @@ final class ZipAESEncryptor {
         guard !finished else { throw WriterError.invalidState }
         guard !input.isEmpty else { return Data() }
         var result = input
+        try result.withUnsafeMutableBytes { try encrypt(inPlace: $0) }
+        return result
+    }
+
+    /// buffer をその場で暗号化する。throw した後は、buffer の内容もこの instance も使わない。
+    func encrypt(inPlace buffer: UnsafeMutableRawBufferPointer) throws {
+        guard !finished else { throw WriterError.invalidState }
+        guard !buffer.isEmpty else { return }
         var offset = 0
         if pendingOffset < 16 {
-            let count = min(input.count, 16 - pendingOffset)
-            result.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
-                pending.withUnsafeBytes { bytes in
-                    Self.xor(output, offset: 0, bytes, start: pendingOffset, count: count)
-                }
-            }
+            let count = min(buffer.count, 16 - pendingOffset)
+            pending.withUnsafeBytes { Self.xor(buffer, offset: 0, $0, start: pendingOffset, count: count) }
             pendingOffset += count
             offset = count
         }
-        while offset < input.count {
+        while offset < buffer.count {
             try Task.checkCancellation()
-            let count = min(IOChunk.size, input.count - offset)
-            let blocks = (count + 15) / 16
-            var counters = Data(count: blocks * 16)
-            try counters.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
-                for block in 0..<blocks {
-                    // WinZip は 128 bit little-endian、最初の counter は 1。
-                    counterLow &+= 1
-                    if counterLow == 0 {
-                        counterHigh &+= 1
-                        if counterHigh == 0 { throw WriterError.sizeOverflow }
-                    }
-                    bytes.storeBytes(of: counterLow.littleEndian, toByteOffset: block * 16, as: UInt64.self)
-                    bytes.storeBytes(of: counterHigh.littleEndian, toByteOffset: block * 16 + 8, as: UInt64.self)
-                }
-            }
-            let stream = try EncryptionPrimitives.ecb(counters, key: key)
-            result.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
-                stream.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-                    Self.xor(output, offset: offset, bytes, start: 0, count: count)
-                }
-            }
-            pendingOffset = count % 16
-            if pendingOffset == 0 { pendingOffset = 16 }
-            else {
-                pending.withUnsafeMutableBytes { destination in
-                    stream.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-                        destination.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[(bytes.count - 16)...]))
+            let count = min(IOChunk.size, buffer.count - offset)
+            let length = (count + 15) / 16 * 16
+            try makeKeystream(length)
+            keystream.withUnsafeBytes { stream in
+                Self.xor(buffer, offset: offset, stream, start: 0, count: count)
+                pendingOffset = count % 16
+                if pendingOffset == 0 { pendingOffset = 16 }
+                else {
+                    pending.withUnsafeMutableBytes {
+                        $0.copyMemory(from: UnsafeRawBufferPointer(rebasing: stream[(length - 16)..<length]))
                     }
                 }
             }
             offset += count
         }
-        result.withUnsafeBytes { CCHmacUpdate(&hmac, $0.baseAddress, Int($0.count)) }
-        return result
+        CCHmacUpdate(&hmac, buffer.baseAddress, Int(buffer.count))
+    }
+
+    /// 続きの counter から length byte（16 の倍数、IOChunk.size 以下）の鍵 stream を keystream の先頭に作る。
+    private func makeKeystream(_ length: Int) throws {
+        if keystream.count < length {
+            // 短い呼出しが続く stream で少しずつ確保し直さないよう、倍に伸ばす。
+            let capacity = min(IOChunk.size, max(length, keystream.count * 2))
+            counters = [UInt8](repeating: 0, count: capacity)
+            keystream = [UInt8](repeating: 0, count: capacity)
+        }
+        try counters.withUnsafeMutableBytes { bytes in
+            for offset in stride(from: 0, to: length, by: 16) {
+                // WinZip は 128 bit little-endian、最初の counter は 1。
+                counterLow &+= 1
+                if counterLow == 0 {
+                    counterHigh &+= 1
+                    if counterHigh == 0 { throw WriterError.sizeOverflow }
+                }
+                bytes.storeBytes(of: counterLow.littleEndian, toByteOffset: offset, as: UInt64.self)
+                bytes.storeBytes(of: counterHigh.littleEndian, toByteOffset: offset + 8, as: UInt64.self)
+            }
+            try keystream.withUnsafeMutableBytes {
+                try EncryptionPrimitives.ecb(UnsafeRawBufferPointer(rebasing: bytes[..<length]),
+                                             into: UnsafeMutableRawBufferPointer(rebasing: $0[..<length]), key: key)
+            }
+        }
     }
 
     private static func xor(_ output: UnsafeMutableRawBufferPointer, offset: Int,
