@@ -198,6 +198,25 @@ final class TarWriterBufferTests: XCTestCase {
         }
     }
 
+    func testAppendCoalescesSmallMembers() throws {
+        let root = try TestSupport.directory("tar-append-coalesced")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try BatchAdditionTestSupport.small(root, count: 600, size: 1_024), total = items.count * 1_536
+        // 一括追加は 256 KiB ごと、項目ごとに通知する一括追加と項目別の追加は一項目に一度だけ書く。
+        for (mode, limit) in [(total + IOChunk.size - 1) / IOChunk.size + 1, items.count, items.count].enumerated() {
+            let accounting = try Accounting(root.appendingPathComponent("\(mode).tar")), writes = IOEvents()
+            let writer = try accounting.writer()
+            try ZipCopyEngine.$writeObserver.withValue(writes.write) {
+                if mode == 2 { try BatchAdditionTestSupport.singles(writer, items) }
+                else { try writer.add(items, events: mode == 0 ? nil : { _ in }) }
+                XCTAssertEqual(try writer.endAppendedMembers(), UInt64(Accounting.start + total))
+            }
+            XCTAssertEqual(writes.bytes, UInt64(total))
+            XCTAssertEqual(writes.events.count, accounting.calls)
+            XCTAssertLessThanOrEqual(accounting.calls, limit, "mode \(mode)")
+        }
+    }
+
     // 項目別の追加は戻る前に書き終え、書込の失敗もその呼出しで返す。
     func testPerItemAppendIsWrittenBeforeReturning() throws {
         let root = try TestSupport.directory("tar-append-per-item")
@@ -215,6 +234,23 @@ final class TarWriterBufferTests: XCTestCase {
                 XCTAssertEqual($0 as? WriterError, Self.spaceFailure)
             }
         }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
+    }
+
+    // 溜めた分の計上に失敗したら、前の書き出しまでで止め、まだ書いていない最初の項目へ帰属させる。
+    func testAppendSpaceFailureStopsAtPreviousFlush() throws {
+        let root = try TestSupport.directory("tar-append-flush-space")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try BatchAdditionTestSupport.small(root, count: 400, size: 1_024)
+        let accounting = try Accounting(root.appendingPathComponent("out.tar"), limit: 300_000), writes = IOEvents()
+        let writer = try accounting.writer()
+        XCTAssertThrowsError(try ZipCopyEngine.$writeObserver.withValue(writes.write) { try writer.add(items, events: nil) }) {
+            let failure = $0 as? ArchiveAdditionError
+            XCTAssertEqual(failure?.index, accounting.accepted / 1_536)
+            XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure)
+        }
+        XCTAssertEqual(accounting.calls, 1)
+        XCTAssertEqual(writes.ranges, [UInt64(Accounting.start)..<UInt64(Accounting.start + accounting.accepted)])
         XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
     }
 }
