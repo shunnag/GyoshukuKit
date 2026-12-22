@@ -48,6 +48,24 @@ final class ArchiveRewriterScratchTests: XCTestCase {
         return try ArchiveRewriter.open(url: source, output: output, format: format)
     }
 
+    /// 同じ entry を通常ファイルとして writer へ直接書いた書庫の byte。bodies は open 時の index 順。
+    private func direct(_ entries: [ArchiveEntry], bodies: [Data], format: GyoshukuKit.ArchiveFormat, options: WriterOptions,
+                        in root: URL) throws -> Data {
+        let url = root.appendingPathComponent("direct." + format.testFileExtension)
+        let writer = try ArchiveWriter.create(url: url, format: format, options: options)
+        for entry in entries {
+            var rest = bodies[entry.index][...]
+            try writer.addEntry(path: entry.name, mode: ArchiveRepresentability.mode(for: entry), size: UInt64(rest.count),
+                                date: TestSupport.date, atime: nil, owners: format.isTar ? (0, 0) : nil) { count in
+                let bytes = rest.prefix(min(count, IOChunk.size))
+                rest = rest.dropFirst(bytes.count)
+                return Data(bytes)
+            }
+        }
+        try writer.finish()
+        return try Data(contentsOf: url)
+    }
+
     /// rewriter の作業ディレクトリの中身。まだ無ければ nil。
     private static func workContents(in root: URL) throws -> [String]? {
         try workDirectory(in: root).map { try FileManager.default.contentsOfDirectory(atPath: $0.path) }
@@ -98,19 +116,7 @@ final class ArchiveRewriterScratchTests: XCTestCase {
                     XCTAssertTrue(try reader.read(entry) == bodies[original.index], "\(label) \(entry.name)")
                 }
 
-                let direct = root.appendingPathComponent("direct." + format.testFileExtension)
-                let writer = try ArchiveWriter.create(url: direct, format: format, options: options)
-                for entry in survivors {
-                    var rest = bodies[entry.index][...]
-                    try writer.addEntry(path: entry.name, mode: ArchiveRepresentability.mode(for: entry), size: UInt64(rest.count),
-                                        date: TestSupport.date, atime: nil, owners: format.isTar ? (0, 0) : nil) { count in
-                        let bytes = rest.prefix(min(count, IOChunk.size))
-                        rest = rest.dropFirst(bytes.count)
-                        return Data(bytes)
-                    }
-                }
-                try writer.finish()
-                XCTAssertTrue(try Data(contentsOf: output) == Data(contentsOf: direct), label)
+                XCTAssertTrue(try Data(contentsOf: output) == direct(survivors, bodies: bodies, format: format, options: options, in: root), label)
             }
         }
     }
@@ -241,6 +247,65 @@ final class ArchiveRewriterScratchTests: XCTestCase {
             let reader = try ArchiveReader.open(url: inPlace ? source : output)
             XCTAssertEqual(try reader.entries.map { try reader.read($0).count }, [size, small.count, size, size])
         }
+    }
+
+    /// 参照先の合計がファイルの上限を超える前に次のファイルへ移る。移った後も、前のファイルの参照先を読める。
+    func testHardLinkTargetBuffersRollOverBeforeTheFileSizeLimit() throws {
+        XCTAssertEqual(ArchiveRewriter.bufferFileLimit, 4_294_967_295)
+        let random = TestCorpus.random(2_500_003)
+        let a = Data(random.prefix(700_001)), b = Data(random.dropFirst(700_001).prefix(299_999)), c = Data([7])
+        let big = random, d = Data(random.suffix(300_007)), e = Data(random.suffix(500_000).prefix(400_001))
+        // e は d と同じファイルへ退避する。その前に、閉じていてはならない前のファイルを読む。
+        let members = [file("a", a), link("a1", to: "a"), file("b", b), link("a2", to: "a"), file("empty", Data()), file("c", c),
+                       link("b1", to: "b"), link("c1", to: "c"), file("big", big), link("a3", to: "a"), file("d", d),
+                       link("big1", to: "big"), link("b2", to: "b"), link("d1", to: "d"), link("c2", to: "c"), file("e", e),
+                       link("d2", to: "d"), link("a4", to: "a"), link("e1", to: "e"), link("empty1", to: "empty"), link("big2", to: "big")]
+        let bodies = [a, a, b, a, Data(), c, b, c, big, a, d, big, b, d, c, e, d, a, e, Data(), big]
+        let targets = [0, 2, 4, 5, 8, 10, 15]
+        // a と b でちょうど 1,000,000 byte。上限が 1 byte 小さければ b から次のファイルへ移り、big はどちらでも単独で上限を超える。
+        for (limit, expected) in [(1_000_000, [1_000_000, 1, 2_500_003, 700_008]), (999_999, [700_001, 300_000, 2_500_003, 700_008])] {
+            let root = try directory("rollover-\(limit)")
+            let source = try archive(members, in: root)
+            let survivors = try ArchiveReader.open(url: source).entries.filter { !targets.contains($0.index) }
+            let output = root.appendingPathComponent("output.tar"), options = AdditionProgressTestSupport.options
+            let rewriter = try ArchiveRewriter.open(url: source, output: output, format: .tar, options: options)
+            try rewriter.remove(entriesAt: targets)
+            // tar の writer は scratch を作らないので、観測できるのは退避だけ。
+            let created = Mutex<[Scratch?]>([])
+            var sizes: [Int] = []
+            try ArchiveRewriter.$testingBufferFileLimit.withValue(UInt64(limit)) {
+                try ScratchFile.$testingCreated.withValue({ fd in created.withLock { $0.append(Scratch(fd)) } }) {
+                    try rewriter.commit { _, _ in
+                        XCTAssertEqual(try Self.workContents(in: root), [])
+                        let open = try created.withLock { $0 }.map { try XCTUnwrap($0?.current) }
+                        XCTAssertEqual(open.map(\.links), open.map { _ in 0 })
+                        sizes = open.map { Int($0.size) }
+                    }
+                }
+            }
+            XCTAssertEqual(sizes, expected)
+            XCTAssertEqual(created.withLock { $0 }.compactMap { $0?.current }, [])
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["source", "output.tar"])
+            XCTAssertTrue(try Data(contentsOf: output) == direct(survivors, bodies: bodies, format: .tar, options: options, in: root))
+        }
+    }
+
+    /// 一つずつならファイルの上限に収まる参照先は、合計が上限を超えても退避できる。出力は縮むので上限に触れない。
+    func testHardLinkTargetsMayExceedTheFileSizeLimitInTotal() throws {
+        let previous = signal(SIGXFSZ, SIG_IGN)
+        defer { signal(SIGXFSZ, previous) }
+        let root = try directory("total"), count = 3, body = Data(count: 700_001)
+        let source = try archive((0..<count).map { file("target-\($0)", body) }
+                                 + (0..<count).map { link("link-\($0)", to: "target-\($0)") }, in: root)
+        let output = root.appendingPathComponent("output.tar.gz")
+        let rewriter = try ArchiveRewriter.open(url: source, output: output, format: .tarGzip)
+        try rewriter.remove(entriesAt: Array(0..<count))
+        try ArchiveRewriter.$testingBufferFileLimit.withValue(UInt64(Self.mib)) {
+            try withLimit(RLIMIT_FSIZE, rlim_t(Self.mib)) { try rewriter.commit() }
+        }
+        let reader = try ArchiveReader.open(url: output)
+        XCTAssertEqual(reader.entries.map(\.name), (0..<count).map { "link-\($0)" })
+        for entry in reader.entries { XCTAssertTrue(try reader.read(entry) == body, entry.name) }
     }
 
     /// 退避を通らない書庫は scratch を作らない。

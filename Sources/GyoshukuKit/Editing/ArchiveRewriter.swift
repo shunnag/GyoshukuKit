@@ -48,6 +48,9 @@ public final class ArchiveRewriter: ArchiveEditing {
     private enum State { case adding, committing, committed, failed }
     private var state = State.adding
     private var additionsClosed = false
+    // 一つのファイルに続けて退避する参照先の合計の上限。FAT32 のファイルの上限に合わせる。
+    @TaskLocal static var testingBufferFileLimit: UInt64?
+    static var bufferFileLimit: UInt64 { testingBufferFileLimit ?? 0xFFFF_FFFF }
 
     public let sourceFormat: KaitoKit.ArchiveFormat
     public let hasEncryptedEntries: Bool
@@ -318,8 +321,9 @@ public final class ArchiveRewriter: ArchiveEditing {
                                 meter: CommitProgressMeter?, didCarry: ((Int, Int) throws -> Void)?) throws {
         var buffered: [Int: BufferedEntry] = [:]
         // 参照先の内容は一つのファイルに続けて置く。参照先ごとに持つと、最後の link まで参照先の数だけ fd を占める。
-        var targets: ScratchFile?
-        defer { targets?.close() }
+        // 合計がファイルの上限を超える前に次のファイルへ移る。前のファイルも後の link が読むので、最後まで閉じない。
+        var targets: [ScratchFile] = []
+        defer { targets.forEach { $0.close() } }
         var done = 0
         for entry in reader.entries.sorted(by: { $0.index < $1.index }) {
             guard ledger.survives(entry.index) || neededTargets.contains(entry.index) else { continue }
@@ -328,8 +332,11 @@ public final class ArchiveRewriter: ArchiveEditing {
                 do {
                     if entry.isEncrypted, reader.password == nil { throw KaitoError.passwordRequired }
                     if neededTargets.contains(entry.index) {
-                        let file = try targets ?? entryBuffer()
-                        targets = file
+                        let file: ScratchFile
+                        if let last = targets.last, hasRoom(for: entry, in: last) { file = last } else {
+                            file = try entryBuffer()
+                            targets.append(file)
+                        }
                         buffered[entry.index] = try buffer(entry, in: file, meter: meter)
                     }
                     if !ledger.survives(entry.index) { return }
@@ -461,6 +468,12 @@ public final class ArchiveRewriter: ArchiveEditing {
     private func entryBuffer() throws -> ScratchFile {
         do { return try ScratchFile(directory: workDirectory!, tag: "rewrite-entry", pathExtension: "spool") }
         catch let WriterError.io(_, code) { throw WriterError.io(operation: "create entry buffer", code: code) }
+    }
+
+    /// 空のファイルには上限より大きい参照先も置く。サイズの分からない参照先は、空でないファイルには置かない。
+    private func hasRoom(for entry: ArchiveEntry, in file: ScratchFile) -> Bool {
+        let limit = Self.bufferFileLimit
+        return file.length == 0 || (entry.uncompressedSize ?? .max) <= limit - min(limit, file.length)
     }
 
     private func buffer(_ entry: ArchiveEntry, in file: ScratchFile, meter: CommitProgressMeter? = nil) throws -> BufferedEntry {
