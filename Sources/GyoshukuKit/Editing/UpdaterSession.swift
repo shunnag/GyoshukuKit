@@ -94,3 +94,27 @@ final class UpdaterSession {
         return writer
     }
 }
+
+/// SegmentedArchiveOutput の結果をそのままの語で公開する CommitStrategy。tar と LHA が使う。
+protocol SegmentedUpdaterStrategy {
+    static var unchanged: Self { get }
+    static var inPlacePatch: Self { get }
+    static var appendOnly: Self { get }
+    static var splice: Self { get }
+    static var sequential: Self { get }
+    static var relocatedAppend: Self { get }
+}
+
+extension SegmentedUpdaterStrategy {
+    /// 共有 engine の戦略を updater の戦略に写す。engine には追加だけに見える commit でも、削除や header 変更を含めば splice。
+    init(_ shared: SegmentCommitStrategy, appendWasSplice: Bool) {
+        switch shared {
+        case .unchanged: self = .unchanged
+        case .inPlacePatch: self = .inPlacePatch
+        case .appendOnly: self = appendWasSplice ? .splice : .appendOnly
+        case .splice: self = .splice
+        case .sequential: self = .sequential
+        case .relocatedAppend: self = .relocatedAppend
+        }
+    }
+}

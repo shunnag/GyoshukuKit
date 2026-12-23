@@ -188,16 +188,4 @@ public final class LHAUpdater: ArchiveEditing {
     private func cleanup() { session.writer = nil; destination.discard() }
 }
 
-extension LHAUpdater.CommitStrategy {
-    /// 共有出力の結果を LHA の語に写す。appendOnly でも削除・改名があれば splice と数える。
-    init(_ shared: SegmentCommitStrategy, appendWasSplice: Bool) {
-        switch shared {
-        case .unchanged: self = .unchanged
-        case .inPlacePatch: self = .inPlacePatch
-        case .appendOnly: self = appendWasSplice ? .splice : .appendOnly
-        case .splice: self = .splice
-        case .sequential: self = .sequential
-        case .relocatedAppend: self = .relocatedAppend
-        }
-    }
-}
+extension LHAUpdater.CommitStrategy: SegmentedUpdaterStrategy {}

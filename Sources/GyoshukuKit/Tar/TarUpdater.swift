@@ -175,16 +175,4 @@ public final class TarUpdater: ArchiveEditing {
     private func cleanup() { session.writer = nil; appendPlan = nil; destination.discard() }
 }
 
-extension TarUpdater.CommitStrategy {
-    /// 共有 engine の戦略を tar の戦略に写す。engine には追加だけに見える commit でも、削除や header 変更を含めば splice。
-    init(_ shared: SegmentCommitStrategy, appendWasSplice: Bool) {
-        switch shared {
-        case .unchanged: self = .unchanged
-        case .inPlacePatch: self = .inPlacePatch
-        case .appendOnly: self = appendWasSplice ? .splice : .appendOnly
-        case .splice: self = .splice
-        case .sequential: self = .sequential
-        case .relocatedAppend: self = .relocatedAppend
-        }
-    }
-}
+extension TarUpdater.CommitStrategy: SegmentedUpdaterStrategy {}
