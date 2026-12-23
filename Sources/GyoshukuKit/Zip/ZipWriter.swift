@@ -380,8 +380,7 @@ final class ZipWriter {
         if entry.encryption == .zipCrypto {
             entry.compressedSize = try checkedAdd(scratch.length, 12)
             var encryptor = ZipCryptoEncryptor(password: options.password!)
-            var header = try EncryptionPrimitives.testingRandomBytes?(11) ?? EncryptionPrimitives.random(count: 11)
-            header.append(UInt8(truncatingIfNeeded: entry.crc >> 24))
+            let header = try ZipCryptoEncryptor.header(crc: entry.crc)
             try emit(entry.local())
             try emit(encryptor.encrypt(header))
             try scratch.forEachChunk { try emit(encryptor.encrypt($0)) }
@@ -599,8 +598,7 @@ final class ZipWriter {
         entry.crc = try compressEntry(name: name, size: entry.size, method: entry.method, read: read, emit: spool.write)
         entry.compressedSize = try checkedAdd(spool.size, 12)
         var encryptor = ZipCryptoEncryptor(password: password)
-        var header = try EncryptionPrimitives.testingRandomBytes?(11) ?? EncryptionPrimitives.random(count: 11)
-        header.append(UInt8(truncatingIfNeeded: entry.crc >> 24))
+        let header = try ZipCryptoEncryptor.header(crc: entry.crc)
         try write(entry.local())
         try write(encryptor.encrypt(header))
         try spool.copy(encryptor: &encryptor, emit: write)

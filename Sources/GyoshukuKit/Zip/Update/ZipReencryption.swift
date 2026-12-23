@@ -99,6 +99,8 @@ final class ZipConversion {
             switch raw.compressionMethod {
             case 9: methodVersion = 21
             case 12: methodVersion = 46
+            // 95（XZ）はここでは 63 だが、writer の ZipRecords.Entry.version と design.md は 20 を使う。
+            // どちらに揃えるかは未決なので、値は変えない。
             case 14, 19, 20, 93, 95, 97, 98: methodVersion = 63
             default: methodVersion = 20
             }
@@ -266,10 +268,7 @@ final class ZipReencryption {
                   emit: (ZipRebuild.PlannedRecord, Keys?) throws -> Void) throws {
         let pipeline = OrderedChunkPipeline<Job, Keys, (ZipRebuild.PlannedRecord, Job?)>(threads: options.resolvedCompressionThreads) { job in
             let input = try job.input.map { try ZipAESKeyMaterial.derive(passwordBytes: $0.password, salt: $0.salt, strength: $0.strength) }
-            let output = try job.output.map {
-                try ZipAESKeyMaterial(salt: $0.salt, strength: 3,
-                    bytes: EncryptionPrimitives.zipKeyMaterial(passwordBytes: $0.password, salt: $0.salt))
-            }
+            let output = try job.output.map { try ZipAESEncryptor.KeyInput(password: $0.password, salt: $0.salt).derive().material }
             return Keys(input: input, output: output)
         }
         defer { pipeline.abandon() }
@@ -338,9 +337,8 @@ final class ZipReencryption {
         var prefix = Data()
         if let aes { prefix = aes.prefix }
         else if traditional != nil {
-            prefix = try EncryptionPrimitives.testingRandomBytes?(11) ?? EncryptionPrimitives.random(count: 11)
-            guard prefix.count == 11 else { throw conversion.failure("暗号ヘッダーの長さが一致しません") }
-            prefix.append(UInt8(truncatingIfNeeded: conversion.crc >> 24))
+            prefix = try ZipCryptoEncryptor.header(crc: conversion.crc)
+            guard prefix.count == 12 else { throw conversion.failure("暗号ヘッダーの長さが一致しません") }
             prefix = traditional!.encrypt(prefix)
         }
         let small = conversion.storedLength <= UInt64(Self.chunk)
@@ -392,7 +390,7 @@ final class ZipReencryption {
 
     private func outputKey(_ conversion: ZipConversion) throws -> ZipAESKeyMaterial? {
         guard let slot = conversion.keySlot else { return nil }
-        return try ZipAESKeyMaterial(salt: outputSalts.subdata(in: (slot * 16)..<(slot * 16 + 16)), strength: 3,
+        return try ZipAESKeyMaterial(salt: outputSalts.subdata(in: (slot * 16)..<(slot * 16 + 16)), strength: ZipAESEncryptor.strength,
                                      bytes: outputKeys.subdata(in: (slot * 66)..<(slot * 66 + 66)))
     }
 

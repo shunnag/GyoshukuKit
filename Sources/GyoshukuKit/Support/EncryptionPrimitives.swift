@@ -17,28 +17,6 @@ enum EncryptionPrimitives {
         return bytes
     }
 
-    static func zipKeyMaterial(password: String, salt: Data) throws -> Data {
-        try zipKeyMaterial(passwordBytes: Data(password.utf8), salt: salt)
-    }
-
-    static func zipKeyMaterial(passwordBytes password: Data, salt: Data) throws -> Data {
-        var result = Data(count: 66)
-        let status: Int32 = password.withUnsafeBytes { passwordBytes in
-            salt.withUnsafeBytes { saltBytes in
-                result.withUnsafeMutableBytes { output in
-                    CCKeyDerivationPBKDF(
-                        CCPBKDFAlgorithm(kCCPBKDF2),
-                        passwordBytes.baseAddress?.assumingMemoryBound(to: CChar.self), Int(password.count),
-                        saltBytes.baseAddress?.assumingMemoryBound(to: UInt8.self), Int(salt.count),
-                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), UInt32(1_000),
-                        output.baseAddress?.assumingMemoryBound(to: UInt8.self), Int(66))
-                }
-            }
-        }
-        guard status == Int32(kCCSuccess) else { throw WriterError.io(operation: "derive ZIP key", code: status) }
-        return result
-    }
-
     static func sevenZipKey(password: String) throws -> Data {
         var passwordBytes = Data()
         for unit in password.utf16 { passwordBytes.le(unit) }
@@ -67,22 +45,17 @@ enum EncryptionPrimitives {
     }
 
     // ECB は WinZip の little-endian CTR counter block の暗号化にだけ使う。
-    static func ecb(_ blocks: Data, key: Data) throws -> Data {
-        var result = Data(count: blocks.count)
+    // output は blocks と同じ長さで、重ならない領域。
+    static func ecb(_ blocks: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer, key: Data) throws {
         var moved: Int = 0 // SDK の size_t * は Swift では UnsafeMutablePointer<Int>。
         let status: CCCryptorStatus = key.withUnsafeBytes { keyBytes in
-            blocks.withUnsafeBytes { input in
-                result.withUnsafeMutableBytes { output in
-                    CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
-                            keyBytes.baseAddress, Int(key.count), nil, input.baseAddress, Int(blocks.count),
-                            output.baseAddress, Int(output.count), &moved)
-                }
-            }
+            CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
+                    keyBytes.baseAddress, Int(key.count), nil, blocks.baseAddress, Int(blocks.count),
+                    output.baseAddress, Int(output.count), &moved)
         }
         guard status == CCCryptorStatus(kCCSuccess), moved == Int(blocks.count) else {
             throw WriterError.io(operation: "AES ECB",
                                  code: status == CCCryptorStatus(kCCSuccess) ? Int32(kCCParamError) : status)
         }
-        return result
     }
 }
