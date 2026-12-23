@@ -245,15 +245,23 @@ final class ZipReencryptionBoundaryTests: XCTestCase {
         let directory = try directory("counts")
         for count in [65_535, 65_536] {
             let source = directory.appendingPathComponent("source-\(count).zip")
-            let writer = try ArchiveWriter.create(url: source, options: .init(compressionMethod: .stored))
-            for index in 0..<count { try writer.add(data: Data(), as: "f-\(index)", modificationDate: TestSupport.date) }
-            try writer.finish()
+            try EncoderTestTiming.measure("test.zip64-reencrypt.create") {
+                let writer = try ArchiveWriter.create(url: source, options: .init(compressionMethod: .stored))
+                for index in 0..<count { try writer.add(data: Data(), as: "f-\(index)", modificationDate: TestSupport.date) }
+                try writer.finish()
+            }
             let output = directory.appendingPathComponent("out-\(count).zip")
-            try ReencryptionSupport.convert(source, to: output, current: nil, password: "new", encryption: .zipCrypto)
-            let reader = try ReencryptionSupport.reader(output, password: "new")
-            XCTAssertEqual(reader.entries.count, count)
-            for entry in reader.entries { XCTAssertEqual(try reader.read(entry), Data()); XCTAssertTrue(entry.isEncrypted) }
-            try EncryptionTestSupport.run(["t", "-pnew", output.path], archive: output, log: "7zz-\(count)")
+            _ = try EncoderTestTiming.measure("test.zip64-reencrypt.commit") {
+                try ReencryptionSupport.convert(source, to: output, current: nil, password: "new", encryption: .zipCrypto)
+            }
+            try EncoderTestTiming.measure("test.zip64-reencrypt.verify") {
+                let reader = try ReencryptionSupport.reader(output, password: "new")
+                XCTAssertEqual(reader.entries.count, count)
+                for entry in reader.entries { XCTAssertEqual(try reader.read(entry), Data()); XCTAssertTrue(entry.isEncrypted) }
+            }
+            _ = try EncoderTestTiming.measure("test.zip64-reencrypt.7zz-t") {
+                try EncryptionTestSupport.run(["t", "-pnew", output.path], archive: output, log: "7zz-\(count)")
+            }
         }
     }
 
