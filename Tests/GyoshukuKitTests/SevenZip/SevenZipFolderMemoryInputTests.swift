@@ -77,9 +77,12 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
 
     private static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
 
-    private static func assertReleased(_ descriptors: borrowing Mutex<[Int32]>, _ message: String = "",
+    /// spilled は、上限を超えて必ず scratch を作る入力。一つも作られず、後始末の確認が空振りすることを防ぐ。
+    private static func assertReleased(_ descriptors: borrowing Mutex<[Int32]>, _ message: String = "", spilled: Bool = false,
                                        file: StaticString = #filePath, line: UInt = #line) {
-        for fd in descriptors.withLock({ $0 }) { XCTAssertEqual(fcntl(fd, F_GETFD), -1, message, file: file, line: line) }
+        let created = descriptors.withLock { $0 }
+        if spilled { XCTAssertFalse(created.isEmpty, "scratch が作られていない: \(message)", file: file, line: line) }
+        for fd in created { XCTAssertEqual(fcntl(fd, F_GETFD), -1, message, file: file, line: line) }
     }
 
     func testFrozenBytesAroundOneFileFolderLimit() throws {
@@ -175,7 +178,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
                             writer.abandon()
                             XCTAssertEqual(writer.pendingInputBytes, 0, context)
                         }
-                        Self.assertReleased(descriptors, context)
+                        Self.assertReleased(descriptors, context, spilled: size > Self.solidLimit)
                     }
                 }
             }
@@ -211,7 +214,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
                 }
                 do { try await task.value; XCTFail("取消しが成功として返った: \(context)") }
                 catch { XCTAssertTrue(error is CancellationError, "\(context): \(error)") }
-                Self.assertReleased(descriptors, context)
+                Self.assertReleased(descriptors, context, spilled: size > Self.solidLimit)
                 XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [], context)
             }
         }
@@ -243,7 +246,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
                 task.cancel()
                 do { try await task.value; XCTFail("取消しが成功として返った: \(context)") }
                 catch { XCTAssertTrue(error is CancellationError, "\(context): \(error)") }
-                Self.assertReleased(descriptors, context)
+                Self.assertReleased(descriptors, context, spilled: size > Self.limit)
                 XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [], context)
             }
         }
