@@ -45,6 +45,8 @@ final class SegmentedArchiveOutput {
     private let file: OwnedOutputFile
     private var scratch: [ScratchFile] = []
     private var initialPrefix: [OutputSegment]?
+    // units(for:) と commit は同じ計画を続けて受け取る。その間だけ、直前の計画の判定を覚える。
+    private var lastRelocation: (prefix: [OutputSegment], appended: Range<UInt64>?, relocates: Bool)?
     private var committed = false
 
     init(snapshot: ArchiveSourceSnapshot, output: URL, pathExtension: String, sequential: Bool) {
@@ -83,6 +85,7 @@ final class SegmentedArchiveOutput {
             guard prefix.reduce(UInt64(0), { $0 + $1.length }) == offset else { throw WriterError.invalidState }
             if !isCloneMode { try execute(prefix, meter: nil) }
             initialPrefix = prefix
+            lastRelocation = nil
             let fd = dup(file.descriptor)
             guard fd >= 0 else { throw WriterError.io(operation: "dup output", code: errno) }
             let result = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -121,7 +124,24 @@ final class SegmentedArchiveOutput {
         }
     }
 
+    // samePrefix は literal を生成し直して比べるので、同じ計画の判定は一度だけ行う。
+    // 覚えている配列の格納領域は copy-on-write で書き換わらず、領域が同じ prefix は中身も同じ。
     private func relocated(_ plan: SegmentCommitPlan) -> Bool {
+        if let last = lastRelocation, last.appended == plan.appended, Self.sharesStorage(last.prefix, plan.prefix) {
+            return last.relocates
+        }
+        let relocates = needsRelocation(plan)
+        lastRelocation = (plan.prefix, plan.appended, relocates)
+        return relocates
+    }
+
+    private static func sharesStorage(_ left: [OutputSegment], _ right: [OutputSegment]) -> Bool {
+        left.withUnsafeBufferPointer { left in
+            right.withUnsafeBufferPointer { left.baseAddress == $0.baseAddress && left.count == $0.count }
+        }
+    }
+
+    private func needsRelocation(_ plan: SegmentCommitPlan) -> Bool {
         guard let appended = plan.appended else { return false }
         let end = plan.prefix.reduce(UInt64(0)) { $0 + $1.length }
         return end != appended.lowerBound || (!isCloneMode && !samePrefix(plan.prefix))
@@ -177,6 +197,7 @@ final class SegmentedArchiveOutput {
             try create()
             try file.checkOutput()
             let relocate = relocated(plan)
+            lastRelocation = nil
             let prefixEnd = plan.prefix.reduce(UInt64(0)) { $0 + $1.length }
             var spool: ScratchFile?
             if relocate, let appended = plan.appended {
@@ -247,6 +268,11 @@ final class SegmentedArchiveOutput {
     }
 
     private func verifySources(_ segments: [OutputSegment], meter: CommitProgressMeter) throws {
+        let capacity = 4 * 1024 * 1024
+        // 読取ごとに確保し直さず、呼出しの間は同じ二つの buffer へ読む。
+        let original = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        let written = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        defer { original.deallocate(); written.deallocate() }
         var outputOffset: UInt64 = 0
         for segment in segments {
             defer { outputOffset += segment.length }
@@ -254,11 +280,13 @@ final class SegmentedArchiveOutput {
             var cursor: UInt64 = 0
             while cursor < segment.length {
                 try Task.checkCancellation()
-                let count = Int(min(4 * 1024 * 1024, segment.length - cursor))
-                let original = try Self.read(snapshot.source.descriptor, at: range.lowerBound + cursor, count: count, counted: true)
-                let written = try Self.read(file.descriptor, at: outputOffset + cursor, count: count, counted: true)
+                let count = Int(min(UInt64(capacity), segment.length - cursor))
+                try Self.read(snapshot.source.descriptor, at: range.lowerBound + cursor, into: .init(rebasing: original[..<count]))
+                try Self.read(file.descriptor, at: outputOffset + cursor, into: .init(rebasing: written[..<count]))
                 try meter.advance(UInt64(count) * 2)
-                guard original == written else { throw UpdaterRouteError.outputVerificationFailed(reason: "V5 source bytes") }
+                guard memcmp(original.baseAddress!, written.baseAddress!, count) == 0 else {
+                    throw UpdaterRouteError.outputVerificationFailed(reason: "V5 source bytes")
+                }
                 cursor += UInt64(count)
             }
         }
@@ -268,6 +296,14 @@ final class SegmentedArchiveOutput {
         let data = try ZipAppendedRecordSelfCheck.read(fd, at: offset, count: count)
         if counted { verificationReadObserver?(offset, count) }
         return data
+    }
+
+    // V5 用。上の counted の読取と同じ失敗と観測で、確保済みの buffer へ読む。
+    private static func read(_ fd: Int32, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
+        try FileRead.preadExactly(fd, into: buffer, at: offset, operation: "pread appended") {
+            UpdaterError.invalidArchive("追加 record が途中で終わっています")
+        }
+        verificationReadObserver?(offset, buffer.count)
     }
 
     func discard() {

@@ -27,6 +27,8 @@ public final class TarUpdater: ArchiveEditing {
     private var writerPathsNeedRefresh = false
     private var writer: ArchiveWriter?
     private var appendStart: UInt64?
+    /// 追加を始めた時の計画と、それを作った予約。計画の他の入力は open の後に変わらない。
+    private var appendPlan: (plan: TarEditPlan, removed: Set<Int>, renamed: [Int: String])?
     private enum State { case adding, committing, committed, failed }
     private var state = State.adding
     private var additionsClosed = false
@@ -141,6 +143,7 @@ public final class TarUpdater: ArchiveEditing {
             writer = nil
             let appended = appendedEnd.map { appendStart!..<$0 }
             let plan = try makePlan(additionLength: appended?.byteLength ?? 0)
+            appendPlan = nil
             let prefix: [OutputSegment] = plan.isChanged ? plan.prefix : [.source(0..<snapshot.source.length)]
             let finalLength = plan.isChanged ? try checkedAdd(plan.membersEnd,
                 checkedAdd(appended?.byteLength ?? 0, UInt64(plan.terminal.count))) : snapshot.source.length
@@ -168,6 +171,10 @@ public final class TarUpdater: ArchiveEditing {
     }
 
     private func makePlan(additionLength: UInt64 = 0) throws -> TarEditPlan {
+        // 予約が追加を始めた時と等しければ、運ぶ範囲も変えた header 群も等しい。
+        if let appendPlan, appendPlan.removed == ledger.removed, appendPlan.renamed == ledger.renamed {
+            return try appendPlan.plan.adding(additionLength, layout: layout)
+        }
         do { return try TarEditPlan.make(layout: layout, source: snapshot.source, names: ledger.names, rawNames: rawNames,
                              hardLinkTargets: hardLinkTargets, dataTargets: dataTargets, removed: ledger.removed,
                              renamed: ledger.renamed, additionLength: additionLength) }
@@ -183,6 +190,7 @@ public final class TarUpdater: ArchiveEditing {
         let writer = try ArchiveWriter.tarAppend(output: handle, url: output, at: plan.membersEnd,
                                                  options: options, existingPaths: ledger.existingPaths)
         self.writer = writer; appendStart = plan.membersEnd; writerPathsNeedRefresh = false
+        appendPlan = (plan, ledger.removed, ledger.renamed)
         return writer
     }
 
@@ -194,7 +202,7 @@ public final class TarUpdater: ArchiveEditing {
         do { try Task.checkCancellation(); try body() }
         catch { state = .failed; cleanup(); throw error }
     }
-    private func cleanup() { writer = nil; destination.discard() }
+    private func cleanup() { writer = nil; appendPlan = nil; destination.discard() }
 }
 
 extension TarUpdater.CommitStrategy {

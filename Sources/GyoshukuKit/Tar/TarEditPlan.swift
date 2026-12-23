@@ -2,6 +2,8 @@ import Foundation
 internal import KaitoKit
 
 struct TarEditPlan {
+    /// 一つの計画が保持する header 群の合計 byte の上限。
+    @TaskLocal static var testingHeaderCacheLimit = 8 * 1024 * 1024
     struct ChangedUnit {
         let index: Int
         let outputOffset: UInt64
@@ -9,15 +11,21 @@ struct TarEditPlan {
         let name: Data?
         let link: Data?
         let materializedTarget: Int?
+        /// 計画で生成した header 群。commit の書込と、追加開始時の prefix との比較が使い回す。
+        /// 合計が上限に収まらない member は nil で、要るたびに原本から生成する。
+        /// TarSelfCheck の V1 はこれを使わず、独立に再生成して照合する。
+        let header: Data?
     }
     struct Boundary { let source: UInt64; let output: UInt64 }
     let prefix: [OutputSegment]
     let membersEnd: UInt64
     let unitOffsets: [UInt64?]
     let changed: [ChangedUnit]
-    let boundaries: [Boundary]
-    let terminal: Data
-    let isChanged: Bool
+    private(set) var boundaries: [Boundary]
+    private(set) var terminal: Data
+    private(set) var isChanged: Bool
+    /// 末尾追加を除いた変更（削除か header の変更）があるか。
+    private let hasEdits: Bool
 
     static func make(layout: TarLayout, source: any ByteSource, names: [String], rawNames: [Data],
                      hardLinkTargets: [Int: Int], dataTargets: [Int: Int], removed: Set<Int>,
@@ -27,6 +35,8 @@ struct TarEditPlan {
         var changed: [ChangedUnit] = []
         var position: UInt64 = 0
         var holders: [Int: Int] = [:]
+        let cacheLimit = testingHeaderCacheLimit
+        var cachedBytes = 0
         for target in dataTargets.values where !removed.contains(target) { holders[target] = target }
         func finalBytes(_ index: Int) -> Data {
             if let name = renamed[index], name != names[index] { return Data(name.utf8) }
@@ -64,10 +74,13 @@ struct TarEditPlan {
                 try TarHeaderRewrite.rewrite(source: source, unit: unit, name: newName, link: newLink,
                                              materializedSize: materializedSize)
             }
-            let length = UInt64(try generate().count)
+            let generated = try generate()
+            let length = UInt64(generated.count)
+            let header = generated.count <= cacheLimit - cachedBytes ? generated : nil
+            cachedBytes += header?.count ?? 0
             changed.append(ChangedUnit(index: index, outputOffset: position, headerLength: length,
-                                       name: newName, link: newLink, materializedTarget: materialized))
-            try append(.literal(length: length, bytes: generate))
+                                       name: newName, link: newLink, materializedTarget: materialized, header: header))
+            try append(.literal(length: length, bytes: { try header ?? generate() }))
             if let target = materialized {
                 let data = layout.member(target)
                 try append(.source(data.dataStart..<(data.dataStart + data.storedSize)))
@@ -75,24 +88,32 @@ struct TarEditPlan {
                 try append(.literal(length: UInt64(padding), bytes: { Data(count: padding) }))
             } else { try append(.source(unit.dataStart..<unit.paddedEnd)) }
         }
-        let isChanged = !removed.isEmpty || !changed.isEmpty || additionLength != 0
-        let unitStarts = Set(layout.units.map(\.groupStart))
-        var boundaries: [Boundary] = []
-        var cursor: UInt64 = 0
-        if isChanged {
-            for segment in segments {
+        // 追加の長さで変わるのは、変更の有無・境界・終端だけ。
+        return try TarEditPlan(prefix: segments, membersEnd: position, unitOffsets: offsets, changed: changed, boundaries: [],
+                               terminal: Data(), isChanged: false, hasEdits: !removed.isEmpty || !changed.isEmpty)
+            .adding(additionLength, layout: layout)
+    }
+
+    /// 削除と改名が同じで、末尾に追加する長さだけが違う計画。header 群は作り直さない。
+    func adding(_ additionLength: UInt64, layout: TarLayout) throws -> TarEditPlan {
+        var plan = self
+        plan.isChanged = hasEdits || additionLength != 0
+        if !plan.isChanged { plan.boundaries = [] }
+        else if !isChanged {
+            let unitStarts = Set(layout.units.map(\.groupStart))
+            var cursor: UInt64 = 0
+            for segment in prefix {
                 if case .source(let range) = segment, unitStarts.contains(range.lowerBound) {
-                    boundaries.append(.init(source: range.lowerBound, output: cursor))
+                    plan.boundaries.append(.init(source: range.lowerBound, output: cursor))
                 }
                 cursor += segment.length
             }
         }
-        let end = try checkedAdd(position, additionLength)
+        let end = try checkedAdd(membersEnd, additionLength)
         let afterEOF = try checkedAdd(end, UInt64(TarRecords.endOfArchiveSize))
         let record = UInt64(TarRecords.recordSize)
         let fill = (record - afterEOF % record) % record
-        return TarEditPlan(prefix: segments, membersEnd: position, unitOffsets: offsets, changed: changed,
-                           boundaries: boundaries, terminal: isChanged ? Data(count: TarRecords.endOfArchiveSize + Int(fill)) : Data(),
-                           isChanged: isChanged)
+        plan.terminal = plan.isChanged ? Data(count: TarRecords.endOfArchiveSize + Int(fill)) : Data()
+        return plan
     }
 }
