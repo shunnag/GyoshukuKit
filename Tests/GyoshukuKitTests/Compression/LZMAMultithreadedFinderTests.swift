@@ -16,10 +16,11 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
         let encoder = try LZMAEncoder(properties: properties,
             expectedSize: unknownSize ? nil : UInt64(input.count), finderThreads: threads)
         var output = Data()
-        for start in stride(from: 0, to: input.count, by: width) {
-            let end = min(input.count, start + width)
-            output.append(try encoder.push(input.subdata(in: start..<end)))
-            if finishWithLastPush && end == input.count { output.append(try encoder.finish()) }
+        for start in stride(from: input.startIndex, to: input.endIndex, by: width) {
+            // width 1 でも一回ごとに確保しないよう、写さずに slice を渡す。先頭の index が 0 でない入力も通る。
+            let end = min(input.endIndex, start + width)
+            output.append(try encoder.push(input[start..<end]))
+            if finishWithLastPush && end == input.endIndex { output.append(try encoder.finish()) }
         }
         if !finishWithLastPush || input.isEmpty { output.append(try encoder.finish()) }
         return output
@@ -137,7 +138,7 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
                 var properties = LZMAEncoderProperties.preset(level)
                 properties.dictSize = dictionary
                 for (index, size) in [3, 272, 273, 274, 4368, 4369, 4370, 65535, 65536, 65537, large.count].enumerated() {
-                    let input = Data(large.prefix(size))
+                    let input = large.prefix(size)
                     // 全widthは小入力の全preset試験で網羅し、compactも全widthで検査する。
                     let widths = size == large.count ? [1, 7, 4096, 65537, 262144] : [7, 65537]
                     for width in widths {
