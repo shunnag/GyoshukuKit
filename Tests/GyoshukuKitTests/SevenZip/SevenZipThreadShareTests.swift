@@ -85,6 +85,9 @@ final class SevenZipThreadShareTests: XCTestCase {
         folder bzip2 128 128 0 long 40 40 : 0,0=40/40 0,3=40/40 64,1=40/40 127,3=wait 128,4=wait
         """
 
+    /// 製品は物理メモリの半分との小さい方を予算にするので、RAM が 4 GB 以上の host なら、この値が必ず先に効く。
+    private static let memoryBudget: UInt64 = 2 << 30
+
     private struct Scenario {
         let name: String
         let method: SevenZipCompressionMethod
@@ -93,7 +96,7 @@ final class SevenZipThreadShareTests: XCTestCase {
         var medium = 64 << 10
         var long = (192 << 10) + 7
         var chunk = 4 << 10
-        var budget: UInt64 = 4 << 30
+        var budget = SevenZipThreadShareTests.memoryBudget
         var threads = [1, 2, 4, 10, 36, 128]
     }
 
@@ -111,7 +114,8 @@ final class SevenZipThreadShareTests: XCTestCase {
             .init(name: "file-lzma2", method: .lzma2, filter: delta),
             .init(name: "solid-lzma", method: .lzma, block: block, filter: delta),
             .init(name: "solid-ppmd", method: .ppmd, block: block, filter: delta),
-            .init(name: "solid-lzma2", method: .lzma2, block: block, filter: delta),
+            // 4 KiB 片では要求 36 以上の一枠が予算の半分を越え、窓が消える。
+            .init(name: "solid-lzma2", method: .lzma2, block: block, filter: delta, chunk: 8 << 10),
             .init(name: "solid-deflate", method: .deflate, block: block, filter: delta, chunk: 1 << 10),
             .init(name: "solid-copy", method: .copy, block: block, filter: delta),
             // filter の有無で BZip2 だけ予約の上限が変わる。
@@ -142,8 +146,10 @@ final class SevenZipThreadShareTests: XCTestCase {
                 let output = root.appendingPathComponent("\(scenario.name)-\(threads).7z")
                 let options = WriterOptions(sevenZipMethod: scenario.method,
                     sevenZipSolid: scenario.block.map { .on(blockSize: UInt64($0), filesPerBlock: 1) } ?? .off,
-                    sevenZipFilter: scenario.filter, bzip2Level: 1, ppmdMemoryMiB: 1, lzmaLevel: 0, compressionThreads: threads)
-                // 実機のメモリと core 数を期待値へ持ち込まない。
+                    sevenZipFilter: scenario.filter, bzip2Level: 1, ppmdMemoryMiB: 1, lzmaLevel: 0,
+                    memoryLimit: Self.memoryBudget, compressionThreads: threads)
+                // 実機のメモリと core 数を期待値へ持ち込まない。窓だけが試験用の予算を見て、
+                // 内側の codec は物理メモリを直に読むので、そちらは memoryLimit で抑える。
                 try EntryCompressionConfiguration.$testingInputLimit.withValue(64 << 10) {
                     try EntryCompressionConfiguration.$testingMemoryBudget.withValue(scenario.budget) {
                         try EntryCompressionConfiguration.$testingEntryThreadLimit.withValue(128) {
@@ -206,14 +212,14 @@ final class SevenZipThreadShareTests: XCTestCase {
         file-bzip2 2: 0/1 1/1 1/1 1/1 1/1 1/1 1*1 1/1 1/1 1*1 1/1
         file-bzip2 4: 0/1 1/1 2/1 3/1 3/1 3/1 2*2 2/1 2/1 2*2 2/1
         file-bzip2 10: 0/1 1/1 2/1 3/1 4/1 5/1 5*5 5/1 5/1 2*8 2/1
-        file-bzip2 36: 0/1 1/1 2/1 3/1 4/1 5/1 6*11 6/1 6/1 2*11 3/1
+        file-bzip2 36: 0/1 1/1 2/1 2/1 2/1 2/1 3*11 3/1 3/1 2*11 3/1
         file-bzip2 128: -
         file-lzma2 1: -
         file-lzma2 2: 0/2 0/2 0/2 0/2 0/2 0/2 0*2 0/2 0/2 0*2 0/2
         file-lzma2 4: 0/4 0/4 0/4 0/4 0/4 0/4 0*4 0/4 0/4 0*4 0/4
         file-lzma2 10: 0/10 0/10 0/10 0/10 0/10 0/10 0*10 0/10 0/10 0*10 0/10
-        file-lzma2 36: 0/16 1/16 2/4 2/12 3/4 3/9 2*23 2/4 2/9 2*23 2/4
-        file-lzma2 128: 0/16 1/16 2/16 3/16 4/16 5/16 3*49 4/14 4/16 2*49 3/16
+        file-lzma2 36: 0/16 1/16 2/4 2/12 2/12 2/12 1*24 1/12 1/16 1*20 1/16
+        file-lzma2 128: 0/16 1/16 2/16 2/16 2/16 2/16 1*39 1/16 1/16 1*39 1/16
         solid-lzma 1: -
         solid-lzma 2: 0/1 1/1 1/1 1/1 1/1 1/1 0*2 0/1 1/1 0*2 0/1
         solid-lzma 4: 0/1 1/1 1/1 1/1 1/1 1/1 2*2 2/1 2/1 2*2 2/1
@@ -229,9 +235,9 @@ final class SevenZipThreadShareTests: XCTestCase {
         solid-lzma2 1: -
         solid-lzma2 2: 0/2 0/2 0/2 0/2 0/2 0/2 0*2 0/2 0/2 0*2 0/2
         solid-lzma2 4: 0/4 0/4 0/4 0/4 0/4 0/4 0*4 0/4 0/4 0*4 0/4
-        solid-lzma2 10: 0/10 0/10 0/10 0/10 0/10 0/10 0*10 0/10 0/10 0*10 0/10
-        solid-lzma2 36: 0/16 1/16 2/4 2/12 2/12 2/12 1*24 1/12 1/16 1*20 1/16
-        solid-lzma2 128: 0/16 1/16 2/16 2/16 2/16 2/16 3*49 3/16 3/16 2*49 3/16
+        solid-lzma2 10: 0/8 1/2 1/5 2/3 2/2 2/3 2*5 2/2 2/3 2*5 2/2
+        solid-lzma2 36: 0/8 1/8 2/8 2/8 2/8 2/8 2*20 2/8 2/8 2*20 2/8
+        solid-lzma2 128: 0/8 1/8 2/8 2/8 2/8 2/8 3*25 3/8 3/8 2*25 3/8
         solid-deflate 1: -
         solid-deflate 2: 0/2 0/2 0/2 0/2 0/2 0/2 0*2 0/2 0/2 0*2 0/2
         solid-deflate 4: 0/4 0/4 0/4 0/4 0/4 0/4 0*4 0/4 0/4 0*4 0/4
@@ -248,13 +254,13 @@ final class SevenZipThreadShareTests: XCTestCase {
         solid-bzip2 2: 0/2 0/2 0/2 0/2 0/2 0/2 0*2 0/2 0/2 0*2 0/2
         solid-bzip2 4: 0/3 1/1 1/2 2/1 2/1 2/1 2*2 2/1 2/1 2*2 2/1
         solid-bzip2 10: 0/3 1/3 2/3 3/1 3/2 4/1 3*6 3/1 3/2 2*7 2/1
-        solid-bzip2 36: 0/3 1/3 2/3 3/3 4/3 5/3 6*11 6/3 6/3 2*11 3/3
+        solid-bzip2 36: 0/3 1/3 2/3 2/3 2/3 2/3 3*11 3/3 3/3 2*11 3/3
         solid-bzip2 128: -
         solid-bzip2-filter 1: -
         solid-bzip2-filter 2: 0/1 1/1 1/1 1/1 1/1 1/1 1*1 1/1 1/1 1*1 1/1
         solid-bzip2-filter 4: 0/1 1/1 2/1 3/1 3/1 3/1 2*2 2/1 2/1 2*2 2/1
         solid-bzip2-filter 10: 0/2 1/2 2/2 3/2 4/2 4/2 2*6 2/2 2/2 2*6 2/2
-        solid-bzip2-filter 36: 0/3 1/3 2/3 3/3 4/3 5/3 6*11 6/3 6/3 2*11 3/3
+        solid-bzip2-filter 36: 0/3 1/3 2/3 2/3 2/3 2/3 3*11 3/3 3/3 2*11 3/3
         solid-bzip2-filter 128: -
         solid-lzma-memory 4: 0/1 1/1 2/1 2/1 2/1 2/1 1*2 1/1 1/1 1*2 1/1
         solid-lzma-memory 36: 0/1 1/1 2/1 2/1 2/1 2/1 1*2 1/1 1/1 1*2 1/1
