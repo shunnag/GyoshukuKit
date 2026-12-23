@@ -248,4 +248,97 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
             }
         }
     }
+
+    /// folder を一つずつ書いて閉じ、作られた scratch を数える。
+    private static func scratchCount(_ sizes: [Int], options: WriterOptions, in root: URL) throws -> Int {
+        let descriptors = Mutex<[Int32]>([])
+        try ScratchFile.$testingCreated.withValue({ fd in descriptors.withLock { $0.append(fd) } }) {
+            let writer = SevenZipBlockWriter(options: options, directory: root, chunkSize: nil), sink = Sink()
+            defer { writer.abandon() }
+            for (index, size) in sizes.enumerated() {
+                try add(Data(repeating: UInt8(truncatingIfNeeded: index), count: size), as: "file-\(index)", to: writer, sink: sink)
+            }
+            try writer.flush(position: { sink.position }, write: sink.write)
+        }
+        assertReleased(descriptors)
+        return descriptors.withLock { $0.count }
+    }
+
+    func testFolderInputStaysInMemoryUpToLimit() throws {
+        let root = try TestSupport.directory("7z-folder-input-placement"), limit = Self.limit
+        // 非 solid の一 file は入力窓の上限まで。超えると入力の一つと、並列の窓では出力の一つを disk に置く。
+        try EntryCompressionConfiguration.$testingInputLimit.withValue(limit) {
+            for method in Self.methods {
+                for (size, serial, parallel) in [(limit - 1, 0, 0), (limit, 0, 0), (limit + 1, 1, 2)] {
+                    XCTAssertEqual(try Self.scratchCount([size], options: Self.options(method, threads: 1), in: root), serial, "\(method), \(size)")
+                    XCTAssertEqual(try Self.scratchCount([size], options: Self.options(method, threads: 4), in: root), parallel, "\(method), \(size)")
+                }
+            }
+        }
+        let window = EntryCompressionConfiguration.inputLimit, solidLimit = Self.solidLimit
+        let cases: [([Int], SevenZipSolidMode, Int)] = [([window], .off, 0), ([window + 1], .off, 1),
+            // 後から育つ solid は出力 spool と同じ 1 MiB まで。最初の file だけで超えても、途中で超えても一つ。
+            ([solidLimit - 1], .on(), 0), ([solidLimit], .on(), 0), ([solidLimit + 1], .on(), 1),
+            ([300_001, 700_001, solidLimit - 1_000_003], .on(), 0), ([300_001, 700_001, solidLimit - 1_000_002], .on(), 0),
+            ([300_001, 700_001, solidLimit - 1_000_001], .on(), 1), ([300_001, 700_001, solidLimit, 1, solidLimit], .on(), 1),
+            // block の上限が 1 MiB より小さければ、それを超える file は数えられる分より多くをメモリに置かない。
+            ([limit], .on(blockSize: UInt64(limit)), 0), ([limit + 1], .on(blockSize: UInt64(limit)), 1)]
+        for (sizes, solid, expected) in cases {
+            let options = Self.options(.copy, solid: solid, filter: .none, threads: 1)
+            XCTAssertEqual(try Self.scratchCount(sizes, options: options, in: root), expected, "\(sizes), \(solid)")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
+    func testManyOneFileFoldersCreateNoScratch() throws {
+        let root = try TestSupport.directory("7z-folder-input-many")
+        let items = (0..<200).map { ExpectedEntry(name: "file-\($0)", data: Self.payload(1024 + $0 * 13, index: $0)) }
+        for method in Self.methods {
+            for (filter, threads) in [(SevenZipFilterMode.auto, 1), (.auto, 4), (.delta(distance: 4), 4)] {
+                let url = root.appendingPathComponent(UUID().uuidString + ".7z"), created = Mutex(0)
+                try ScratchFile.$testingCreated.withValue({ _ in created.withLock { $0 += 1 } }) {
+                    try SevenZipMethodTestSupport.write(url, items: items, options: Self.options(method, filter: filter, threads: threads))
+                }
+                XCTAssertEqual(created.withLock { $0 }, 0, "\(method), \(filter), t=\(threads)")
+                try TestSupport.assertKaitoKitRoundTrip(url, expected: items)
+            }
+        }
+    }
+
+    func testGrowingFolderSpillsOnceAndKeepsOrder() throws {
+        let root = try TestSupport.directory("7z-folder-input-growing")
+        let items = (0..<9).map { ExpectedEntry(name: "file-\($0)", data: Self.payload(300_000 + $0, index: $0)) }
+        for method: SevenZipCompressionMethod in [.copy, .deflate] {
+            for threads in [1, 4] {
+                let url = root.appendingPathComponent("\(method)-\(threads).7z"), created = Mutex(0)
+                let options = Self.options(method, solid: .on(), threads: threads)
+                try ScratchFile.$testingCreated.withValue({ _ in created.withLock { $0 += 1 } }) {
+                    try SevenZipMethodTestSupport.write(url, items: items, options: options)
+                }
+                XCTAssertEqual(created.withLock { $0 }, 1, "\(method), t=\(threads)")
+                try SevenZipSolidFilterSupport.verify(url, items: items, options: options, blocks: 1, solid: true, filter: "Delta")
+            }
+        }
+    }
+
+    func testSpillFailureKeepsErrorAndLeavesNoScratch() throws {
+        let root = try TestSupport.directory("7z-folder-input-spill-failure")
+        let options = Self.options(.copy, solid: .on(), threads: 1), descriptors = Mutex<[Int32]>([])
+        try ScratchFile.$testingFreeSpaceReserve.withValue(.max) {
+            // メモリに収まる folder は disk を使わないので、空き容量に左右されない。
+            XCTAssertEqual(try Self.scratchCount([Self.solidLimit], options: options, in: root), 0)
+            try ScratchFile.$testingCreated.withValue({ fd in descriptors.withLock { $0.append(fd) } }) {
+                let writer = SevenZipBlockWriter(options: options, directory: root, chunkSize: nil), sink = Sink()
+                try Self.add(Self.payload(700_001, index: 0), as: "first", to: writer, sink: sink)
+                XCTAssertThrowsError(try Self.add(Self.payload(400_000, index: 1), as: "second", to: writer, sink: sink)) {
+                    XCTAssertEqual($0 as? WriterError, .io(operation: "free space", code: ENOSPC))
+                }
+                writer.abandon()
+                XCTAssertEqual(writer.pendingInputBytes, 0)
+            }
+        }
+        XCTAssertEqual(descriptors.withLock { $0.count }, 1)
+        Self.assertReleased(descriptors)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
 }
