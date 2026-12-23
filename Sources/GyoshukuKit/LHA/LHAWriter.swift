@@ -20,7 +20,7 @@ final class LHAWriter {
     private let pipeline: OrderedChunkPipeline<Data, Data?, Pending>?
     private let entryPipeline: OrderedChunkPipeline<LHAEntryCompressionJob, LHAEncodedMember, LHARecords.Entry>?
     private let entryCancellation = CompressionCancellation()
-    private var waitingMember: (entry: LHARecords.Entry, name: String, input: Data)?
+    private var waitingMember: (entry: LHARecords.Entry, input: Data)?
 
     struct MemberRecord {
         let headerOffset: UInt64
@@ -92,9 +92,9 @@ final class LHAWriter {
                 input.append(bytes)
             }
             guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
-            // 次の member が分かるまで一つだけ保留し、単独なら従来の片並列を使う。
+            // 次の member が分かるまで一つだけ保留し、単独なら全ての並列数を片に使う。
             if size > Self.compressionChunkSize, entryPipeline.pendingCount == 0 {
-                waitingMember = (entry, name, input)
+                waitingMember = (entry, input)
             } else { try submitMember(entry, input: input) }
             return
         }
@@ -140,22 +140,22 @@ final class LHAWriter {
         try pipeline.waitForCapacity(emit: emitMember)
         let pieces = max(1, (input.count + Self.compressionChunkSize - 1) / Self.compressionChunkSize)
         let innerThreads = min(pieces, max(1, threads / (pipeline.pendingCount + 1)))
+        try pipeline.submit(compressionJob(entry, input: input, threads: innerThreads),
+            tag: entry, weight: UInt64(input.count), emit: emitMember)
+    }
+
+    private func compressionJob(_ entry: LHARecords.Entry, input: Data, threads: Int) throws -> LHAEntryCompressionJob {
         let spool = input.count > Self.compressionChunkSize
             ? try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "lha-entry", diskBacked: true) : nil
-        try pipeline.submit(.init(entry: entry, data: input, spool: spool, threads: innerThreads, encoder: encoder),
-            tag: entry, weight: UInt64(input.count), emit: emitMember)
+        return LHAEntryCompressionJob(entry: entry, data: input, spool: spool, threads: threads, encoder: encoder)
     }
 
     private func flushWaitingMember(didEmit: ((UInt64) throws -> Void)? = nil) throws {
         guard let member = waitingMember else { return }
         waitingMember = nil
-        var offset = 0
-        let read: (Int) -> Data = { count in
-            let end = min(member.input.count, offset + count)
-            defer { offset = end }
-            return member.input[offset..<end]
-        }
-        try addStreamed(entry: member.entry, name: member.name, size: UInt64(member.input.count), read: read)
+        let result = try LHAEntryCompressor.encode(compressionJob(member.entry, input: member.input, threads: threads),
+                                                   configuration: configuration, cancellation: entryCancellation)
+        try emitMember(member.entry, result)
         try didEmit?(UInt64(member.input.count))
     }
 

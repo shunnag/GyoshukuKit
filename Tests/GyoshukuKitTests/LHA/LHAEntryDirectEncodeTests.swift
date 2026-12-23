@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import KaitoKit
 import Synchronization
 import XCTest
 @testable import GyoshukuKit
@@ -279,6 +280,29 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
             XCTAssertEqual(created.withLock { $0.map(\.isOpen) }, [false], "threads=\(threads)")
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
+    /// 後続の無い member も圧縮を終えてから書く。圧縮の間、出力へ raw byte を先に書かない。
+    func testLoneMemberReachesOutputOnlyAfterCompression() throws {
+        let root = try TestSupport.directory("lha-direct-lone-output")
+        let url = root.appendingPathComponent("archive.lzh")
+        for data in [Self.text(3 * Self.chunk + 17), LHATestSupport.random(2 * Self.chunk + 17)] {
+            let writer = try ArchiveWriter.create(url: url, format: .lha, options: .init(compressionThreads: 4))
+            let output = try writer.duplicateOutput()
+            defer { try? output.close() }
+            try writer.add(data: data, as: "lone", modificationDate: TestSupport.date)
+            let descriptor = output.fileDescriptor, sizes = Mutex<[off_t]>([])
+            try ZipCopyEngine.$writeObserver.withValue({ _, _ in
+                var info = stat()
+                XCTAssertEqual(fstat(descriptor, &info), 0)
+                sizes.withLock { $0.append(info.st_size) }
+            }) { try writer.finish() }
+            XCTAssertGreaterThan(sizes.withLock { $0.count }, 1)
+            XCTAssertEqual(Set(sizes.withLock { $0 }), [0])
+            let reader = try ArchiveReader.open(url: url)
+            XCTAssertTrue(try reader.read(reader.entries[0]) == data)
+            try FileManager.default.removeItem(at: url)
+        }
     }
 
     private static func text(_ count: Int) -> Data {
