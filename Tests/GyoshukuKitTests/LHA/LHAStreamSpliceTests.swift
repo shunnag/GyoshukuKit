@@ -130,7 +130,7 @@ final class LHAStreamSpliceTests: XCTestCase {
             }
             if compressing {
                 try LH5Encoder.write(input, startingAt: prefixSize, to: &bits)
-                history = Data(input.suffix(LH5Encoder.windowSize))
+                history = Data(input.suffix(LHACompressionMethod.lh5.windowSize))
                 spool.append(bits.takeCompleteBytes())
                 compressing = spool.count < size
                 if !compressing { unreadAtStop = Int(remaining) }
