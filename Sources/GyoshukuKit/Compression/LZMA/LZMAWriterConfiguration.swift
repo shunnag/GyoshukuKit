@@ -12,7 +12,8 @@ struct LZMAWriterConfiguration: Sendable {
     let encoderMemory: Int
     let memoryPerThread: UInt64
     let memoryBudget: UInt64
-    let legacyRawWindowSlack: Bool
+    /// 辞書に応じた raw window の余裕が予算に入らず、64 KiBに抑える。
+    let usesCompactRawWindow: Bool
     let canAssist: Bool
 
     init(options: WriterOptions, raw: Bool = false, lzip: Bool = false, parallelFinder: Bool = false, size: UInt64? = nil,
@@ -25,7 +26,7 @@ struct LZMAWriterConfiguration: Sendable {
                 size: size, prefersSpeed: options.prefersSpeed)
             threads = options.resolvedCompressionThreads
             finderThreads = 1
-            legacyRawWindowSlack = false
+            usesCompactRawWindow = false
             canAssist = false
             encoderMemory = 0; memoryPerThread = 0
             return
@@ -42,9 +43,9 @@ struct LZMAWriterConfiguration: Sendable {
         let preferredMemory = LZMAEncodingEngine.memorySize(properties: p, dictionary: p.dictSize, chunked: !raw)
             + (raw ? (16 << 20) - 131072 : 0)
         // 大きいslackは任意。従来の64 KiBなら収まる予算も受理する。
-        legacyRawWindowSlack = raw && UInt64(preferredMemory) + 2 * UInt64(pieceSize) > memoryBudget
+        usesCompactRawWindow = raw && UInt64(preferredMemory) + 2 * UInt64(pieceSize) > memoryBudget
         let sequentialMemory = LZMAEncodingEngine.memorySize(properties: p, dictionary: p.dictSize, chunked: !raw,
-            legacyRawWindowSlack: legacyRawWindowSlack) + (raw ? (16 << 20) - 131072 : 0)
+            usesCompactRawWindow: usesCompactRawWindow) + (raw ? (16 << 20) - 131072 : 0)
         // 任意の高速化のために従来受理した予算を拒否しない。追加bufferが収まる場合だけ使う。
         finderThreads = raw && !lzip && parallelFinder && options.resolvedCompressionThreads >= 2
             && UInt64(sequentialMemory + LZMAMatchFinderPipeline.memorySize + 2 * pieceSize) <= memoryBudget ? 2 : 1
@@ -94,7 +95,7 @@ struct LZMAWriterConfiguration: Sendable {
         let memory = encoderMemory + (assisted ? LZMAMatchFinderPipeline.memorySize : 0)
         return try lzmaWriterOperation {
             try LZMAEncoder(properties: properties, expectedSize: size, endMarker: endMarker, memoryLimit: memory,
-                finderThreads: assisted ? 2 : finderThreads, legacyRawWindowSlack: legacyRawWindowSlack)
+                finderThreads: assisted ? 2 : finderThreads, usesCompactRawWindow: usesCompactRawWindow)
         }
     }
 

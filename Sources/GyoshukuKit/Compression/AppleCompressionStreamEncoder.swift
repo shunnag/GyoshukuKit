@@ -7,20 +7,28 @@ private import Compression
 // Xcode SDK usr/include/compression.h は COMPRESSION_BROTLI を macOS 12.0 以降、
 // encoder は固定 level 2 と記載する。Package.swift の macOS 26.0 はこの条件を満たす。
 // Brotli stream は連結できないため、全入力を一つの逐次 stream とし level は公開しない。
-final class BrotliStreamEncoder {
+/// Apple Compression の stream API による逐次の単一 stream encoder。
+/// 空の入力でも終端を出力し、LZFSE では終端 block `bvx$` になる。
+final class AppleCompressionStreamEncoder {
+    enum Algorithm { case brotli, lzfse }
+
     private let stream: UnsafeMutablePointer<compression_stream>
     private let empty: UnsafeMutablePointer<UInt8>
     private var initialized = false
     private var finished = false
     private var output = [UInt8](repeating: 0, count: IOChunk.size)
 
-    init() throws {
+    init(algorithm: Algorithm) throws {
         empty = .allocate(capacity: 1)
         empty.initialize(to: 0)
         stream = .allocate(capacity: 1)
         stream.initialize(to: compression_stream(dst_ptr: empty, dst_size: 0,
                                                  src_ptr: UnsafePointer(empty), src_size: 0, state: nil))
-        let status = compression_stream_init(stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_BROTLI)
+        let codec = switch algorithm {
+        case .brotli: COMPRESSION_BROTLI
+        case .lzfse: COMPRESSION_LZFSE
+        }
+        let status = compression_stream_init(stream, COMPRESSION_STREAM_ENCODE, codec)
         guard status == COMPRESSION_STATUS_OK else { throw WriterError.compression(status.rawValue) }
         initialized = true
     }

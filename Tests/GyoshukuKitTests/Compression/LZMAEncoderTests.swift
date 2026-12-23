@@ -461,6 +461,32 @@ final class LZMAEncoderTests: XCTestCase {
         XCTAssertThrowsError(try encoder.push(Data()))
         XCTAssertThrowsError(try encoder.finish())
     }
+    // 終了済みの検査を長さの検査より先に行う。長さの不足だけなら状態を変えず、続きを受け付ける。
+    func testFinishReportsFinishedBeforeSizeMismatch() throws {
+        func failure(_ encoder: LZMAEncoder) -> String {
+            do { _ = try encoder.finish(); return "none" }
+            catch LZMAEncodingError.finished { return "finished" }
+            catch LZMAEncodingError.sizeMismatch { return "sizeMismatch" }
+            catch { return "\(error)" }
+        }
+        let p = LZMAEncoderProperties.preset(6)
+        for finderThreads in [1, 2] {
+            let encoder = try LZMAEncoder(properties: p, expectedSize: 2, finderThreads: finderThreads)
+            var output = try encoder.push(Data([1]))
+            XCTAssertEqual(failure(encoder), "sizeMismatch")
+            XCTAssertEqual(failure(encoder), "sizeMismatch")
+            output.append(try encoder.push(Data([2])))
+            output.append(try encoder.finish())
+            XCTAssertEqual(try decodeRaw(output, properties: p, size: nil), Data([1, 2]))
+            XCTAssertEqual(failure(encoder), "finished")
+
+            // 終了済みと長さの不足が同時に成り立つ状態では finished を返す。
+            let abandoned = try LZMAEncoder(properties: p, expectedSize: 2, finderThreads: finderThreads)
+            _ = try abandoned.push(Data([1]))
+            abandoned.abandon()
+            XCTAssertEqual(failure(abandoned), "finished")
+        }
+    }
     private func roundTrip(_ input: Data, level: Int) throws {
         let p = LZMAEncoderProperties.preset(level)
         let raw = try EncoderTestTiming.measure("encode.LZMAEncoder.encode", input: input.count) { try LZMAEncoder.encode(input, properties: p) }

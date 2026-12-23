@@ -46,7 +46,7 @@ final class LZMARawWindowSlackTests: XCTestCase {
                     options.memoryLimit = budget
                     let configuration = try LZMAWriterConfiguration(options: options, raw: true, lzip: lzip,
                         parallelFinder: !lzip, physicalMemory: 8 << 30)
-                    XCTAssertTrue(configuration.legacyRawWindowSlack)
+                    XCTAssertTrue(configuration.usesCompactRawWindow)
                     XCTAssertLessThanOrEqual(configuration.memoryPerThread, budget)
                 }
                 options.memoryLimit = legacy.memoryPerThread - 1

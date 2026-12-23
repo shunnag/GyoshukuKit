@@ -6,7 +6,7 @@ final class BrotliStreamEncoderTests: XCTestCase {
     func testSingleStreamingBrotliWithCLIAndKaitoKit() throws {
         let directory = try TestSupport.directory("brotli-stream-encoder")
         for sample in StreamEncoderTestSupport.samples() {
-            let encoder = try BrotliStreamEncoder()
+            let encoder = try AppleCompressionStreamEncoder(algorithm: .brotli)
             let encoded = try StreamEncoderTestSupport.encode(sample.data) { try encoder.write($0, finish: $1, emit: $2) }
             let url = directory.appendingPathComponent(sample.name + ".br")
             try encoded.write(to: url)
@@ -25,7 +25,7 @@ final class BrotliStreamEncoderTests: XCTestCase {
         let input = Data("Brotli は全ての write を同じ stream に圧縮する。".utf8)
         let directory = try TestSupport.directory("brotli-stream-boundaries")
         for bytewise in [false, true] {
-            let encoder = try BrotliStreamEncoder()
+            let encoder = try AppleCompressionStreamEncoder(algorithm: .brotli)
             var output = Data()
             if bytewise {
                 for byte in input { try encoder.write(Data([byte])) { output.append($0) } }
@@ -42,7 +42,7 @@ final class BrotliStreamEncoderTests: XCTestCase {
     }
 
     func testSinkFailureIsTerminal() throws {
-        let encoder = try BrotliStreamEncoder()
+        let encoder = try AppleCompressionStreamEncoder(algorithm: .brotli)
         XCTAssertThrowsError(try encoder.write(Data([1]), finish: true) { _ in throw CocoaError(.fileWriteUnknown) })
         XCTAssertThrowsError(try encoder.write(Data(), finish: true) { _ in }) {
             XCTAssertEqual($0 as? WriterError, .invalidState)

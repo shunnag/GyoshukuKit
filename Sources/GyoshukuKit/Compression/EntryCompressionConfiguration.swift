@@ -7,6 +7,10 @@ struct EntryCompressionConfiguration {
     static var inputLimit: Int { testingInputLimit ?? (16 << 20) }
     @TaskLocal static var testingEntryThreadLimit: Int?
     static var maximumEntryThreads: Int { testingEntryThreadLimit ?? CompressionWorkerPool.maximumEntryThreads }
+    /// Apple の LZMA encoder が thread ごとに使う作業メモリの見積り。
+    private static let appleLZMAState: UInt64 = 130 << 20
+    /// 完全な項目入力と、圧縮・spool コピーの I/O buffer。入力上限は試験で差し替わるので都度求める。
+    private static var ioReservation: UInt64 { UInt64(inputLimit + OrderedEntrySpool.memoryLimit + 4 * IOChunk.size) }
     let threads: Int
     let codecThreads: Int
     // 7zでは専用jobのcodec core数（LZMAのparser+finderは2）、ZIPでは追加finder core数。
@@ -30,8 +34,7 @@ struct EntryCompressionConfiguration {
         switch method {
         case .lzma, .lzma2:
             let configuration = try? LZMAWriterConfiguration(options: options, raw: method == .lzma, physicalMemory: physicalMemory)
-            state = configuration?.properties == nil ? 130 << 20 : configuration?.memoryPerThread ?? UInt64.max
-            budget = configuration?.memoryBudget ?? 0
+            (state, budget) = Self.lzmaReservation(configuration)
             pieceSize = chunkSize ?? (options.prefersSpeed && method == .lzma2
                 ? LZMAWriterConfiguration.testingPieceSize ?? (2 << 20) : configuration?.pieceSize ?? ParallelXZCompressor.defaultBlockSize)
         case .bzip2:
@@ -43,14 +46,13 @@ struct EntryCompressionConfiguration {
             state = UInt64((try? options.ppmd7Properties().memorySize) ?? (16 << 20)) + (2 << 20)
             budget = physicalMemory / 2
         case .deflate, .copy:
-            state = 4 << 20
-            budget = physicalMemory / 2
+            (state, budget) = Self.deflateReservation(physicalMemory: physicalMemory)
             pieceSize = min(chunkSize ?? ParallelXZCompressor.defaultBlockSize, options.deflatePieceSize)
         }
         let requested = max(1, min(WriterOptions.compressionThreadsRange.upperBound, options.resolvedCompressionThreads))
         let available = min(budget, Self.testingMemoryBudget ?? budget)
         let singleStream = method == .lzma || method == .ppmd || method == .copy
-        let io = UInt64(Self.inputLimit + OrderedEntrySpool.memoryLimit + 4 * IOChunk.size)
+        let io = Self.ioReservation
         let (reservation, reserveOverflow) = state.addingReportingOverflow(io)
         let finderMemory = method == .lzma && requested >= 3 ? UInt64(LZMAMatchFinderPipeline.memorySize) : 0
         // LZMAの二coreは要求数の内側で確保する。要求2では通常窓をdrainして二枠を貸す。
@@ -83,8 +85,7 @@ struct EntryCompressionConfiguration {
         switch options.compressionMethod {
         case .lzma, .xz:
             let configuration = try? LZMAWriterConfiguration(options: options, raw: options.compressionMethod == .lzma, physicalMemory: physicalMemory)
-            state = configuration?.properties == nil ? 130 << 20 : configuration?.memoryPerThread ?? UInt64.max
-            budget = configuration?.memoryBudget ?? 0
+            (state, budget) = Self.lzmaReservation(configuration)
         case .zstd:
             let configuration = try? ZstdWriterConfiguration.zip(options: options, physicalMemory: physicalMemory)
             state = configuration?.memoryPerThread ?? UInt64.max
@@ -96,8 +97,7 @@ struct EntryCompressionConfiguration {
             state = ParallelBzip2StreamEncoder.memoryReservation(level: options.bzip2Level, threads: 1)
             budget = min(physicalMemory / 2, options.memoryLimit ?? UInt64.max)
         case .deflate, .stored:
-            state = 4 << 20
-            budget = physicalMemory / 2
+            (state, budget) = Self.deflateReservation(physicalMemory: physicalMemory)
         }
         // ZIP LZMA は一coreとbuffer一組を大項目用に確保する。通常窓の項目はfinder=1。
         let extra = UInt64(LZMAMatchFinderPipeline.memorySize)
@@ -113,14 +113,19 @@ struct EntryCompressionConfiguration {
                 || (options.compressionMethod == .zstd && !options.prefersSpeed)) ? 1 : 0
     }
 
-    private static func resolve(options: WriterOptions, state: UInt64, budget: UInt64) -> Int {
-        resolve(requested: options.resolvedCompressionThreads, state: state, budget: budget)
+    // ZIP と 7z で同じ予約。解決できない設定は予算0とし、逐次経路に任せる。
+    private static func lzmaReservation(_ configuration: LZMAWriterConfiguration?) -> (state: UInt64, budget: UInt64) {
+        guard let configuration else { return (appleLZMAState, 0) }
+        return (configuration.properties == nil ? appleLZMAState : configuration.memoryPerThread, configuration.memoryBudget)
+    }
+
+    private static func deflateReservation(physicalMemory: UInt64) -> (state: UInt64, budget: UInt64) {
+        (4 << 20, physicalMemory / 2)
     }
 
     private static func resolve(requested: Int, state: UInt64, budget: UInt64) -> Int {
-        // 完全な項目入力と圧縮・spool コピーの I/O buffer を追加予約する。
         // 一枠も入らない場合は既存の逐次経路を使い、従来受理した memoryLimit を拒否しない。
-        let (reservation, overflow) = state.addingReportingOverflow(UInt64(inputLimit + OrderedEntrySpool.memoryLimit + 4 * IOChunk.size))
+        let (reservation, overflow) = state.addingReportingOverflow(ioReservation)
         guard !overflow, reservation > 0 else { return 1 }
         return max(1, min(requested, Int(min(UInt64(maximumEntryThreads), min(budget, testingMemoryBudget ?? budget) / reservation))))
     }
@@ -136,70 +141,5 @@ struct EntryCompressionConfiguration {
     // 単一stream専用codecは通常窓へ貸さず、LZMAのparser+finderも予約数に含める。
     func minimumLongPoleCodecs(pieces: Int) -> Int {
         longPoleThreads > 0 ? longPoleThreads : min(pieces, max(1, codecThreads - 1))
-    }
-}
-
-/// worker の stream 読取と出力でも呼出側の取消しを観測する。
-final class CompressionCancellation: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
-    func check() throws {
-        try Task.checkCancellation()
-        lock.lock(); let value = cancelled; lock.unlock()
-        if value { throw CancellationError() }
-    }
-}
-
-/// 小さい結果はメモリに保持し、上限を超えたら unlink 済み file へ移す。
-/// worker が所有する間だけ変更し、完了後は emit 側へ所有権を渡す。
-final class OrderedEntrySpool: @unchecked Sendable {
-    static let memoryLimit = 1 << 20
-    private let directory: URL
-    private let tag: String
-    private let maximumLength: UInt64
-    private let reserve = ScratchFile.testingFreeSpaceReserve
-    private let created = ScratchFile.testingCreated
-    private var buffer = Data()
-    private(set) var scratch: ScratchFile?
-    private(set) var length: UInt64 = 0
-
-    init(directory: URL, tag: String, diskBacked: Bool = false, maximumLength: UInt64 = .max) throws {
-        self.directory = directory
-        self.tag = tag
-        self.maximumLength = maximumLength
-        if diskBacked { scratch = try ScratchFile(directory: directory, tag: tag, pathExtension: "spool") }
-    }
-
-    func append(_ bytes: Data) throws {
-        guard !bytes.isEmpty else { return }
-        guard UInt64(bytes.count) <= maximumLength - length else { throw WriterError.sizeOverflow }
-        if scratch == nil, bytes.count > Self.memoryLimit - buffer.count {
-            scratch = try ScratchFile.$testingFreeSpaceReserve.withValue(reserve) {
-                try ScratchFile.$testingCreated.withValue(created) {
-                    try ScratchFile(directory: directory, tag: tag, pathExtension: "spool")
-                }
-            }
-            try scratch!.append(buffer)
-            buffer = Data()
-        }
-        if let scratch { try scratch.append(bytes) }
-        else { buffer.append(bytes) }
-        length = try checkedAdd(length, UInt64(bytes.count))
-    }
-
-    func forEachChunk(_ emit: (Data) throws -> Void) throws {
-        if let scratch { try scratch.forEachChunk(emit) }
-        else if !buffer.isEmpty { try emit(buffer) }
-    }
-
-    func close() { scratch?.close(); buffer = Data() }
-
-    // 空き容量には依存しない固定の膨張上限。PPMdの最大orderでのescapeとAES終端にも余裕を置く。
-    // 上限は確定入力長に比例し、巨大入力でも全体をメモリへ載せない。
-    static func sevenZipMaximumLength(size: UInt64) -> UInt64 {
-        let (body, overflow) = size.multipliedReportingOverflow(by: 256)
-        let (total, endOverflow) = body.addingReportingOverflow(UInt64(memoryLimit))
-        return overflow || endOverflow ? .max : total
     }
 }

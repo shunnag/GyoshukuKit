@@ -25,6 +25,7 @@ final class ParallelLZFSECompressor: TarCompressor {
             if !data.isEmpty { hasInput = true }
             var offset = data.startIndex
             while offset < data.endIndex {
+                try Task.checkCancellation()
                 if input.isEmpty {
                     try pipeline.waitForCapacity { _, block in try emit(block!) }
                     input.reserveCapacity(Self.blockSize)

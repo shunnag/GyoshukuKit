@@ -1,6 +1,6 @@
 import Foundation
 
-// tar record を順に受け取り、gzip / XZ stream または bzip2 stream の連結を出力する。
+// tar record や単独 file の入力を順に受け取り、一つの圧縮形式の stream として出力する。
 protocol TarCompressor: AnyObject {
     var pendingInputBytes: UInt64 { get }
     func finishAdditions(didEmit: ((UInt64) throws -> Void)?, emit: (Data) throws -> Void) throws

@@ -1,5 +1,4 @@
 import Foundation
-private import Darwin
 
 // tag と emit は呼出側だけが扱い、worker は入力と結果だけを共有する。
 final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
@@ -190,7 +189,7 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
         self.encoder = encoder
         self.failure = failure
         self.cancellation = cancellation
-        self.queue = queue ?? DispatchQueue(label: "GyoshukuKit.Compression", qos: Self.currentQoS, attributes: .concurrent)
+        self.queue = queue ?? DispatchQueue(label: "GyoshukuKit.Compression", qos: CallerQoS.current.dispatch, attributes: .concurrent)
     }
 
     deinit { abandon() }
@@ -211,7 +210,7 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
             let work = Work(try input(), early: true, borrowsThread: borrowsThread)
             let state = state, encoder = encoder, threads = threads
             state.enqueue(work, id: ticket.id)
-            queue.async(qos: Self.currentQoS, flags: .enforceQoS) {
+            queue.async(qos: CallerQoS.current.dispatch, flags: .enforceQoS) {
                 // 専用codecを持つ7zは通常窓の枠を借りない。
                 state.run(id: ticket.id, threads: threads, encoder: encoder)
             }
@@ -260,7 +259,7 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
                     state.run(id: id, threads: threads, helpBorrowed: true, encoder: encoder)
                 } else {
                     let threads = threads
-                    queue.async(qos: Self.currentQoS, flags: .enforceQoS) {
+                    queue.async(qos: CallerQoS.current.dispatch, flags: .enforceQoS) {
                         state.run(id: id, threads: threads, encoder: encoder)
                     }
                 }
@@ -335,17 +334,5 @@ final class OrderedChunkPipeline<Input: Sendable, Output: Sendable, Tag> {
             abandon()
             throw failure(item.tag, error)
         }
-    }
-
-    private static var currentQoS: DispatchQoS {
-        let qosClass: DispatchQoS.QoSClass
-        switch qos_class_self() {
-        case QOS_CLASS_USER_INTERACTIVE: qosClass = .userInteractive
-        case QOS_CLASS_USER_INITIATED: qosClass = .userInitiated
-        case QOS_CLASS_UTILITY: qosClass = .utility
-        case QOS_CLASS_BACKGROUND: qosClass = .background
-        default: qosClass = .default
-        }
-        return DispatchQoS(qosClass: qosClass, relativePriority: 0)
     }
 }
