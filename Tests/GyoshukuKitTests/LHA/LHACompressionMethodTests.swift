@@ -15,14 +15,19 @@ final class LHACompressionMethodTests: XCTestCase {
         while text.count < 1 << 20 { text.append(line.prefix((1 << 20) - text.count)) }
         let items: [ExpectedEntry] = [
             .init(name: "empty"), .init(name: "one", data: Data([0x9F])),
-            .init(name: "text.txt", data: text), .init(name: "random.bin", data: LHATestSupport.random(8 << 20)),
+            .init(name: "text.txt", data: text), .init(name: "random.bin", data: LHATestSupport.random(64 << 10)),
             .init(name: "distance.bin", data: long), .init(name: "folder/", kind: .directory, permissions: 0o755),
             .init(name: "日本語.txt", data: text.prefix(4096))
         ]
+        // 8 MiB の縮まない member は、既定の方式と level の組だけに置く。threads 4 では次の member と同じ窓に入り、
+        // 1 MiB の片ごとに並列で圧縮してから無圧縮に切り替わる。他の組の 64 KiB は一回の圧縮で切り替わる。
+        var itemsWithLargeRandom = items
+        itemsWithLargeRandom[3].data = LHATestSupport.random(8 << 20)
         var packed: [String: Int] = [:]
         for method in methods {
             // 無圧縮は level を読まない。LHAWriter.add は最初に addStored へ分かれ、level で変わる encoder も並列の窓も作らない。
             for level in method == .stored ? [WriterOptions().lhaLevel] : levels {
+                let items = method == .lh5 && level == WriterOptions().lhaLevel ? itemsWithLargeRandom : items
                 let label = "lha-method-\(method)-\(level)"
                 let root = try TestSupport.directory(label)
                 var reference: Data?
@@ -72,7 +77,7 @@ final class LHACompressionMethodTests: XCTestCase {
                         // 7zz 26.03 の LZH handler は LH5/LH6/LH7 を -lh5-/-lh6-/-lh7- と表示する。
                         XCTAssertEqual(listed[2]["Method"], method.headerMethod)
                     }
-                    // 12 MiB の入力に対する書庫と抽出物を、成功時は残さない。診断 log は保持する。
+                    // 数 MiB から 12 MiB の入力に対する書庫と抽出物を、成功時は残さない。診断 log は保持する。
                     if testRun?.failureCount == 0 {
                         if threads == 1 { try FileManager.default.removeItem(at: url) }
                         else {
