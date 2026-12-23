@@ -658,6 +658,10 @@ extension ArchiveWriter {
         let hardLink: String?
         let inline: Data
         let zip: ZipRecords.Entry?
+        // ZIP の経路。準備で一度だけ決め、投入と受取も同じ値を読む。
+        let route: ZipWriter.EntryRoute?
+        /// ZIP の一つの job か block の上限を超え、stream・片・複数の block で窓へ渡す項目。
+        var exceedsSingleBlock: Bool { route.map { size > UInt64($0.singleBlockLimit) } ?? false }
         var inputBytes: UInt64 { mode.isRegularFileMode ? size : 0 }
         var attribution: AdditionAttribution { AdditionAttribution(index: index, addition: addition) }
     }
@@ -719,9 +723,12 @@ extension ArchiveWriter {
         let mode: UInt16
         let size: UInt64
         let owners: (UInt32, UInt32)?
+        // 拡張子は追加時の path で判定する。NFC にした予約後の名前でも結果は変わらない。
+        let route: ZipWriter.EntryRoute?
         switch addition.source {
         case let .directory(explicitDate):
             date = explicitDate ?? Date(); atime = nil; mode = FileMode.defaultDirectory; size = 0
+            route = zipWriter?.route(name: addition.path, mode: mode, size: size)
             owners = addition.ownerIDs.map { ($0.user, $0.group) }
         case let .contents(url):
             try FileRead.validateFileURL(url)
@@ -742,9 +749,9 @@ extension ArchiveWriter {
             owners = addition.ownerIDs.map { ($0.user, $0.group) }
                 ?? (options.preserveOwnerIDs ? (info.st_uid, info.st_gid) : nil)
             let kind = info.st_mode & S_IFMT
-            let threshold = zipWriter?.singleBlockLimit(name: addition.path, mode: mode, size: UInt64(max(0, info.st_size)))
-                ?? DeflateBlock.size
-            let stream = zipWriter?.supportsBatchStream(name: addition.path, mode: mode, size: UInt64(max(0, info.st_size))) == true
+            route = zipWriter?.route(name: addition.path, mode: mode, size: UInt64(max(0, info.st_size)))
+            let threshold = route?.singleBlockLimit ?? DeflateBlock.size
+            let stream = route?.supportsBatchStream == true
                 || sevenZipWriter?.supportsStreamEntry(size: UInt64(max(0, info.st_size))) == true
                 || sevenZipWriter?.hasEarlyEntry(index: index) == true
             if kind == S_IFDIR || (kind == S_IFREG && ((info.st_size > threshold && !stream) || zipWriter?.encryptsWithZipCrypto == true)) {
@@ -767,11 +774,13 @@ extension ArchiveWriter {
                                           signature: Self.linkSignature(info), path: name)
             }
         }
-        let zip = try zipWriter?.makeEntry(name: name, mode: mode, size: size, date: date, atime: atime, owners: owners)
+        let zip = try route.flatMap {
+            try zipWriter?.makeEntry(name: name, mode: mode, size: size, date: date, atime: atime, owners: owners, method: $0.method)
+        }
         let entry = BatchEntry(index: index, addition: addition, name: name, mode: mode, size: size,
-                               date: date, atime: atime, owners: owners, hardLink: hardLink, inline: inline, zip: zip)
+                               date: date, atime: atime, owners: owners, hardLink: hardLink, inline: inline, zip: zip, route: route)
         let job = mode.isRegularFileMode ? FileJob(index: index, addition: addition, path: cPath,
-            expected: DiskSignature(info), size: Int(size), deflate: zip?.method == .deflate, limiter: limiter) : nil
+            expected: DiskSignature(info), size: Int(size), deflate: route?.method == .deflate, limiter: limiter) : nil
         return .entry(entry, job)
     }
 
@@ -782,10 +791,11 @@ extension ArchiveWriter {
                                   receiveStream: (BatchEntry, FileJob) throws -> Void,
                                   receive: (BatchEntry, Prefetched?) throws -> Void) throws {
         if let zipWriter {
-            if let job, entry.size > zipWriter.singleBlockLimit(name: entry.name, mode: entry.mode, size: entry.size) {
-                try zipWriter.submitLarge(entry.zip!, file: job, attribution: entry.attribution, emit: emit)
+            if let job, entry.exceedsSingleBlock {
+                try zipWriter.submitLarge(entry.zip!, route: entry.route, file: job, attribution: entry.attribution, emit: emit)
             } else {
-                try zipWriter.submit(job, entry: entry.zip!, attribution: entry.attribution, weight: entry.inputBytes, emit: emit)
+                try zipWriter.submit(job, entry: entry.zip!, route: entry.route, attribution: entry.attribution,
+                                     weight: entry.inputBytes, emit: emit)
             }
         } else if let sevenZipWriter {
             if let job, sevenZipWriter.supportsStreamEntry(size: entry.size) || sevenZipWriter.hasEarlyEntry(index: entry.index) {
@@ -882,7 +892,7 @@ extension ArchiveWriter {
                 pendingBatch.removeFirst()
                 do { try meter?.advance(entry.hardLink == nil ? entry.inputBytes : 0) }
                 catch { throw AdditionEventFailure(underlying: error) }
-                if entry.zip != nil, entry.size > zipWriter!.singleBlockLimit(name: entry.name, mode: entry.mode, size: entry.size) {
+                if entry.exceedsSingleBlock {
                     try replayProgress(for: entry, events: events)
                 } else {
                     try additionEvent(.progress(index: entry.index, .init(completedBytes: entry.inputBytes, totalBytes: entry.inputBytes)), events)

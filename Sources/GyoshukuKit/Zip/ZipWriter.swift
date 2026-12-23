@@ -530,8 +530,8 @@ final class ZipWriter {
                       method: compression(name: name, mode: mode, size: size))
     }
 
-    private func makeEntry(name: String, mode: UInt16, size: UInt64, date: Date, atime: Date?,
-                           owners: (UInt32, UInt32)?, method: CompressionMethod) throws -> ZipRecords.Entry {
+    func makeEntry(name: String, mode: UInt16, size: UInt64, date: Date, atime: Date?,
+                   owners: (UInt32, UInt32)?, method: CompressionMethod) throws -> ZipRecords.Entry {
         let dos = ZipRecords.dosDate(date)
         var entry = ZipRecords.Entry(name: Data(name.utf8), method: method,
             mtime: try ZipRecords.timestamp(date), atime: try ZipRecords.timestamp(atime ?? date),
@@ -782,10 +782,6 @@ final class ZipWriter {
         route(name: name, mode: mode, size: size).singleBlockLimit
     }
 
-    func supportsBatchStream(name: String, mode: UInt16, size: UInt64) -> Bool {
-        route(name: name, mode: mode, size: size).supportsBatchStream
-    }
-
     // 先行の候補を探す走査は全項目を見る。小さい項目は、名前を調べる前に大きさだけで断る。
     func supportsEarlyEntry(name: String, mode: UInt16, size: UInt64) -> Bool {
         allowsEarlyEntry(size: size) && route(name: name, mode: mode, size: size).supportsEarlyEntry
@@ -816,9 +812,10 @@ final class ZipWriter {
     }
 
     // job が nil の項目（directory・symlink）は worker を通さず、tag だけが順に emit される。
-    func submit(_ job: FileJob?, entry: ZipRecords.Entry, attribution: AdditionAttribution, weight: UInt64,
+    // 一括追加は準備で決めた route を渡す。省けば entry の方式と大きさから同じ値を求める。
+    func submit(_ job: FileJob?, entry: ZipRecords.Entry, route: EntryRoute? = nil, attribution: AdditionAttribution, weight: UInt64,
                 emit: (Tag, Prefetched?) throws -> Void) throws {
-        let route = self.route(method: entry.method, mode: entry.mode, size: entry.size)
+        let route = route ?? self.route(method: entry.method, mode: entry.mode, size: entry.size)
         let method = route.method
         let streamed = route.streamed
         let aes = try keyInput(for: entry)
@@ -840,8 +837,9 @@ final class ZipWriter {
     }
 
     // 同じ窓へ複数 block を投入する。入力の組立前に空きを作るので、組立中も t × block の枠内。
-    func submitLarge(_ entry: ZipRecords.Entry, file: FileJob, attribution: AdditionAttribution,
+    func submitLarge(_ entry: ZipRecords.Entry, route: EntryRoute? = nil, file: FileJob, attribution: AdditionAttribution,
                      emit: (Tag, Prefetched?) throws -> Void) throws {
+        let route = route ?? self.route(method: entry.method, mode: entry.mode, size: entry.size)
         Self.testingBeforeBatchBlocks?(attribution.index, entryPipeline?.pendingCount ?? pipeline.pendingCount, pendingInputBytes)
         if entryPipeline != nil {
             if let earlyEntry, earlyEntry.index == file.index {
@@ -857,10 +855,10 @@ final class ZipWriter {
                     tag, result in try self.emitEntry(tag, result, batchEmit: emit)
                 }
                 self.earlyEntry = nil
-            } else if route(method: entry.method, mode: entry.mode, size: entry.size).splitsIntoPieces {
+            } else if route.splitsIntoPieces {
                 try submitPieces(entry, file: file, attribution: attribution, emit: emit)
             } else {
-                try submit(file, entry: entry, attribution: attribution, weight: entry.size, emit: emit)
+                try submit(file, entry: entry, route: route, attribution: attribution, weight: entry.size, emit: emit)
             }
             return
         }
