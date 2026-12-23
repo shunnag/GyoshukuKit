@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 // APPNOTE の公開 byte 表だけから構築する。local と central は別々に組み立てる。
 enum ZipRecords {
@@ -53,10 +54,22 @@ enum ZipRecords {
         return UInt32(bitPattern: Int32(seconds))
     }
 
+    // 項目ごとに Calendar を作らないように、最後に使った時間帯の一つを残す。時間帯が変われば作り直すので、
+    // 長く動く process でも TimeZone.current の変化に従う。lock の中では取り出すだけで、計算は写しで行う。
+    private static let gregorian = Mutex<(timeZone: TimeZone, calendar: Calendar)?>(nil)
+
+    private static func gregorianCalendar(in timeZone: TimeZone) -> Calendar {
+        gregorian.withLock { cached in
+            if let cached, cached.timeZone == timeZone { return cached.calendar }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            cached = (timeZone, calendar)
+            return calendar
+        }
+    }
+
     static func dosDate(_ date: Date, timeZone: TimeZone = .current) -> (time: UInt16, date: UInt16) {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let c = gregorianCalendar(in: timeZone).dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         guard let year = c.year, year >= 1980 else { return (0, 0x21) }
         guard year <= 2107 else { return (0xBF7D, 0xFF9F) }
         return (
@@ -137,6 +150,21 @@ enum ZipRecords {
                 result.append(field(ExtraID.winZipAES, aes))
             }
             return result
+        }
+
+        // 長さだけが要る呼出し側のために、直列化せずに名前と extras(local:) の field から数える。
+        // extras / local / central の構成を変えるときはここも合わせる（ZipRecordLengthTests が両者の一致を確かめる）。
+        var localHeaderLength: Int {
+            FixedLength.local + name.count + (needsSize64 || reservedZIP64 ? 4 + 16 : 0) + commonExtraLength(timestamp: 9)
+        }
+
+        var centralLength: Int {
+            let zip64 = (size >= limit ? 8 : 0) + (compressedSize >= limit ? 8 : 0) + (offset >= limit ? 8 : 0)
+            return FixedLength.central + name.count + (zip64 > 0 ? 4 + zip64 : 0) + commonExtraLength(timestamp: 5)
+        }
+
+        private func commonExtraLength(timestamp: Int) -> Int {
+            4 + timestamp + (owners != nil ? 4 + 11 : 0) + (aesVersion != nil ? 4 + 7 : 0)
         }
 
         func local() -> Data {

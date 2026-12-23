@@ -69,20 +69,19 @@ enum ZipCentralDirectory {
                 + (bytes.le32(cursor + 20) == UInt32.max ? 8 : 0)
         }
 
+        func extraRange(at cursor: Int) -> Range<Int> {
+            let start = cursor + ZipRecords.FixedLength.central + nameLength
+            return start..<(start + extraLength)
+        }
+
+        // 最初の ZIP64 field だけを見る。短くても後ろの field は探さない。
         func localOffset(bytes: Data, at cursor: Int) throws -> UInt64 {
             guard localOffset32 == UInt32.max else { return UInt64(localOffset32) }
-            var index = cursor + ZipRecords.FixedLength.central + nameLength
-            let end = index + extraLength
-            while end - index >= 4 {
-                let length = Int(bytes.le16(index + 2))
-                guard length <= end - index - 4 else { break }
-                if bytes.le16(index) == ZipRecords.ExtraID.zip64 {
-                    guard length >= zip64OffsetPosition + 8 else { break }
-                    return bytes.le64(index + 4 + zip64OffsetPosition)
-                }
-                index += 4 + length
+            guard let field = ZipRebuild.firstExtra(id: ZipRecords.ExtraID.zip64, in: bytes, range: extraRange(at: cursor)),
+                  field.count >= 4 + zip64OffsetPosition + 8 else {
+                throw UpdaterError.invalidArchive("CD の ZIP64 local-header offset がありません")
             }
-            throw UpdaterError.invalidArchive("CD の ZIP64 local-header offset がありません")
+            return bytes.le64(field.lowerBound + 4 + zip64OffsetPosition)
         }
     }
 
@@ -126,9 +125,7 @@ enum ZipCentralDirectory {
             guard record.recordRange.upperBound <= centralOffset else {
                 throw UpdaterError.invalidArchive("CD の開始位置が local record の終端より前です: \(entry.name)")
             }
-            let extraStart = cursor + fixedLength + header.nameLength
-            let extra = bytes.subdata(in: extraStart..<(extraStart + header.extraLength))
-            let hasZIP64 = ZipRebuild.extraFields(extra).contains { $0.id == ZipRecords.ExtraID.zip64 }
+            let hasZIP64 = ZipRebuild.containsExtra(id: ZipRecords.ExtraID.zip64, in: bytes, range: header.extraRange(at: cursor))
             guard hasZIP64 == record.centralHasZIP64Extra else {
                 throw UpdaterError.invalidArchive("CD の ZIP64 extra の解釈が KaitoKit と一致しません: \(entry.name)")
             }
@@ -155,7 +152,7 @@ enum ZipCentralDirectory {
         private var fixed = Data()
         private var variableRemaining = 0
 
-        // Swift 6.3 は private の stored property を持つ struct の memberwise init を private にする。
+        // 呼出側が渡すのは件数だけ。private の状態を持つ struct の memberwise init の可視性は compiler の版で違うので、init を明示する。
         init(expectedCount: UInt64) { self.expectedCount = expectedCount }
 
         mutating func consume(_ bytes: Data) throws {

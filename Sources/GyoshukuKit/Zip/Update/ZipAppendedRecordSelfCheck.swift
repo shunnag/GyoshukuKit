@@ -73,11 +73,13 @@ enum ZipAppendedRecordSelfCheck {
             for (index, entry) in entries.enumerated() {
                 let parsed = reader.entries[index]
                 let rel = entry.offset - recordBase
+                // 実際に書いた header の byte と長さは上の loop で照合済み。
+                let payload = rel + UInt64(entry.localHeaderLength)
                 guard parsed.rawName.bytes.elementsEqual(entry.name), parsed.compressedSize == entry.compressedSize,
                       parsed.uncompressedSize == entry.size,
                       let layout = try reader.zipRawRecordLayout(at: index),
-                      layout.recordRange == rel..<(rel + UInt64(entry.local().count) + entry.compressedSize),
-                      layout.payloadRange.lowerBound == rel + UInt64(entry.local().count),
+                      layout.recordRange == rel..<(payload + entry.compressedSize),
+                      layout.payloadRange.lowerBound == payload,
                       !layout.hasDataDescriptor else {
                     throw UpdaterError.invalidArchive("追加 record の解釈が一致しません")
                 }
