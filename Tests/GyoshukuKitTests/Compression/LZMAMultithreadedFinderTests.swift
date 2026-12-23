@@ -91,13 +91,21 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
         }
     }
 
-    func testEveryPresetCompactsBeyondTwoWindows() throws {
-        for dictionary in [4096, 1 << 20] {
+    func testEveryPresetCompactsBeyondTwoWindows() throws { try verifyPresetsCompactBeyondTwoWindows(full: false) }
+
+    func testEveryPresetCompactsBeyondTwoWindowsFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyPresetsCompactBeyondTwoWindows(full: true)
+    }
+
+    // 既定は小さい辞書と、浅い HC4・深い HC4・BT4 の代表だけにする。1 MiB の辞書と残りの preset は FullSize で見る。
+    private func verifyPresetsCompactBeyondTwoWindows(full: Bool) throws {
+        for dictionary in full ? [4096, 1 << 20] : [4096] {
             let window = dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
                 + LZMAEncodingEngine.lookahead + 65536
             let input = LZMAEncoderCorpus.mixed(size: 2 * window + 777)
-            for level in 0...9 {
-                for extreme in [false, true] {
+            for level in full ? Array(0...9) : [0, 3, 6] {
+                for extreme in full ? [false, true] : [false] {
                     var properties = LZMAEncoderProperties.preset(level, extreme: extreme)
                     properties.dictSize = dictionary
                     let expected = try encode(input, properties: properties, width: 65537, threads: 1, unknownSize: true)
@@ -109,8 +117,16 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
         }
     }
 
-    func testLookaheadFinishAndCompactionAtSmallAndLargeDictionaries() throws {
-        for dictionary in [4096, 1 << 20] {
+    func testLookaheadFinishAndCompactionAtSmallAndLargeDictionaries() throws { try verifyLookaheadFinishAndCompaction(full: false) }
+
+    func testLookaheadFinishAndCompactionAtSmallAndLargeDictionariesFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyLookaheadFinishAndCompaction(full: true)
+    }
+
+    // 既定は小さい辞書だけにし、1 MiB の辞書は FullSize で見る。
+    private func verifyLookaheadFinishAndCompaction(full: Bool) throws {
+        for dictionary in full ? [4096, 1 << 20] : [4096] {
             for level in [0, 3, 6] {
                 var properties = LZMAEncoderProperties.preset(level)
                 properties.dictSize = dictionary
