@@ -17,8 +17,8 @@ private import Darwin
 /// 全体の open による検証へ戻してよいのは K5 が baseNotSpliceable を返した場合だけ。
 /// thread-safe ではない。失敗後は再利用できず、deinit は未完了の出力を削除する。
 public final class CompressedTarUpdater: ArchiveEditing {
-    // Swift 6.3 の @TaskLocal は展開した `$` の宣言に @_spi を付けないため、SPI の型を使う試験用の値は
-    // 他の updater と同じく internal にする（試験は @testable import で使う）。
+    // 試験用の Fault・Stage と task-local は、他の updater の Fault と同じく internal にする。使うのは
+    // @testable import する試験（KaitoFinder の試験を含む）だけ。Swift 6.4 は @_spi も受け付けるが、公開する理由がない。
     enum Fault: Sendable {
         case trailerCRC, missingDictionaryProtection, dropBzip2Stream, xzIndexLength, dropXZBlock,
              flipEncodedByte, shiftLedger, flipReusedByte
