@@ -206,12 +206,20 @@ final class BatchLargeFileTests: XCTestCase {
         }
     }
 
-    func testMixedSizesMatchItemBytesAllZIPMethodsAndThreads() throws {
+    func testMixedSizesMatchItemBytesAllZIPMethodsAndThreads() throws { try verifyMixedSizes(full: false) }
+
+    func testMixedSizesMatchItemBytesAllZIPMethodsAndThreadsFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyMixedSizes(full: true)
+    }
+
+    // 大きさの境界と全方式は既定でも通す。10と36 threadはFullSizeで見る。
+    private func verifyMixedSizes(full: Bool) throws {
         let root = try TestSupport.directory("batch-large-matrix")
         defer { try? FileManager.default.removeItem(at: root) }
         let items = try inputs(root, sizes: [13, S.mib - 1, S.mib, S.mib + 1, 2 * S.mib + 3, 3 * S.mib, 17 * S.mib])
         for method: CompressionMethod in [.stored, .deflate, .bzip2, .lzma, .xz, .zstd, .ppmd] {
-            for threads in [1, 4, 10, 36] {
+            for threads in full ? [1, 4, 10, 36] : [1, 4] {
                 let options = WriterOptions(compressionMethod: method, useCompressionHeuristic: false, compressionThreads: threads)
                 var expected: Data?
                 for observed in [nil, false, true] as [Bool?] {
