@@ -27,20 +27,64 @@ final class ZipWriter {
     private let salt: () throws -> Data
     private let aesPassword: Data?
     private let entryCompressor: ZipEntryCompressor
-    private let entryPipeline: OrderedChunkPipeline<EntryJob, EncodedEntry, Tag>?
+    private let entryPipeline: OrderedChunkPipeline<EntryInput, EncodedEntry, Tag>?
     private let entryCancellation = CompressionCancellation()
-    private var earlyEntry: (index: Int, ticket: OrderedChunkPipeline<EntryJob, EncodedEntry, Tag>.Early)?
-    private struct EntryJob: Sendable {
-        let data: Data?
-        let file: FileJob?
-        let name: String
+    private var earlyEntry: (index: Int, ticket: OrderedChunkPipeline<EntryInput, EncodedEntry, Tag>.Early)?
+
+    // 項目ごとに一度だけ決める経路。各呼出側はこの値を読み、名前・設定から判定し直さない。
+    struct EntryRoute: Equatable, Sendable {
         let method: CompressionMethod
-        let spool: OrderedEntrySpool?
-        var streamed = false
-        var xzBlock = false
-        var zstdFrame = false
+        /// 項目窓の一枠が入力全体を保持する上限。
+        let slotLimit: Int
+        /// 一枠に収まらない通常ファイル。worker が読みながら圧縮し、disk spool へ運ぶ。
+        let streamed: Bool
+        /// 項目別の追加が入力を読み切り、項目窓へ渡す。
+        let usesEntryWindow: Bool
+        /// 一括追加が一つの job か block で先読みする上限。
+        let singleBlockLimit: Int
+        /// singleBlockLimit を超えても、項目別の追加へ戻さず一括追加の窓へ流せる。
+        let supportsBatchStream: Bool
+        /// singleBlockLimit を超える項目を、XZ の片か Zstandard の独立 frame に分けて窓へ渡す。
+        let splitsIntoPieces: Bool
+        /// 一括追加の最長の項目として、前の項目より先に圧縮を始められる。
+        let supportsEarlyEntry: Bool
+    }
+
+    // 項目窓の job。種類ごとに worker が要る値だけを運ぶ。
+    private enum EntryJob: Sendable {
+        /// 項目別の追加が読み終えた入力。spool が無ければ無圧縮のまま返す。
+        case buffered(Data, name: String, method: CompressionMethod, spool: OrderedEntrySpool?)
+        /// 一括追加の一枠に収まる file。worker が全体を読んでから、buffered と同じく圧縮する。
+        case file(FileJob, method: CompressionMethod, spool: OrderedEntrySpool?)
+        /// 一枠を超える file。worker が読みながら圧縮し、全入力を保持しない。
+        case streamed(FileJob, method: CompressionMethod, spool: OrderedEntrySpool)
+        case xzPiece(Data, AdditionAttribution)
+        case zstdFrame(Data, AdditionAttribution)
+        /// 先行した項目の鍵。圧縮結果は early の job が運ぶ。
+        case keysOnly(AdditionAttribution)
+
+        var spool: OrderedEntrySpool? {
+            switch self {
+            case let .buffered(_, _, _, spool), let .file(_, _, spool): spool
+            case let .streamed(_, _, spool): spool
+            case .xzPiece, .zstdFrame, .keysOnly: nil
+            }
+        }
+
+        /// 失敗を帰属させる一括追加の項目。項目別の追加には無い。
+        var attribution: AdditionAttribution? {
+            switch self {
+            case .buffered: nil
+            case let .file(file, _, _), let .streamed(file, _, _):
+                AdditionAttribution(index: file.index, addition: file.addition)
+            case let .xzPiece(_, attribution), let .zstdFrame(_, attribution), let .keysOnly(attribution): attribution
+            }
+        }
+    }
+    // 鍵導出は種類によらず、worker の最初に行う。
+    private struct EntryInput: Sendable {
+        let job: EntryJob
         var aes: ZipAESEncryptor.KeyInput? = nil
-        var keysOnly = false
     }
     private struct EncodedEntry: Sendable {
         let spool: OrderedEntrySpool?
@@ -83,53 +127,62 @@ final class ZipWriter {
         let xzEncoder = options.compressionMethod == .xz
             ? Self.testingBatchXZEncoder ?? (try? LZMAWriterConfiguration(options: options))?.encoder : nil
         entryPipeline = entryThreads > 1 && options.compressionMethod != .deflate && options.compressionMethod != .stored
-            ? OrderedChunkPipeline(threads: entryThreads) { job in
+            ? OrderedChunkPipeline(threads: entryThreads) { input in
+                // 一枠が保持する入力の圧縮。無圧縮と空の項目は spool を持たず、入力をそのまま返す。
+                func encode(_ data: Data, name: String, method: CompressionMethod, spool: OrderedEntrySpool?,
+                            aes: ZipAESEncryptor.KeyMaterial?) throws -> EncodedEntry {
+                    guard let spool else { return EncodedEntry(spool: nil, data: data, crc: updateCRC(0, data), aes: aes) }
+                    var offset = 0
+                    let crc = try ZipEntryCompressor(options: resolvedWorkerOptions, inlineSingleThread: true)
+                        .compress(name: name, size: UInt64(data.count), method: method,
+                            read: { count in
+                                try cancellation.check()
+                                let end = min(data.count, offset + count)
+                                defer { offset = end }
+                                return data.subdata(in: offset..<end)
+                            }, emit: { bytes in
+                                try cancellation.check()
+                                try spool.append(bytes)
+                            })
+                    return EncodedEntry(spool: spool, data: Data(), crc: crc, aes: aes)
+                }
                 do {
-                    let aes = try job.aes?.derive()
-                    if job.keysOnly { return EncodedEntry(spool: nil, data: Data(), crc: 0, aes: aes) }
-                    // 大きいXZも項目と同じ窓の葉workerで圧縮し、内側の待機workerを作らない。
-                    if job.xzBlock, let data = job.data, let xzEncoder {
+                    let aes = try input.aes?.derive()
+                    switch input.job {
+                    case .keysOnly:
+                        return EncodedEntry(spool: nil, data: Data(), crc: 0, aes: aes)
+                    case let .xzPiece(data, _):
+                        // 大きいXZも項目と同じ窓の葉workerで圧縮し、内側の待機workerを作らない。
+                        // 項目窓は XZ の設定を解決できたときだけ作るので、encoder は必ずある。
+                        guard let xzEncoder else { throw WriterError.invalidState }
                         try cancellation.check()
                         return EncodedEntry(spool: nil, data: Data(), crc: updateCRC(0, data),
                                             xzBlock: try xzEncoder(data), aes: aes)
-                    }
-                    if job.zstdFrame, let data = job.data {
+                    case let .zstdFrame(data, _):
                         try cancellation.check()
                         return EncodedEntry(spool: nil, data: try ZstdFrameEncoder.encode(data, level: options.zstdLevel), crc: 0, aes: aes)
-                    }
-                    let parallelFinder = job.streamed && job.method == .lzma && finderReservation.acquire()
-                    defer { if parallelFinder { finderReservation.release() } }
-                    var jobOptions = resolvedWorkerOptions
-                    if parallelFinder { jobOptions.compressionThreads = 2 }
-                    let compressor = ZipEntryCompressor(options: jobOptions, inlineSingleThread: true)
-                    // 大項目は窓の codec 一つで stream 圧縮し、全入力を保持せず disk spool へ運ぶ。
-                    if job.streamed, let file = job.file {
+                    case let .streamed(file, method, spool):
+                        // 大項目は窓の codec 一つで stream 圧縮し、全入力を保持せず disk spool へ運ぶ。
+                        let parallelFinder = method == .lzma && finderReservation.acquire()
+                        defer { if parallelFinder { finderReservation.release() } }
+                        var jobOptions = resolvedWorkerOptions
+                        if parallelFinder { jobOptions.compressionThreads = 2 }
+                        let compressor = ZipEntryCompressor(options: jobOptions, inlineSingleThread: true)
                         let crc = try file.withReader { read in
-                            try compressor.compress(name: job.name, size: UInt64(file.size), method: job.method,
+                            try compressor.compress(name: file.addition.path, size: UInt64(file.size), method: method,
                                 read: { try cancellation.check(); return try read($0) },
-                                emit: { try cancellation.check(); try job.spool!.append($0) })
+                                emit: { try cancellation.check(); try spool.append($0) })
                         }
-                        return EncodedEntry(spool: job.spool, data: Data(), crc: crc, aes: aes)
+                        return EncodedEntry(spool: spool, data: Data(), crc: crc, aes: aes)
+                    case let .file(file, method, spool):
+                        let data = try file.run { _ in throw WriterError.invalidState }.data
+                        return try encode(data, name: file.addition.path, method: method, spool: spool, aes: aes)
+                    case let .buffered(data, name, method, spool):
+                        return try encode(data, name: name, method: method, spool: spool, aes: aes)
                     }
-                    let data = try job.file.map { try $0.run { _ in throw WriterError.invalidState }.data } ?? job.data!
-                    if job.method == .stored || data.isEmpty {
-                        return EncodedEntry(spool: nil, data: data, crc: updateCRC(0, data), aes: aes)
-                    }
-                    var offset = 0
-                    let crc = try compressor.compress(name: job.name, size: UInt64(data.count), method: job.method,
-                        read: { count in
-                            try cancellation.check()
-                            let end = min(data.count, offset + count)
-                            defer { offset = end }
-                            return data.subdata(in: offset..<end)
-                        }, emit: { bytes in
-                            try cancellation.check()
-                            try job.spool!.append(bytes)
-                        })
-                    return EncodedEntry(spool: job.spool, data: Data(), crc: crc, aes: aes)
                 } catch {
-                    job.spool?.close()
-                    if let file = job.file { throw additionFailure(error, index: file.index, addition: file.addition) }
+                    input.job.spool?.close()
+                    if let item = input.job.attribution { throw additionFailure(error, index: item.index, addition: item.addition) }
                     throw error
                 }
             } : nil
@@ -239,11 +292,9 @@ final class ZipWriter {
     func add(name: String, mode: UInt16, size: UInt64, date: Date, atime: Date?, owners: (UInt32, UInt32)?,
              read: (Int) throws -> Data) throws {
         try Task.checkCancellation()
-        let method = compression(name: name, mode: mode, size: size)
-        if let entryPipeline, !(encryptsWithZipCrypto && mode.isRegularFileMode && (method == .stored || size == 0)),
-           size <= (method == .stored ? DeflateBlock.size : EntryCompressionConfiguration.inputLimit),
-           !prefersPieceParallelism(method: method, size: size),
-           !(method == .bzip2 && size > UInt64(ParallelBzip2StreamEncoder.entryWindowLimit(level: options.bzip2Level))) {
+        let route = self.route(name: name, mode: mode, size: size)
+        let method = route.method
+        if let entryPipeline, route.usesEntryWindow {
             try submitWaitingEntry()
             try entryPipeline.waitForCapacity(emit: emitEntry)
             let entry = try makeEntry(name: name, mode: mode, size: size, date: date, atime: atime, owners: owners, method: method)
@@ -264,8 +315,9 @@ final class ZipWriter {
                 let spool = method == .stored || size == 0 ? nil
                     : try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "zip-entry")
                 let aes = try keyInput(for: entry)
-                try entryPipeline.submit(EntryJob(data: input, file: nil, name: name, method: method, spool: spool, aes: aes), tag: Tag(entry: entry, crc: nil),
-                    weight: size, inline: aes == nil && (method == .stored || size == 0 || (method == .zstd && size < 64 << 10)), emit: emitEntry)
+                try entryPipeline.submit(EntryInput(job: .buffered(input, name: name, method: method, spool: spool), aes: aes),
+                    tag: Tag(entry: entry, crc: nil), weight: size,
+                    inline: aes == nil && (method == .stored || size == 0 || (method == .zstd && size < 64 << 10)), emit: emitEntry)
             }
             return
         }
@@ -314,7 +366,7 @@ final class ZipWriter {
         let spool = try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "zip-entry")
         // 待機中の AES の salt も、後続項目の salt より先に投入側で確保する。
         let aes = try keyInput(for: waiting.entry)
-        try entryPipeline!.submit(EntryJob(data: waiting.input, file: nil, name: waiting.name, method: waiting.entry.method, spool: spool, aes: aes),
+        try entryPipeline!.submit(EntryInput(job: .buffered(waiting.input, name: waiting.name, method: waiting.entry.method, spool: spool), aes: aes),
             tag: Tag(entry: waiting.entry, crc: nil), weight: UInt64(waiting.input.count), emit: emitEntry)
     }
 
@@ -534,18 +586,6 @@ final class ZipWriter {
         }
     }
 
-    // 速さ優先の中サイズも項目内へcoreを渡し、項目worker一つで片を逐次にしない。
-    private func prefersPieceParallelism(method: CompressionMethod, size: UInt64) -> Bool {
-        guard options.prefersSpeed else { return false }
-        switch method {
-        case .xz: return size > UInt64((try? LZMAWriterConfiguration(options: options, size: size).pieceSize) ?? Int.max)
-        case .zstd:
-            guard let configuration = try? ZstdWriterConfiguration.zip(options: options), !configuration.streaming else { return false }
-            return size > UInt64(configuration.chunkSize)
-        default: return false
-        }
-    }
-
     // 完成済みの単一 block は、既存と同じ header/data を一度の write で出力する。
     func emitComplete(_ source: ZipRecords.Entry, data: Data, crc: UInt32, attribution: AdditionAttribution? = nil,
                       aes keys: ZipAESEncryptor.KeyMaterial? = nil) throws {
@@ -628,12 +668,78 @@ final class ZipWriter {
         try output.seek(toOffset: position)
     }
 
+    // MARK: 項目の経路
+
+    // 項目別・再帰・一括の追加が同じ方式を選ぶための唯一の定義。
     private func compression(name: String, mode: UInt16, size: UInt64) -> CompressionMethod {
         guard size > 0, mode.isRegularFileMode else { return .stored }
         if options.useCompressionHeuristic {
             if CompressedContent.contains(name) { return .stored }
         }
         return options.compressionMethod
+    }
+
+    func route(name: String, mode: UInt16, size: UInt64) -> EntryRoute {
+        route(method: compression(name: name, mode: mode, size: size), mode: mode, size: size)
+    }
+
+    // 上限の比較をここに集める。片の設定は一度だけ解決し、解決できないときの fallback は判定ごとに違う。
+    private func route(method: CompressionMethod, mode: UInt16, size: UInt64) -> EntryRoute {
+        let inputLimit = EntryCompressionConfiguration.inputLimit
+        // stored は従来の1 MiB先読みかstream経路を使い、完成recordの複製を有界にする。
+        let slotLimit = method == .stored ? DeflateBlock.size : inputLimit
+        let streamed = mode.isRegularFileMode && size > UInt64(slotLimit)
+        guard entryPipeline != nil else {
+            // 項目窓を持たない deflate / stored の指定は、block 窓が deflate の block 幅、stored の既定幅まで先読みする。
+            // 他の codec は項目窓が無ければ先読みせず、項目別の追加で逐次に書く。
+            let usesBlocks = options.compressionMethod == .deflate || options.compressionMethod == .stored
+            return EntryRoute(method: method, slotLimit: slotLimit, streamed: streamed, usesEntryWindow: false,
+                singleBlockLimit: !usesBlocks ? 0 : method == .deflate ? deflateBlockSize : DeflateBlock.size,
+                supportsBatchStream: method == .deflate || options.compressionMethod == .stored,
+                splitsIntoPieces: false, supportsEarlyEntry: false)
+        }
+        // 項目別の追加が項目窓を使う上限。超える項目は窓を drain し、内側の並列へ渡す。
+        var windowLimit = slotLimit
+        var singleBlockLimit = slotLimit
+        var supportsBatchStream = true
+        var splitsIntoPieces = false
+        switch method {
+        case .bzip2:
+            // 大項目の一括disk追加も、項目workerを経ず内側のblock並列へ渡す。
+            singleBlockLimit = min(inputLimit, ParallelBzip2StreamEncoder.entryWindowLimit(level: options.bzip2Level))
+            windowLimit = singleBlockLimit
+            supportsBatchStream = false
+        case .xz:
+            let pieceSize = try? LZMAWriterConfiguration(options: options, size: size).pieceSize
+            // 速さ優先の中サイズも項目内へcoreを渡し、項目worker一つで片を逐次にしない。
+            if options.prefersSpeed {
+                singleBlockLimit = min(inputLimit, pieceSize ?? inputLimit)
+                windowLimit = singleBlockLimit
+            }
+            // XZ の片が項目入力の予約を超える設定は、既存の内部並列へ戻す。
+            supportsBatchStream = (pieceSize ?? Int.max) <= inputLimit
+            splitsIntoPieces = true
+        case .zstd where options.prefersSpeed:
+            let configuration = try? ZstdWriterConfiguration.zip(options: options)
+            singleBlockLimit = min(inputLimit, configuration?.chunkSize ?? inputLimit)
+            splitsIntoPieces = configuration?.streaming == false
+            // 独立 frame の buffer が予算に入らず単一 frame へ戻す設定は、片に分けない。
+            if splitsIntoPieces { windowLimit = singleBlockLimit }
+            supportsBatchStream = configuration.map { $0.streaming || $0.chunkSize <= inputLimit } ?? false
+        case .stored, .deflate, .lzma, .zstd, .ppmd: break
+        }
+        // CRC が先に要る ZipCrypto のうち、codec を通らない項目は窓に入れず、その場で spool へ書く。
+        let needsCryptoSpool = encryptsWithZipCrypto && mode.isRegularFileMode && (method == .stored || size == 0)
+        return EntryRoute(method: method, slotLimit: slotLimit, streamed: streamed,
+            usesEntryWindow: !needsCryptoSpool && size <= UInt64(windowLimit), singleBlockLimit: singleBlockLimit,
+            supportsBatchStream: supportsBatchStream, splitsIntoPieces: splitsIntoPieces,
+            supportsEarlyEntry: allowsEarlyEntry(size: size)
+                && (method == .lzma || method == .ppmd || (method == .zstd && !options.prefersSpeed)))
+    }
+
+    private func allowsEarlyEntry(size: UInt64) -> Bool {
+        options.resolvedCompressionThreads >= 4 && entryPipeline != nil && !encryptsWithZipCrypto
+            && size > UInt64(EntryCompressionConfiguration.inputLimit)
     }
 
     // MARK: 出力 buffer
@@ -672,49 +778,17 @@ final class ZipWriter {
     // MARK: 一括追加
 
     // bzip2 / LZMA / XZ / Zstandard / PPMd の一括追加も有界の項目窓を共有する。
-    // deflate は指定の block 幅、stored は既定の block 幅まで先読みする。
     func singleBlockLimit(name: String, mode: UInt16, size: UInt64) -> Int {
-        let method = compression(name: name, mode: mode, size: size)
-        // stored は従来の1 MiB先読みかstream経路を使い、完成recordの複製を有界にする。
-        if method == .stored, entryPipeline != nil { return DeflateBlock.size }
-        switch options.compressionMethod {
-        case .bzip2:
-            // 大項目の一括disk追加も、項目workerを経ず内側のblock並列へ渡す。
-            return entryPipeline == nil ? 0 : min(EntryCompressionConfiguration.inputLimit,
-                ParallelBzip2StreamEncoder.entryWindowLimit(level: options.bzip2Level))
-        case .xz where options.prefersSpeed:
-            return entryPipeline == nil ? 0 : min(EntryCompressionConfiguration.inputLimit,
-                (try? LZMAWriterConfiguration(options: options, size: size).pieceSize) ?? EntryCompressionConfiguration.inputLimit)
-        case .zstd where options.prefersSpeed:
-            return entryPipeline == nil ? 0 : min(EntryCompressionConfiguration.inputLimit,
-                (try? ZstdWriterConfiguration(options: options, streaming: true).chunkSize) ?? EntryCompressionConfiguration.inputLimit)
-        case .lzma, .xz, .zstd, .ppmd:
-            return entryPipeline == nil ? 0 : EntryCompressionConfiguration.inputLimit
-        case .stored, .deflate: break
-        }
-        return method == .deflate ? deflateBlockSize : DeflateBlock.size
+        route(name: name, mode: mode, size: size).singleBlockLimit
     }
 
     func supportsBatchStream(name: String, mode: UInt16, size: UInt64) -> Bool {
-        let method = compression(name: name, mode: mode, size: size)
-        if method == .deflate || options.compressionMethod == .stored { return true }
-        guard entryPipeline != nil, method != .bzip2 else { return false }
-        // XZ の片が項目入力の予約を超える設定は、既存の内部並列へ戻す。
-        if method == .xz {
-            return ((try? LZMAWriterConfiguration(options: options, size: size).pieceSize) ?? Int.max) <= EntryCompressionConfiguration.inputLimit
-        }
-        if method == .zstd, options.prefersSpeed {
-            guard let configuration = try? ZstdWriterConfiguration.zip(options: options) else { return false }
-            return configuration.streaming || configuration.chunkSize <= EntryCompressionConfiguration.inputLimit
-        }
-        return true
+        route(name: name, mode: mode, size: size).supportsBatchStream
     }
 
+    // 先行の候補を探す走査は全項目を見る。小さい項目は、名前を調べる前に大きさだけで断る。
     func supportsEarlyEntry(name: String, mode: UInt16, size: UInt64) -> Bool {
-        guard options.resolvedCompressionThreads >= 4, entryPipeline != nil, !encryptsWithZipCrypto,
-              size > UInt64(EntryCompressionConfiguration.inputLimit) else { return false }
-        let method = compression(name: name, mode: mode, size: size)
-        return method == .lzma || method == .ppmd || (method == .zstd && !options.prefersSpeed)
+        allowsEarlyEntry(size: size) && route(name: name, mode: mode, size: size).supportsEarlyEntry
     }
 
     func startEarlyEntry(_ file: FileJob) throws {
@@ -722,9 +796,9 @@ final class ZipWriter {
         let method = compression(name: file.addition.path, mode: FileMode.regular, size: UInt64(file.size))
         let ticket = try entryPipeline.startEarly(weight: UInt64(EntryCompressionConfiguration.inputLimit), borrowsThread: true) {
             do {
-                return EntryJob(data: nil, file: file, name: file.addition.path, method: method,
+                return EntryInput(job: .streamed(file, method: method,
                     spool: try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "zip-entry", diskBacked: true,
-                        maximumLength: OrderedEntrySpool.sevenZipMaximumLength(size: UInt64(file.size))), streamed: true)
+                        maximumLength: OrderedEntrySpool.sevenZipMaximumLength(size: UInt64(file.size)))))
             } catch { throw additionFailure(error, index: file.index, addition: file.addition) }
         }
         earlyEntry = (file.index, ticket)
@@ -744,19 +818,19 @@ final class ZipWriter {
     // job が nil の項目（directory・symlink）は worker を通さず、tag だけが順に emit される。
     func submit(_ job: FileJob?, entry: ZipRecords.Entry, attribution: AdditionAttribution, weight: UInt64,
                 emit: (Tag, Prefetched?) throws -> Void) throws {
-        let method = entry.method
+        let route = self.route(method: entry.method, mode: entry.mode, size: entry.size)
+        let method = route.method
+        let streamed = route.streamed
         let aes = try keyInput(for: entry)
         if let entryPipeline {
-            let limit = method == .stored ? DeflateBlock.size : EntryCompressionConfiguration.inputLimit
-            let streamed = weight > UInt64(limit)
-            let work = try job.map { file in
-                EntryJob(data: nil, file: file, name: attribution.addition.path, method: method,
-                         spool: (method == .stored && file.size <= DeflateBlock.size) || file.size == 0 ? nil
-                            : try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "zip-entry",
-                                                    diskBacked: streamed), streamed: streamed, aes: aes)
+            let work = try job.map { file -> EntryInput in
+                let spool = !streamed && (method == .stored || file.size == 0) ? nil
+                    : try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "zip-entry", diskBacked: streamed)
+                if streamed, let spool { return EntryInput(job: .streamed(file, method: method, spool: spool), aes: aes) }
+                return EntryInput(job: .file(file, method: method, spool: spool), aes: aes)
             }
             try entryPipeline.submit(work, tag: Tag(entry: nil, crc: nil, attribution: attribution,
-                verification: streamed ? job : nil), weight: min(weight, UInt64(limit)),
+                verification: streamed ? job : nil), weight: min(weight, UInt64(route.slotLimit)),
                 inline: aes == nil && ((method == .stored && !streamed) || weight == 0 || (method == .zstd && weight < 64 << 10))) {
                 tag, result in try self.emitEntry(tag, result, batchEmit: emit)
             }
@@ -773,8 +847,7 @@ final class ZipWriter {
             if let earlyEntry, earlyEntry.index == file.index {
                 if let aes = try keyInput(for: entry) {
                     // early 圧縮の開始時はまだ前方の salt が未確保。元の投入位置で同じ窓へ鍵 job を置く。
-                    try entryPipeline!.submit(EntryJob(data: nil, file: file, name: attribution.addition.path,
-                        method: entry.method, spool: nil, aes: aes, keysOnly: true),
+                    try entryPipeline!.submit(EntryInput(job: .keysOnly(attribution), aes: aes),
                         tag: Tag(entry: nil, crc: nil, attribution: attribution, keysOnly: true)) {
                         tag, result in try self.emitEntry(tag, result, batchEmit: emit)
                     }
@@ -784,8 +857,7 @@ final class ZipWriter {
                     tag, result in try self.emitEntry(tag, result, batchEmit: emit)
                 }
                 self.earlyEntry = nil
-            } else if entry.method == .xz || (entry.method == .zstd
-                && (try? ZstdWriterConfiguration.zip(options: options).streaming) == false) {
+            } else if route(method: entry.method, mode: entry.mode, size: entry.size).splitsIntoPieces {
                 try submitPieces(entry, file: file, attribution: attribution, emit: emit)
             } else {
                 try submit(file, entry: entry, attribution: attribution, weight: entry.size, emit: emit)
@@ -837,8 +909,7 @@ final class ZipWriter {
                     }
                     remaining -= UInt64(count)
                     if remaining == 0, try !read(1).isEmpty { throw WriterError.sourceChanged(attribution.addition.path) }
-                    try entryPipeline.submit(EntryJob(data: input, file: file, name: attribution.addition.path,
-                        method: entry.method, spool: nil, xzBlock: entry.method == .xz, zstdFrame: entry.method == .zstd,
+                    try entryPipeline.submit(EntryInput(job: entry.method == .xz ? .xzPiece(input, attribution) : .zstdFrame(input, attribution),
                         aes: first ? aes : nil), tag: Tag(entry: first ? entry : nil,
                         crc: remaining == 0 ? crc : nil, attribution: attribution, inputBytes: UInt64(count),
                         verification: remaining == 0 ? file : nil), weight: UInt64(count), emit: receive)

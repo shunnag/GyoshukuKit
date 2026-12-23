@@ -101,6 +101,17 @@ final class ZipEntryRouteTests: XCTestCase {
                 && !(method == .bzip2 && size > UInt64(ParallelBzip2StreamEncoder.entryWindowLimit(level: options.bzip2Level)))
         }
 
+        /// 項目窓の一枠が入力全体を保持する上限。項目別の add と一括追加の submit が別々に求めていた。
+        func slotLimit(_ method: CompressionMethod) -> Int {
+            method == .stored ? DeflateBlock.size : EntryCompressionConfiguration.inputLimit
+        }
+
+        /// submitLarge が片か独立 frame に分ける条件。
+        func splitsIntoPieces(_ method: CompressionMethod) -> Bool {
+            hasEntryPipeline && (method == .xz
+                || (method == .zstd && (try? ZstdWriterConfiguration.zip(options: options).streaming) == false))
+        }
+
         func decision(name: String, mode: UInt16, size: UInt64) -> Decision {
             let chosen = method(name: name, mode: mode, size: size)
             return .init(method: chosen, singleBlockLimit: singleBlockLimit(chosen, size: size),
@@ -108,12 +119,24 @@ final class ZipEntryRouteTests: XCTestCase {
         }
     }
 
-    /// 製品の判定。
+    /// 製品の経路のうち、一括追加が読む判定。名前から求める入口も同じ値を返す。
     private func decision(_ writer: ZipWriter, name: String, mode: UInt16, size: UInt64) throws -> Decision {
+        let route = writer.route(name: name, mode: mode, size: size)
         let method = try writer.makeEntry(name: name, mode: mode, size: size, date: TestSupport.date, atime: nil, owners: nil).method
-        return .init(method: method, singleBlockLimit: writer.singleBlockLimit(name: name, mode: mode, size: size),
-                     streams: writer.supportsBatchStream(name: name, mode: mode, size: size),
-                     early: writer.supportsEarlyEntry(name: name, mode: mode, size: size))
+        XCTAssertEqual(route.method, method, name)
+        XCTAssertEqual(route.singleBlockLimit, writer.singleBlockLimit(name: name, mode: mode, size: size), name)
+        XCTAssertEqual(route.supportsEarlyEntry, writer.supportsEarlyEntry(name: name, mode: mode, size: size), name)
+        return .init(method: route.method, singleBlockLimit: route.singleBlockLimit, streams: route.supportsBatchStream,
+                     early: route.supportsEarlyEntry)
+    }
+
+    /// 経路の残りの欄を、項目別の add と一括追加の submit / submitLarge がその場で求めていた値と比べる。
+    private func checkWindow(_ writer: ZipWriter, _ legacy: Legacy, name: String, mode: UInt16, size: UInt64, _ context: String) {
+        let route = writer.route(name: name, mode: mode, size: size)
+        XCTAssertEqual(route.usesEntryWindow, legacy.entersEntryWindow(route.method, mode: mode, size: size), context)
+        XCTAssertEqual(route.slotLimit, legacy.slotLimit(route.method), context)
+        XCTAssertEqual(route.streamed, mode.isRegularFileMode && size > UInt64(legacy.slotLimit(route.method)), context)
+        XCTAssertEqual(route.splitsIntoPieces, legacy.splitsIntoPieces(route.method), context)
     }
 
     private func makeWriter(_ root: URL, _ options: WriterOptions, deflateBlockSize: Int = DeflateBlock.size) throws -> ZipWriter {
@@ -163,17 +186,18 @@ final class ZipEntryRouteTests: XCTestCase {
                             options.zipEncryption = encryption ?? .aes256
                             let writer = try makeWriter(root, options), legacy = Legacy(options: options)
                             func check(_ name: String, _ mode: UInt16, _ size: UInt64) throws {
+                                let context = "\(label), t=\(threads), \(String(describing: encryption)), heuristic=\(heuristic), \(name), \(mode), \(size)"
                                 XCTAssertEqual(try decision(writer, name: name, mode: mode, size: size),
-                                               legacy.decision(name: name, mode: mode, size: size),
-                                               "\(label), t=\(threads), \(String(describing: encryption)), heuristic=\(heuristic), \(name), \(mode), \(size)")
+                                               legacy.decision(name: name, mode: mode, size: size), context)
+                                checkWindow(writer, legacy, name: name, mode: mode, size: size, context)
                             }
                             for size in Self.boundarySizes { try check("a.txt", Self.regular, size) }
                             for name in names {
                                 for size: UInt64 in [0, 1, (16 << 20) + 1] {
                                     try check(name, Self.regular, size)
                                     let normalized = try ArchiveWriter.normalizedPath(name, directory: false, format: .zip)
-                                    XCTAssertEqual(try decision(writer, name: normalized, mode: Self.regular, size: size),
-                                                   try decision(writer, name: name, mode: Self.regular, size: size), name)
+                                    XCTAssertEqual(writer.route(name: normalized, mode: Self.regular, size: size),
+                                                   writer.route(name: name, mode: Self.regular, size: size), name)
                                 }
                             }
                             for mode in [FileMode.defaultSymlink, FileMode.defaultDirectory] {
@@ -251,6 +275,7 @@ final class ZipEntryRouteTests: XCTestCase {
                 for size: UInt64 in [1, 7, 8, (1 << 20) + 1] {
                     let actual = try decision(writer, name: name, mode: Self.regular, size: size)
                     XCTAssertEqual(actual, legacy.decision(name: name, mode: Self.regular, size: size))
+                    checkWindow(writer, legacy, name: name, mode: Self.regular, size: size, name)
                     XCTAssertEqual(actual.singleBlockLimit, limit)
                 }
             }
@@ -272,12 +297,15 @@ final class ZipEntryRouteTests: XCTestCase {
                         XCTAssertEqual($0 as? WriterError, .invalidOption("memoryLimit"))
                     }
                     for size: UInt64 in [1, 16 << 20, (16 << 20) + 1] {
-                        XCTAssertEqual(writer.singleBlockLimit(name: "a", mode: Self.regular, size: size), 16 << 20)
-                        XCTAssertFalse(writer.supportsBatchStream(name: "a", mode: Self.regular, size: size))
-                        XCTAssertFalse(writer.supportsEarlyEntry(name: "a", mode: Self.regular, size: size))
+                        let route = writer.route(name: "a", mode: Self.regular, size: size)
+                        XCTAssertEqual(route.method, .xz)
+                        XCTAssertEqual(route.singleBlockLimit, 16 << 20)
+                        XCTAssertFalse(route.supportsBatchStream)
+                        XCTAssertFalse(route.supportsEarlyEntry)
+                        XCTAssertEqual(route.usesEntryWindow, size <= 16 << 20)
                         XCTAssertEqual(legacy.singleBlockLimit(.xz, size: size), 16 << 20)
                         XCTAssertFalse(legacy.supportsBatchStream(.xz, size: size))
-                        XCTAssertEqual(legacy.entersEntryWindow(.xz, mode: Self.regular, size: size), size <= 16 << 20)
+                        checkWindow(writer, legacy, name: "a", mode: Self.regular, size: size, "\(speed), \(size)")
                     }
                 }
                 writer.abort()
@@ -327,6 +355,7 @@ final class ZipEntryRouteTests: XCTestCase {
                                 let method = legacy.method(name: name, mode: mode, size: UInt64(size))
                                 let expected = legacy.entersEntryWindow(method, mode: mode, size: UInt64(size))
                                 let context = "\(label), \(String(describing: encryption)), \(name), \(size)"
+                                checkWindow(writer, legacy, name: name, mode: mode, size: UInt64(size), context)
                                 XCTAssertEqual(writer.position == 0, expected, context)
                                 XCTAssertEqual(writer.pendingInputBytes, expected ? UInt64(size) : 0, context)
                                 if expected { inside += 1 } else { outside += 1 }
