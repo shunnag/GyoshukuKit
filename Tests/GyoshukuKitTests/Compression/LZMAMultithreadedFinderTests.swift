@@ -140,7 +140,8 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
                 for (index, size) in [3, 272, 273, 274, 4368, 4369, 4370, 65535, 65536, 65537, large.count].enumerated() {
                     let input = large.prefix(size)
                     // 全widthは小入力の全preset試験で網羅し、compactも全widthで検査する。
-                    let widths = size == large.count ? [1, 7, 4096, 65537, 262144] : [7, 65537]
+                    // compactの65537は、同じ入力・preset・threadsの組をtestEveryPresetCompactsBeyondTwoWindowsが見る。
+                    let widths = size == large.count ? [1, 7, 4096, 262144] : [7, 65537]
                     for width in widths {
                         let expected = try encode(input, properties: properties, width: width, threads: 1, unknownSize: true)
                         let actual = try encode(input, properties: properties, width: width, threads: 2,
