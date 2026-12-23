@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Synchronization
 import XCTest
@@ -17,32 +16,6 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
         }
         if !finishWithLastPush || input.isEmpty { output.append(try encoder.finish()) }
         return output
-    }
-
-    // 一時的な照合。次の commit で消す。素材を cache する前の mixed の写しと、suite が使う全ての大きさで比べる。
-    func testCachedMixedCorpusMatchesUncachedCopy() {
-        func uncached(_ size: Int) -> Data {
-            let random = TestCorpus.random(768 << 10)
-            let words = LZMAEncoderCorpus.text(size: 512 << 10)
-            var result = Data(); result.reserveCapacity(size)
-            while result.count < size {
-                for data in [random, words, random, Data(repeating: 0, count: 128 << 10), words] {
-                    result.append(data.prefix(size - result.count))
-                    if result.count == size { break }
-                }
-            }
-            return result
-        }
-        func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
-        let compacting = [4096, 1 << 20, 8 << 20].map {
-            2 * ($0 + LZMAEncodingEngine.windowSlack(dictionary: $0) + LZMAEncodingEngine.lookahead + 65536) + 777
-        }
-        for size in [0, 1, 8192 + 777, 8209, 65_537, 300_000, 768 << 10, (1 << 20) + 93001, 1280 << 10, (2 << 20) + 777,
-                     (2 << 20) + 4099, (2688 << 10) + 17, 4 << 20, 20 << 20] + compacting {
-            let old = digest(uncached(size)), new = digest(LZMAEncoderCorpus.mixed(size: size))
-            XCTAssertEqual(new, old, "size=\(size)")
-            TestSupport.report("MIXED-CORPUS\t\(size)\t\(old)\t\(new)")
-        }
     }
 
     func testBT4AndHC4RecordAndSkipHaveIdenticalState() throws {
