@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 import Synchronization
 import XCTest
 @_spi(SevenZipEditLayout) import KaitoKit
@@ -201,6 +202,99 @@ final class SegmentedRelocationTests: XCTestCase {
         XCTAssertEqual(after.st_mtimespec.tv_nsec, before.st_mtimespec.tv_nsec)
     }
 
+    /// 動かす区切りの書込の列。下げる時は先頭から、上げる時は末尾から進み、端数は最後に来る。
+    private static func steps(_ direction: Direction, _ distance: Int, length: Int) -> [Range<UInt64>] {
+        let target = direction == .down ? start - distance : start + distance
+        return stride(from: 0, to: length, by: step).map { moved in
+            let count = min(step, length - moved), offset = direction == .down ? moved : length - moved - count
+            return UInt64(target + offset)..<UInt64(target + offset + count)
+        }
+    }
+
+    /// clone 出力では scratch を作らず、追加を区切りごとに一度だけ書いて読み戻す。下げる時は prefix の後、上げる時は prefix の前に動かす。
+    func testCloneMovesTheAppendInsideTheOutput() throws {
+        let url = try Self.archive(TestSupport.directory("relocation-inside"))
+        for direction in Direction.allCases {
+            for distance in Self.distances {
+                for length in Self.lengths {
+                    let label = "\(direction) \(distance) \(length)", steps = Self.steps(direction, distance, length: length)
+                    let outcome = try relocate(url, Self.prefix(direction, distance), length: length, sequential: false, label)
+                    let target = UInt64(direction == .down ? Self.start - distance : Self.start + distance), end = target + UInt64(length)
+                    let writes = outcome.writes.ranges
+                    XCTAssertEqual(outcome.scratches, 0, label)
+                    XCTAssertEqual(writes.last, end..<(end + UInt64(Self.terminal.count)), label)
+                    XCTAssertEqual(Array(direction == .down ? writes.dropLast().suffix(steps.count) : writes.prefix(steps.count)), steps, label)
+                    let prefix = direction == .down ? writes.dropLast(steps.count + 1) : writes.dropLast().dropFirst(steps.count)
+                    XCTAssertTrue(prefix.allSatisfy { $0.lowerBound >= 100 && $0.upperBound <= target }, label)
+                    XCTAssertEqual(Array(outcome.reads.ranges.prefix(steps.count)), steps, label)
+                }
+            }
+        }
+        let touching = try relocate(url, [.source(0..<UInt64(Self.start)), .literal(length: 50, bytes: { Data(count: 50) })], length: 500, sequential: false, "touching")
+        XCTAssertEqual(touching.scratches, 0)
+    }
+
+    /// 動かしている途中の失敗。出力・snapshot を残さず、原本の byte と inode、更新日時を変えない。
+    private func assertFailedMove(_ url: URL, _ direction: Direction, distance: Int, _ label: String,
+                                  onWrite: @escaping @Sendable (URL, UInt64, Int) -> Void = { _, _, _ in },
+                                  onRead: @escaping @Sendable (URL, UInt64, Int) -> Void = { _, _, _ in },
+                                  check: (any Error) -> Void) throws {
+        let work = try TestSupport.work(in: url.deletingLastPathComponent()), path = work.appendingPathComponent("output.bin")
+        defer { try? FileManager.default.removeItem(at: work) }
+        let before = try ZipEditTestSupport.info(url)
+        let output = try Self.appended(url, to: path, length: 500, sequential: false), plan = Self.plan(Self.prefix(direction, distance), length: 500)
+        let meter = CommitProgressMeter(total: output.units(for: plan), progress: nil)
+        XCTAssertThrowsError(try ZipCopyEngine.$testingBufferSize.withValue(Self.step) {
+            try ZipCopyEngine.$writeObserver.withValue({ onWrite(path, $0, $1) }) {
+                try SegmentedArchiveOutput.$verificationReadObserver.withValue({ onRead(path, $0, $1) }) {
+                    try output.commit(plan, meter: meter) { _, _ in XCTFail("format verification ran: \(label)") }
+                }
+            }
+        }, label, check)
+        let after = try ZipEditTestSupport.info(url)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [], label)
+        XCTAssertEqual(try Data(contentsOf: url), Self.source, label)
+        XCTAssertEqual(after.st_ino, before.st_ino, label)
+        XCTAssertEqual(after.st_mtimespec.tv_sec, before.st_mtimespec.tv_sec, label)
+        XCTAssertEqual(after.st_mtimespec.tv_nsec, before.st_mtimespec.tv_nsec, label)
+    }
+
+    /// 一つ目の区切りを読み戻した直後に出力が縮むと、次の区切りの読取で失敗する。
+    func testFaultAfterTheFirstMovedStepLeavesOnlyTheSource() throws {
+        let url = try Self.archive(TestSupport.directory("relocation-fault"))
+        for direction in Direction.allCases {
+            for distance in Self.distances {
+                let reads = Mutex(0)
+                try assertFailedMove(url, direction, distance: distance, "\(direction) \(distance)", onRead: { path, _, _ in
+                    if reads.withLock({ $0 += 1; return $0 }) == 1 { XCTAssertEqual(truncate(path.path, 0), 0) }
+                }, check: { XCTAssertEqual($0 as? UpdaterError, .sourceChanged) })
+                XCTAssertEqual(reads.withLock { $0 }, 1)
+            }
+        }
+    }
+
+    /// 動かした先の byte は、区切りごとに読み戻して比べる。どの区切りの端が壊れても公開しない。
+    func testEveryMovedStepIsReadBack() throws {
+        let url = try Self.archive(TestSupport.directory("relocation-read-back"))
+        for direction in Direction.allCases {
+            for distance in [1, 65, 200] {
+                for (index, step) in Self.steps(direction, distance, length: 500).enumerated() {
+                    for offset in [step.lowerBound, step.upperBound - 1] {
+                        try assertFailedMove(url, direction, distance: distance, "\(direction) \(distance) \(index)", onWrite: { path, written, _ in
+                            guard written == step.lowerBound else { return }
+                            let fd = open(path.path, O_RDWR)
+                            defer { close(fd) }
+                            var byte: UInt8 = 0
+                            XCTAssertEqual(pread(fd, &byte, 1, off_t(offset)), 1)
+                            byte ^= 1
+                            XCTAssertEqual(pwrite(fd, &byte, 1, off_t(offset)), 1)
+                        }, check: { XCTAssertEqual($0 as? UpdaterRouteError, .outputVerificationFailed(reason: "relocated bytes")) })
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: 形式ごとの session
 
     private struct Session {
@@ -247,13 +341,15 @@ final class SegmentedRelocationTests: XCTestCase {
     }
 
     /// clone と逐次の出力を比べる。逐次は常に scratch から先頭順に書くので、clone の再配置の期待値になる。
+    /// 退避の scratch は、clone では追加を出力の中で動かせない時（movesInside が false）だけ作る。
     @discardableResult
-    private func assertSameOutput(_ source: URL, _ format: GyoshukuKit.ArchiveFormat, options: WriterOptions = WriterOptions(), names: [String], label: String,
+    private func assertSameOutput(_ source: URL, _ format: GyoshukuKit.ArchiveFormat, options: WriterOptions = WriterOptions(), names: [String], label: String, movesInside: Bool = true,
                                   _ edits: (any ArchiveEditing) throws -> Void) throws -> (clone: Session, sequential: Session) {
         let clone = try session(source, format, sequential: false, options: options, edits)
         let sequential = try session(source, format, sequential: true, options: options, edits)
         XCTAssertTrue(clone.relocated && sequential.relocated, label)
         XCTAssertEqual(clone.bytes, sequential.bytes, label)
+        XCTAssertEqual(clone.scratches, sequential.scratches - (movesInside ? 1 : 0), label)
         let output = source.deletingLastPathComponent().appendingPathComponent("result-\(label)." + format.testFileExtension)
         try clone.bytes.write(to: output)
         let reader = try ArchiveReader.open(url: output)
@@ -277,7 +373,7 @@ final class SegmentedRelocationTests: XCTestCase {
             try Self.add($0); try $0.rename(entryAt: 1, to: long)
         }
         // 1,024 byte の member を除いた後に、改名で同じ長さの pax が増え、後ろの member は原本と同じ位置へ戻る。
-        let restored = try assertSameOutput(source, .tar, names: [long, names[1]] + names[3...] + ["added"], label: "restored") {
+        let restored = try assertSameOutput(source, .tar, names: [long, names[1]] + names[3...] + ["added"], label: "restored", movesInside: false) {
             try $0.remove(entriesAt: [2]); try Self.add($0); try $0.rename(entryAt: 0, to: long)
         }
         let (layout, _, _) = try TarEditTestSupport.scan(source), last = layout.member(5)

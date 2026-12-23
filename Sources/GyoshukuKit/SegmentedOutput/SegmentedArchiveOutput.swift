@@ -190,6 +190,46 @@ final class SegmentedArchiveOutput {
         try writer.flush()
     }
 
+    /// clone 出力の追加の範囲を、出力の中で動かしてよいか。追加が上書きした後ろの範囲を、同じ位置の区間として含む prefix は除く。
+    /// execute はその区間を書かず、V5 も読まない。原本の byte へ戻すには clone し直すので、追加を scratch へ退避する。
+    private func movesInsideOutput(_ plan: SegmentCommitPlan, appended: Range<UInt64>) -> Bool {
+        guard isCloneMode else { return false }
+        var offset: UInt64 = 0
+        for segment in plan.prefix {
+            let end = offset + segment.length
+            if case .source(let range) = segment, range.lowerBound == offset, end > max(offset, appended.lowerBound) { return false }
+            offset = end
+        }
+        return true
+    }
+
+    /// 追加の範囲を出力の中で destination へ運ぶ。読む前の byte を上書きしないよう、下げる時は先頭から、上げる時は末尾から進む。
+    /// 重なる範囲の元の byte は残らず後から比べられないので、区切りごとに書いた先を読み戻して比べる。
+    /// 進捗は scratch の往復と同じく長さの 2 倍で、書いた byte と読み戻した byte を数える。
+    private func moveAppended(_ appended: Range<UInt64>, to destination: UInt64, meter: CommitProgressMeter) throws {
+        _ = try checkedAdd(destination, appended.byteLength)
+        let source = try ArchiveFileSource(duplicating: file.descriptor)
+        let capacity = max(1, ZipCopyEngine.testingBufferSize)
+        let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        let written = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        defer { bytes.deallocate(); written.deallocate() }
+        var moved: UInt64 = 0
+        while moved < appended.byteLength {
+            try Task.checkCancellation()
+            let count = Int(min(UInt64(capacity), appended.byteLength - moved))
+            let offset = destination < appended.lowerBound ? moved : appended.byteLength - moved - UInt64(count)
+            try source.readExactly(into: .init(rebasing: bytes[..<count]), at: appended.lowerBound + offset)
+            try ZipCopyEngine.pwrite(file.descriptor, bytes: .init(rebasing: bytes[..<count]), at: destination + offset)
+            try meter.advance(UInt64(count))
+            try Self.read(file.descriptor, at: destination + offset, into: .init(rebasing: written[..<count]))
+            try meter.advance(UInt64(count))
+            guard memcmp(bytes.baseAddress!, written.baseAddress!, count) == 0 else {
+                throw UpdaterRouteError.outputVerificationFailed(reason: "relocated bytes")
+            }
+            moved += UInt64(count)
+        }
+    }
+
     func commit(_ plan: SegmentCommitPlan, meter: CommitProgressMeter,
                 verify: (_ output: Int32, _ advance: (UInt64) throws -> Void) throws -> Void) throws -> SegmentCommitStrategy {
         do {
@@ -200,7 +240,14 @@ final class SegmentedArchiveOutput {
             lastRelocation = nil
             let prefixEnd = plan.prefix.reduce(UInt64(0)) { $0 + $1.length }
             var spool: ScratchFile?
-            if relocate, let appended = plan.appended {
+            // 出力の中で前へ動かす追加。prefix は動かす前の範囲より手前で終わるので、先に書く。
+            var lowered: Range<UInt64>?
+            if relocate, let appended = plan.appended, movesInsideOutput(plan, appended: appended) {
+                // clone し直す経路と同じく、出力を書き換える前に原本を確かめる。
+                try snapshot.checkUnchanged()
+                if prefixEnd < appended.lowerBound { lowered = appended }
+                else { try moveAppended(appended, to: prefixEnd, meter: meter) }
+            } else if relocate, let appended = plan.appended {
                 let scratchFile = try makeScratch(tag: "append")
                 let source = try ArchiveFileSource(duplicating: file.descriptor)
                 let writer = SegmentWriter(descriptor: scratchFile.handle.fileDescriptor, meter: meter)
@@ -215,6 +262,7 @@ final class SegmentedArchiveOutput {
                 } else { try file.truncate(atOffset: 0) }
             }
             if isCloneMode || plan.appended == nil || relocate { try execute(plan.prefix, meter: meter) }
+            if let lowered { try moveAppended(lowered, to: prefixEnd, meter: meter) }
             let tail = SegmentWriter(descriptor: file.descriptor, position: prefixEnd, meter: meter)
             if let spool { try tail.copy(0..<spool.length, from: spool.source()) }
             else if let appended = plan.appended { tail.position += appended.byteLength }
@@ -298,7 +346,7 @@ final class SegmentedArchiveOutput {
         return data
     }
 
-    // V5 用。上の counted の読取と同じ失敗と観測で、確保済みの buffer へ読む。
+    // V5 と、動かした追加の読戻し用。上の counted の読取と同じ失敗と観測で、確保済みの buffer へ読む。
     private static func read(_ fd: Int32, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
         try FileRead.preadExactly(fd, into: buffer, at: offset, operation: "pread appended") {
             UpdaterError.invalidArchive("追加 record が途中で終わっています")
