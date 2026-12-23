@@ -4,6 +4,13 @@ import XCTest
 @testable import GyoshukuKit
 
 final class LZMAMultithreadedFinderTests: XCTestCase {
+    /// window 二つ分を越える入力。辞書ごとに一度だけ作り、二つの試験で使う。
+    private static let compactingInputs: [Int: Data] = Dictionary(uniqueKeysWithValues: [4096, 1 << 20].map { dictionary in
+        let window = dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
+            + LZMAEncodingEngine.lookahead + 65536
+        return (dictionary, LZMAEncoderCorpus.mixed(size: 2 * window + 777))
+    })
+
     private func encode(_ input: Data, properties: LZMAEncoderProperties, width: Int,
                         threads: Int, finishWithLastPush: Bool = false, unknownSize: Bool = false) throws -> Data {
         let encoder = try LZMAEncoder(properties: properties,
@@ -101,9 +108,7 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
     // 既定は小さい辞書と、浅い HC4・深い HC4・BT4 の代表だけにする。1 MiB の辞書と残りの preset は FullSize で見る。
     private func verifyPresetsCompactBeyondTwoWindows(full: Bool) throws {
         for dictionary in full ? [4096, 1 << 20] : [4096] {
-            let window = dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
-                + LZMAEncodingEngine.lookahead + 65536
-            let input = LZMAEncoderCorpus.mixed(size: 2 * window + 777)
+            let input = try XCTUnwrap(Self.compactingInputs[dictionary])
             for level in full ? Array(0...9) : [0, 3, 6] {
                 for extreme in full ? [false, true] : [false] {
                     var properties = LZMAEncoderProperties.preset(level, extreme: extreme)
@@ -127,12 +132,10 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
     // 既定は小さい辞書だけにし、1 MiB の辞書は FullSize で見る。
     private func verifyLookaheadFinishAndCompaction(full: Bool) throws {
         for dictionary in full ? [4096, 1 << 20] : [4096] {
+            let large = try XCTUnwrap(Self.compactingInputs[dictionary])
             for level in [0, 3, 6] {
                 var properties = LZMAEncoderProperties.preset(level)
                 properties.dictSize = dictionary
-                let window = dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
-                    + LZMAEncodingEngine.lookahead + 65536
-                let large = LZMAEncoderCorpus.mixed(size: 2 * window + 777)
                 for (index, size) in [3, 272, 273, 274, 4368, 4369, 4370, 65535, 65536, 65537, large.count].enumerated() {
                     let input = Data(large.prefix(size))
                     // 全widthは小入力の全preset試験で網羅し、compactも全widthで検査する。
