@@ -7,7 +7,7 @@ name: CI
 # Swift 6.3.3 の -O は TaskLocal<function?> の withValue を誤コンパイルする
 # （valueType metadata が nil、EXC_BAD_ACCESS。2026-10-08 の probe で確認）。
 # 文書だけの変更では起動しない。tag は main の merge commit（試験済み）に付くので起動しない。
-# 毎日の定時実行は KaitoKit の新しい 0.16.x tag による解決結果の変化を検出する。
+# 毎日の定時実行は、Package.swift の範囲に入る KaitoKit の新しい tag による解決結果の変化を検出する。
 on:
   push:
     branches: [main]
@@ -36,7 +36,8 @@ permissions:
 jobs:
   # main への push では、同じ tree（と KaitoKit の tag 集合）が PR の完全な CI を通っていれば重い job を省く。
   # 少しでも曖昧なら全部実行する。tree は全 shard と網羅検査の通過後にだけ記録する。
-  # 照合は ci.yml 自身も含む tree hash なので、細工した ci.yml で異なる tree の実行を省くことはできない。
+  # 照合は ci.yml と、それが使う .github/ci・.github/actions も含む tree hash なので、
+  # 細工した CI で異なる tree の実行を省くことはできない。
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -159,7 +160,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
-    # 2026-10-14 の計測で最遅 shard は約74分。上限はその約2倍とする。
+    # 上限は最遅 shard の所要時間の2倍以上にする。所要時間は run の job 一覧で確かめる。
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -169,35 +170,7 @@ jobs:
           set -euo pipefail
           rm -rf ../KaitoKit "$RUNNER_TEMP/swiftpm-cache" "$RUNNER_TEMP/shard" "$RUNNER_TEMP/large.log"
       - name: Install differential-test oracles
-        # gnu-tar は image にあっても明示する（無いと GNU tar との互換の検査が黙って 0 件になる）。
-        run: |
-          set -euo pipefail
-          missing=()
-          for tool in 7zz zstd xz lzip lz4 brotli lha gtar autoconf autoreconf autoheader automake aclocal; do
-            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-              printf 'error: self-hosted runner に必要なツールがありません: %s\n' "${missing[*]}" >&2
-              exit 1
-            fi
-            brew install sevenzip zstd xz lzip lz4 brotli lhasa gnu-tar autoconf automake
-          fi
-      - name: Install LHa for UNIX oracle
-        # Lhasa は展開専用。逆方向の -o6 / -o7 試験には別の実行ファイルを置く。
-        # source は runner の一時領域でビルドするだけで、製品・fixture へ取り込まない。
-        run: |
-          set -euo pipefail
-          rm -rf "$RUNNER_TEMP/lha-unix-source" "$RUNNER_TEMP/lha-unix-install"
-          git clone https://github.com/jca02266/lha.git "$RUNNER_TEMP/lha-unix-source"
-          git -C "$RUNNER_TEMP/lha-unix-source" checkout 16619b066b189ef289bb8b07b37d1c38d550da99
-          cd "$RUNNER_TEMP/lha-unix-source"
-          autoreconf -fi
-          ./configure --prefix="$RUNNER_TEMP/lha-unix-install"
-          make -j2
-          make install
-          mkdir -p "$HOME/.local/bin"
-          ln -sfn "$RUNNER_TEMP/lha-unix-install/bin/lha" "$HOME/.local/bin/lha-unix"
+        uses: ./.github/actions/install-oracles
       - name: Show toolchain versions
         run: |
           sw_vers
@@ -212,73 +185,21 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/shard"
           swift test --cache-path "$RUNNER_TEMP/swiftpm-cache" --manifest-cache local list --skip-build | LC_ALL=C sort > "$RUNNER_TEMP/shard/enumerated.txt"
-          python3 <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          report = Path(os.environ["RUNNER_TEMP"]) / "shard"
-          names = (report / "enumerated.txt").read_text().splitlines()
-          if not names or any(not re.fullmatch(r"GyoshukuKitTests\.\w+/\w+", name) for name in names):
-              raise RuntimeError("Invalid or empty debug test identifiers")
-          if len(names) != len(set(names)):
-              raise RuntimeError("Duplicate debug test identifiers")
-          classes = [line.strip() for line in Path(".github/ci/test-shard-1.txt").read_text().splitlines()
-                     if line.strip() and not line.strip().startswith("#")]
-          if not classes or any(not re.fullmatch(r"\w+", name) for name in classes) or len(classes) != len(set(classes)):
-              raise RuntimeError("Invalid classes: update .github/ci/test-shard-1.txt")
-          class_set = set(classes)
-          available = {name.split(".", 1)[1].split("/", 1)[0] for name in names}
-          missing = class_set - available
-          if missing:
-              raise RuntimeError(f"Missing classes {sorted(missing)}: update .github/ci/test-shard-1.txt")
-          regex = r"^GyoshukuKitTests\.(" + "|".join(re.escape(name) for name in classes) + r")/"
-          shard = os.environ["SHARD"]
-          if shard not in ("1", "2"):
-              raise RuntimeError(f"Invalid shard: {shard}")
-          expected = sorted(name for name in names if bool(re.match(regex, name)) == (shard == "1"))
-          if not expected:
-              raise RuntimeError(f"Empty shard {shard}")
-          (report / "expected.txt").write_text("\n".join(expected) + "\n")
-          with open(os.environ["GITHUB_ENV"], "a") as output:
-              output.write(f"SHARD1_REGEX={regex}\n")
-          print(f"Shard {shard}: {len(expected)} / {len(names)} debug tests")
-          PY
+          python3 .github/ci/select-shard.py --report "$RUNNER_TEMP/shard" --shard "$SHARD"
       - name: Test
         run: |
           set -o pipefail
           set -e
           if [ "${{ matrix.shard }}" = 1 ]; then sel=(--filter "$SHARD1_REGEX"); else sel=(--skip "$SHARD1_REGEX"); fi
           swift test --cache-path "$RUNNER_TEMP/swiftpm-cache" --manifest-cache local --skip-build "${sel[@]}" 2>&1 | tee "$RUNNER_TEMP/shard/debug.log" || exit 1
-          python3 <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          report = Path(os.environ["RUNNER_TEMP"]) / "shard"
-          expected = set((report / "expected.txt").read_text().splitlines())
-          log = (report / "debug.log").read_text()
-          cases = re.findall(r"^Test Case '-\[GyoshukuKitTests\.(\w+) (\w+)\]' (?:passed|failed|skipped)\b", log, re.MULTILINE)
-          executed = [f"GyoshukuKitTests.{cls}/{method}" for cls, method in cases]
-          if len(executed) != len(set(executed)):
-              raise RuntimeError("Duplicate executed debug tests")
-          actual = set(executed)
-          if actual != expected:
-              raise RuntimeError(f"Debug coverage mismatch: missing={sorted(expected - actual)}, extra={sorted(actual - expected)}")
-          summaries = re.findall(r"Executed (\d+) tests?, with (?:\d+ tests? skipped and )?\d+ failures?", log)
-          if not summaries or int(summaries[-1]) != len(expected):
-              raise RuntimeError(f"Debug summary mismatch: expected {len(expected)}, summaries={summaries}")
-          (report / "executed.txt").write_text("\n".join(sorted(actual)) + "\n")
-          print(f"Verified {len(actual)} executed debug tests")
-          PY
+          python3 .github/ci/verify-executed.py --report "$RUNNER_TEMP/shard" --log "$RUNNER_TEMP/shard/debug.log"
           grep -Eq "Executed [1-9][0-9]* tests?, with 0 failures" "$RUNNER_TEMP/shard/debug.log" || exit 1
       - name: Build release tests
         if: matrix.shard == 1
         run: swift build --cache-path "$RUNNER_TEMP/swiftpm-cache" --manifest-cache local -c release --build-tests -Xswiftc -enable-testing
       - name: Large encoder tests (release)
         if: matrix.shard == 1
-        # FullSize 16 件（BZip2追加後）は debug suite では opt-in。
-        # 追加前の14件では、Mac mini M4 の release build が約 2.5 分、実行が 127 秒だった。
+        # FullSize の試験は debug suite では opt-in。件数は swift test list から求め、全件の実行を確かめる。
         env:
           GYOSHUKU_LARGE_ENCODER_TESTS: '1'
         run: |
@@ -286,30 +207,11 @@ jobs:
           set -e
           swift test --cache-path "$RUNNER_TEMP/swiftpm-cache" --manifest-cache local -c release --skip-build -Xswiftc -enable-testing --filter FullSize 2>&1 | tee "$RUNNER_TEMP/large.log"
           grep -Eq "Executed [1-9][0-9]* tests?, with 0 failures" "$RUNNER_TEMP/large.log" || exit 1
-          export FULLSIZE_COUNT
-          FULLSIZE_COUNT="$(swift test --cache-path "$RUNNER_TEMP/swiftpm-cache" --manifest-cache local list -c release --skip-build -Xswiftc -enable-testing | grep -c FullSize)" || exit 1
-          python3 <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          report = Path(os.environ["RUNNER_TEMP"]) / "shard"
-          log = (Path(os.environ["RUNNER_TEMP"]) / "large.log").read_text()
-          cases = re.findall(r"^Test Case '-\[GyoshukuKitTests\.(\w+) (\w*FullSize\w*)\]' (?:passed|failed|skipped)\b", log, re.MULTILINE)
-          if len(cases) != len(set(cases)):
-              raise RuntimeError("Duplicate executed FullSize tests")
-          expected = int(os.environ["FULLSIZE_COUNT"])
-          if len(cases) != expected:
-              raise RuntimeError(f"FullSize count mismatch: executed {len(cases)}, expected {expected}")
-          print(f"Verified {len(cases)} executed FullSize tests")
-          PY
+          expected="$(swift test --cache-path "$RUNNER_TEMP/swiftpm-cache" --manifest-cache local list -c release --skip-build -Xswiftc -enable-testing | grep -c FullSize)" || exit 1
+          python3 .github/ci/verify-fullsize.py --log "$RUNNER_TEMP/large.log" --expected "$expected"
       - name: Clean up LHa for UNIX oracle
         if: always()
-        run: |
-          if [ -L "$HOME/.local/bin/lha-unix" ] && \
-             [ "$(readlink "$HOME/.local/bin/lha-unix")" = "$RUNNER_TEMP/lha-unix-install/bin/lha" ]; then
-            rm "$HOME/.local/bin/lha-unix"
-          fi
+        run: bash .github/ci/lha-unix.sh remove-link
       - name: Collect release log
         if: always() && matrix.shard == 1
         run: |
@@ -527,35 +429,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install differential-test oracles
-        # gnu-tar は image にあっても明示する（無いと GNU tar との互換の検査が黙って 0 件になる）。
-        run: |
-          set -euo pipefail
-          missing=()
-          for tool in 7zz zstd xz lzip lz4 brotli lha gtar autoconf autoreconf autoheader automake aclocal; do
-            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-              printf 'error: self-hosted runner に必要なツールがありません: %s\n' "${missing[*]}" >&2
-              exit 1
-            fi
-            brew install sevenzip zstd xz lzip lz4 brotli lhasa gnu-tar autoconf automake
-          fi
-      - name: Install LHa for UNIX oracle
-        # Lhasa は展開専用。逆方向の -o6 / -o7 試験には別の実行ファイルを置く。
-        # source は runner の一時領域でビルドするだけで、製品・fixture へ取り込まない。
-        run: |
-          set -euo pipefail
-          rm -rf "$RUNNER_TEMP/lha-unix-source" "$RUNNER_TEMP/lha-unix-install"
-          git clone https://github.com/jca02266/lha.git "$RUNNER_TEMP/lha-unix-source"
-          git -C "$RUNNER_TEMP/lha-unix-source" checkout 16619b066b189ef289bb8b07b37d1c38d550da99
-          cd "$RUNNER_TEMP/lha-unix-source"
-          autoreconf -fi
-          ./configure --prefix="$RUNNER_TEMP/lha-unix-install"
-          make -j2
-          make install
-          mkdir -p "$HOME/.local/bin"
-          ln -sfn "$RUNNER_TEMP/lha-unix-install/bin/lha" "$HOME/.local/bin/lha-unix"
+        uses: ./.github/actions/install-oracles
       - name: Show runtime versions
         run: |
           sw_vers
@@ -576,38 +450,7 @@ jobs:
           runtime="$PWD/.build/ci-runtime"
           mkdir -p "$RUNNER_TEMP/shard"
           cp "$runtime/debug-tests.txt" "$RUNNER_TEMP/shard/enumerated.txt"
-          python3 <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          report = Path(os.environ["RUNNER_TEMP"]) / "shard"
-          names = (report / "enumerated.txt").read_text().splitlines()
-          if not names or any(not re.fullmatch(r"GyoshukuKitTests\.\w+/\w+", name) for name in names):
-              raise RuntimeError("Invalid or empty debug test identifiers")
-          if len(names) != len(set(names)):
-              raise RuntimeError("Duplicate debug test identifiers")
-          classes = [line.strip() for line in Path(".github/ci/test-shard-1.txt").read_text().splitlines()
-                     if line.strip() and not line.strip().startswith("#")]
-          if not classes or any(not re.fullmatch(r"\w+", name) for name in classes) or len(classes) != len(set(classes)):
-              raise RuntimeError("Invalid classes: update .github/ci/test-shard-1.txt")
-          class_set = set(classes)
-          available = {name.split(".", 1)[1].split("/", 1)[0] for name in names}
-          missing = class_set - available
-          if missing:
-              raise RuntimeError(f"Missing classes {sorted(missing)}: update .github/ci/test-shard-1.txt")
-          regex = r"^GyoshukuKitTests\.(" + "|".join(re.escape(name) for name in classes) + r")/"
-          shard = os.environ["SHARD"]
-          if shard not in ("1", "2"):
-              raise RuntimeError(f"Invalid shard: {shard}")
-          expected = sorted(name for name in names if bool(re.match(regex, name)) == (shard == "1"))
-          if not expected:
-              raise RuntimeError(f"Empty shard {shard}")
-          (report / "expected.txt").write_text("\n".join(expected) + "\n")
-          with open(os.environ["GITHUB_ENV"], "a") as output:
-              output.write(f"SHARD1_REGEX={regex}\n")
-          print(f"Shard {shard}: {len(expected)} / {len(names)} debug tests")
-          PY
+          python3 .github/ci/select-shard.py --report "$RUNNER_TEMP/shard" --shard "$SHARD"
 
           run_tests() {
             local label="$1" bundle="$2"
@@ -622,55 +465,18 @@ jobs:
           }
 
           run_tests debug "$PWD/$(cat "$runtime/debug-bundle.txt")" -XCTest "$(paste -sd, "$RUNNER_TEMP/shard/expected.txt")"
-          python3 <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          report = Path(os.environ["RUNNER_TEMP"]) / "shard"
-          expected = set((report / "expected.txt").read_text().splitlines())
-          log = (report / "debug-bundled.log").read_text()
-          cases = re.findall(r"^Test Case '-\[GyoshukuKitTests\.(\w+) (\w+)\]' (?:passed|failed|skipped)\b", log, re.MULTILINE)
-          executed = [f"GyoshukuKitTests.{cls}/{method}" for cls, method in cases]
-          if len(executed) != len(set(executed)):
-              raise RuntimeError("Duplicate executed debug tests")
-          actual = set(executed)
-          if actual != expected:
-              raise RuntimeError(f"Debug coverage mismatch: missing={sorted(expected - actual)}, extra={sorted(actual - expected)}")
-          summaries = re.findall(r"Executed (\d+) tests?, with (?:\d+ tests? skipped and )?\d+ failures?", log)
-          if not summaries or int(summaries[-1]) != len(expected):
-              raise RuntimeError(f"Debug summary mismatch: expected {len(expected)}, summaries={summaries}")
-          (report / "executed.txt").write_text("\n".join(sorted(actual)) + "\n")
-          print(f"Verified {len(actual)} executed debug tests")
-          PY
+          python3 .github/ci/verify-executed.py --report "$RUNNER_TEMP/shard" --log "$RUNNER_TEMP/shard/debug-bundled.log"
           if [ "${{ matrix.shard }}" = 1 ]; then
             selectors="$(paste -sd, "$runtime/fullsize-tests.txt")"
             test -n "$selectors"
             export GYOSHUKU_LARGE_ENCODER_TESTS=1
             run_tests release "$PWD/$(cat "$runtime/release-bundle.txt")" -XCTest "$selectors"
-            python3 <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          report = Path(os.environ["RUNNER_TEMP"]) / "shard"
-          log = (report / "release-bundled.log").read_text()
-          cases = re.findall(r"^Test Case '-\[GyoshukuKitTests\.(\w+) (\w*FullSize\w*)\]' (?:passed|failed|skipped)\b", log, re.MULTILINE)
-          if len(cases) != len(set(cases)):
-              raise RuntimeError("Duplicate executed FullSize tests")
-          expected = len((Path.cwd() / ".build/ci-runtime/fullsize-tests.txt").read_text().splitlines())
-          if len(cases) != expected:
-              raise RuntimeError(f"FullSize count mismatch: executed {len(cases)}, expected {expected}")
-          print(f"Verified {len(cases)} executed FullSize tests")
-          PY
+            expected="$(grep -c FullSize "$runtime/fullsize-tests.txt")"
+            python3 .github/ci/verify-fullsize.py --log "$RUNNER_TEMP/shard/release-bundled.log" --expected "$expected"
           fi
       - name: Clean up LHa for UNIX oracle
         if: always()
-        run: |
-          if [ -L "$HOME/.local/bin/lha-unix" ] && \
-             [ "$(readlink "$HOME/.local/bin/lha-unix")" = "$RUNNER_TEMP/lha-unix-install/bin/lha" ]; then
-            rm "$HOME/.local/bin/lha-unix"
-          fi
+        run: bash .github/ci/lha-unix.sh remove-link
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
