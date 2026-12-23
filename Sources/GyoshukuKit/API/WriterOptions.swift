@@ -1,5 +1,5 @@
 import Foundation
-@_spi(Parallelism) public import KaitoKit
+public import KaitoKit
 
 /// ZIP の圧縮方式。
 public enum CompressionMethod: UInt16, Sendable {
@@ -112,7 +112,8 @@ public struct WriterOptions: Sendable {
     /// 明示的な圧縮並列数の受理範囲。codec のメモリ予算と項目窓の安全上限は別に適用する。
     public static let compressionThreadsRange = 1...1024
     @TaskLocal static var testingAutomaticThreads: (@Sendable (CompressionPowerPolicy) -> Int)?
-    private var automaticThreadsSnapshot: Int?
+    // 自動値を固定した内部コピーだけが持つ。設定するのは WriterOptions+Threads.swift の resolvingCompressionThreads だけ。
+    var automaticThreadsSnapshot: Int?
 
     /// ZIP の member に使う圧縮方式。tar.gz は全体を deflate にする。
     public var compressionMethod: CompressionMethod
@@ -323,50 +324,6 @@ public struct WriterOptions: Sendable {
         self.editingReadLimits = editingReadLimits
     }
 
-    /// 現在の自動要求並列数。codec のメモリ制限と項目 / folder 窓の制限を適用する前の値。
-    /// 表示時の snapshot であり、writer / updater は自身の開始時に一度解決する。
-    public static func automaticCompressionThreads(powerPolicy: CompressionPowerPolicy = .reduceInLowPowerMode) -> Int {
-        if let testingAutomaticThreads { return testingAutomaticThreads(powerPolicy) }
-        let topology = CPUTopology.current
-        let process = ProcessInfo.processInfo
-        let memory = process.physicalMemory
-        let lowPower = process.isLowPowerModeEnabled
-        let thermal = process.thermalState
-        return automaticCompressionThreads(topology: topology, physicalMemory: memory,
-            lowPowerMode: lowPower, thermalState: thermal, policy: powerPolicy)
-    }
-
-    static func automaticCompressionThreads(topology: CPUTopology, physicalMemory: UInt64,
-                                            lowPowerMode: Bool, thermalState: ProcessInfo.ThermalState,
-                                            policy: CompressionPowerPolicy) -> Int {
-        let n = topology.activeLogicalCPUs
-        let thermalPressure = thermalState == .serious || thermalState == .critical
-        let reduced = policy != .alwaysUseAllCores && (lowPowerMode
-            || (policy == .reduceInLowPowerModeOrThermalPressure && thermalPressure))
-        let half = n / 2 + n % 2
-        let lowest = topology.performanceLevels.count >= 2 ? topology.performanceLevels.last!.logicalCPUs : half
-        let requested = reduced ? max(1, min(half, lowest)) : n
-        return max(1, Int(min(UInt64(requested), max(1, physicalMemory / (1 << 30)))))
-    }
-
-    var resolvedCompressionThreads: Int {
-        compressionThreads ?? automaticThreadsSnapshot ?? Self.automaticCompressionThreads(powerPolicy: powerPolicy)
-    }
-
-    /// 内部コピーに自動値を固定し、追加・commit・内側 worker も同じ値を共有する。
-    func resolvingCompressionThreads() -> Self {
-        var result = self
-        if compressionThreads == nil, automaticThreadsSnapshot == nil {
-            result.automaticThreadsSnapshot = Self.automaticCompressionThreads(powerPolicy: powerPolicy)
-        }
-        return result
-    }
-
-    func resolvedCompressionThreads(activeProcessorCount: Int, physicalMemory: UInt64) -> Int {
-        compressionThreads ?? Self.automaticCompressionThreads(topology: .init(activeLogicalCPUs: activeProcessorCount),
-            physicalMemory: physicalMemory, lowPowerMode: false, thermalState: .nominal, policy: powerPolicy)
-    }
-
     /// 検証済み options の writer / updater が finishAdditions で報告する入力 byte の上界。
     /// ZIP Stored / Deflate（ZipCrypto以外）は解決した compressionThreads × 1 MiB。組立中 block も同じ窓に含む。
     /// tar.xz は通常枠と4 MiBの組立中 block を含み、Apple 経路だけ64 KiB以下の軽い block を別枠にする。
@@ -378,10 +335,10 @@ public struct WriterOptions: Sendable {
     /// 項目窓の数は要求並列数・GCD poolの安全上限・メモリ予算で解決する。filterなし非solid 7z Copyは0。圧縮出力は1 MiBまでメモリ、超過時はdisk spoolで保持する。
     /// PPMd のモデルは ppmdMemoryMiB または preset のメモリを entry / folder ごとに使い、この入力 byte には含まない。
     /// t は解決した並列数。7z Deflate は t 個の1 MiB block、LZMA2 は t 個の片を上界にする。
-    /// ZIP XZは項目窓の上界と、既存block窓の (t + 1) × 片の大きい方。大項目の終了時にはblockを全て出力する。
+    /// ZIP XZは項目窓の上界と、block窓の (t + 1) × 片の大きい方。大項目の終了時にはblockを全て出力する。
     /// 速さ優先のZIP XZ / lzipは、最小片で入り得る並列数と従来幅を使い未知サイズの上界を保つ。
     /// tar.zst はメモリ予算で解決した t × max(4 MiB, level の window)。組立中の frame も枠に含む。
-    /// LHAは項目窓の t × 16 MiBと、既存の t 個の1 MiB入力＋履歴の大きい方。逐次とforced storeは0。
+    /// LHAは項目窓の t × 16 MiBと、t 個の1 MiB入力＋履歴の大きい方。逐次とforced storeは0。
     /// 自動値はこの呼出しでも一度解決する。ジョブ開始後の電力状態とは異なる場合がある。
     /// codec state・出力と block 数に比例する XZ index はこの入力 byte に含まない。
     /// 7z solidは (f + 1) × block上限、filter付き非solidは (f + 1) × 16 MiB。逐次は一枠、組立中も枠に数える。
@@ -389,7 +346,7 @@ public struct WriterOptions: Sendable {
     /// 出力spoolの本数は通常f本と専用一本まで。空き容量から枠や上限を増減させない。
     /// 一括追加で先行できる方式は、さらに早期long pole一件分を予約する（要求4以上・対応する並列窓のみ）。
     /// ZIP LZMA/PPMd/単一frame Zstandardと非solid 7z LZMA/PPMd/BZip2は +16 MiB、7z solid LZMA/PPMdは +block上限。
-    /// 先行結果は最初からdiskに置く。既存のcodec予約を共有し、通知と出力の順序は変えない。7z AES/filterは先行しない。
+    /// 先行結果は最初からdiskに置く。codec予約を共有し、通知と出力の順序は変えない。7z AES/filterは先行しない。
     /// rは要求並列数（自動解決後）。fは max(1, min(r, floor(GCD constrained pool / 4), floor((予算 - 専用予約) / (I/O + p × codec状態))))。
     /// I/Oは16 MiB + 1 MiB + 4 × 256 KiB。pはLZMA・PPMd・Copyが1、LZMA2・Deflateが min(r, ceil(folder上限 / 片サイズ))。
     /// LZMA・PPMd・Copyは予算内に二枠入る場合、一状態とI/Oを専用予約する。片並列も専用枠を含むf+1個のI/Oを先に差し引く。
@@ -400,85 +357,20 @@ public struct WriterOptions: Sendable {
     }
 
     func maximumPendingInputBytes(for format: ArchiveFormat, physicalMemory: UInt64) -> UInt64 {
-        resolvingCompressionThreads().pendingInputBound(for: format, physicalMemory: physicalMemory)
-    }
-
-    private func pendingInputBound(for format: ArchiveFormat, physicalMemory: UInt64) -> UInt64 {
-        let lzma = try? LZMAWriterConfiguration(options: self, physicalMemory: physicalMemory)
-        let lzmaThreads = UInt64(max(1, min(Self.compressionThreadsRange.upperBound, lzma?.threads ?? 1)))
-        let piece = UInt64(lzma?.pieceSize ?? ParallelXZCompressor.defaultBlockSize)
-        let threads = UInt64(max(1, min(Self.compressionThreadsRange.upperBound, resolvedCompressionThreads)))
+        // 待ちの窓と式は、各 writer / compressor の +PendingBound が持つ。
+        let options = resolvingCompressionThreads()
         switch format {
-        case .zip:
-            switch compressionMethod {
-            case .stored: return password != nil && zipEncryption == .zipCrypto ? 0 : threads * UInt64(DeflateBlock.size)
-            case .bzip2:
-                let inner = ParallelBzip2StreamEncoder.resolvedThreads(options: self, physicalMemory: physicalMemory)
-                let chunks = UInt64(inner + 1) * UInt64(ParallelBzip2StreamEncoder.inputCap)
-                return max(chunks, EntryCompressionConfiguration(options: self, physicalMemory: physicalMemory).maximumPendingInputBytes)
-            case .zstd where prefersSpeed:
-                let configuration = try? ZstdWriterConfiguration(options: self, physicalMemory: physicalMemory)
-                let frames = UInt64(max(1, min(Self.compressionThreadsRange.upperBound, configuration?.threads ?? 1))) * UInt64(configuration?.chunkSize ?? (4 << 20))
-                return max(frames, EntryCompressionConfiguration(options: self, physicalMemory: physicalMemory).maximumPendingInputBytes)
-            case .lzma, .zstd, .ppmd:
-                return EntryCompressionConfiguration(options: self, physicalMemory: physicalMemory).maximumPendingInputBytes
-            case .deflate:
-                return password != nil && zipEncryption == .zipCrypto ? 0 : threads * UInt64(DeflateBlock.size)
-            case .xz:
-                let smaller = prefersSpeed ? try? LZMAWriterConfiguration(options: self, size: 1, physicalMemory: physicalMemory) : nil
-                let maximumThreads = max(lzmaThreads, UInt64(max(1, min(Self.compressionThreadsRange.upperBound, smaller?.threads ?? 1))))
-                return max((maximumThreads + 1) * piece, EntryCompressionConfiguration(options: self, physicalMemory: physicalMemory).maximumPendingInputBytes)
-            }
-        case .tar: return 0
-        case .tarLZFSE: return prefersSpeed ? threads * UInt64(ParallelLZFSECompressor.blockSize) : 0
-        case .tarLZMA, .tarBrotli, .tarCompress, .appleArchive: return 0
-        case .tarZstd:
-            let configuration = try? ZstdWriterConfiguration(options: self)
-            return UInt64(max(1, min(Self.compressionThreadsRange.upperBound, configuration?.threads ?? 1))) * UInt64(configuration?.chunkSize ?? (4 << 20))
-        case .tarLZ4: return threads * UInt64(LZ4FrameEncoder.blockSize)
-        case .tarLzip:
-            let configuration = try? LZMAWriterConfiguration.singleStream(options: self, lzip: true)
-            let resolved = UInt64(max(1, min(Self.compressionThreadsRange.upperBound, configuration?.threads ?? 1)))
-            let smaller = prefersSpeed ? try? LZMAWriterConfiguration.singleStream(options: self, lzip: true, size: 1) : nil
-            let maximumThreads = max(resolved, UInt64(max(1, min(Self.compressionThreadsRange.upperBound, smaller?.threads ?? 1))))
-            return maximumThreads * UInt64(configuration?.pieceSize ?? (16 << 20))
-        case .tarGzip: return (threads + 1) * UInt64(deflatePieceSize)
-        case .tarBzip2: return (threads + 1) * UInt64(ParallelBzip2Compressor.chunkSize(level: max(1, min(9, bzip2Level))))
-        case .tarXZ:
-            // 未出力は通常枠 t 個、合計 2t + 1 個以下。member の終了時の組立中は packing 以下。
-            let light = lzmaLevel == nil && lzmaThreads > 1 ? (lzmaThreads + 1) * UInt64(ParallelXZCompressor.lightChunkLimit) : 0
-            return lzmaThreads * piece + light + UInt64(ParallelXZCompressor.memberPackingSize)
-        case .sevenZip:
-            // solid/filterの未圧縮入力はdisk上のspool。組立中もfolder窓の一枠に数える。
-            if sevenZipSolid != .off || sevenZipFilter != .none {
-                let count = UInt64(EntryCompressionConfiguration(options: self, method: sevenZipMethod,
-                    physicalMemory: physicalMemory, innerParallelism: true).sevenZipWindowCount)
-                let limit = sevenZipSolid == .off ? UInt64(EntryCompressionConfiguration.inputLimit) : resolvedSevenZipBlockSize
-                let (bound, overflow) = limit.multipliedReportingOverflow(by: count)
-                if sevenZipMethod == .bzip2 {
-                    let inner = ParallelBzip2StreamEncoder.resolvedThreads(options: self, physicalMemory: physicalMemory)
-                    let chunks = UInt64(inner + 1) * UInt64(ParallelBzip2StreamEncoder.inputCap)
-                    // disk spoolと、複数folderの内側組立bufferを同時に数える。
-                    let (total, totalOverflow) = bound.addingReportingOverflow(chunks + count * UInt64(ParallelBzip2StreamEncoder.inputCap))
-                    return overflow || totalOverflow ? UInt64.max : total
-                }
-                return overflow ? UInt64.max : bound
-            }
-            switch sevenZipMethod {
-            case .lzma2: return lzmaThreads * piece
-            case .deflate: return threads * UInt64(deflatePieceSize)
-            case .bzip2:
-                let inner = ParallelBzip2StreamEncoder.resolvedThreads(options: self, physicalMemory: physicalMemory)
-                let chunks = UInt64(inner + 1) * UInt64(ParallelBzip2StreamEncoder.inputCap)
-                return max(chunks, EntryCompressionConfiguration(options: self, method: sevenZipMethod, physicalMemory: physicalMemory).sevenZipMaximumPendingInputBytes)
-            case .lzma, .ppmd:
-                return EntryCompressionConfiguration(options: self, method: sevenZipMethod, physicalMemory: physicalMemory).sevenZipMaximumPendingInputBytes
-            case .copy: return 0
-            }
-        case .lha:
-            guard threads > 1, lhaMethod != .stored else { return 0 }
-            let pieces = threads * UInt64(LHAWriter.compressionChunkSize + lhaMethod.windowSize)
-            return max(pieces, EntryCompressionConfiguration(lhaThreads: resolvedCompressionThreads, physicalMemory: physicalMemory).maximumPendingInputBytes)
+        case .zip: return ZipWriter.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .sevenZip: return SevenZipWriter.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .lha: return LHAWriter.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tarGzip: return GzipCompressor.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tarBzip2: return ParallelBzip2Compressor.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tarXZ: return ParallelXZCompressor.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tarZstd: return ParallelZstdCompressor.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tarLzip: return ParallelLzipCompressor.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tarLZ4: return LZ4FrameEncoder.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tarLZFSE: return ParallelLZFSECompressor.maximumPendingInputBytes(options: options, physicalMemory: physicalMemory)
+        case .tar, .tarLZMA, .tarBrotli, .tarCompress, .appleArchive: return 0
         }
     }
 
