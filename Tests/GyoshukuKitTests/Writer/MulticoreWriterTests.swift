@@ -174,8 +174,8 @@ final class MulticoreWriterTests: XCTestCase {
             }
             try writer.finish()
         }
-        // 中memberの完成recordと片連結用だけ。小member・directoryはfileを作らない。
-        XCTAssertEqual(created.withLock { $0 }, 2)
+        // 中memberの圧縮byte用だけ。小member・directoryはfileを作らない。
+        XCTAssertEqual(created.withLock { $0 }, 1)
         let reader = try ArchiveReader.open(url: root.appendingPathComponent("tiny.lzh"))
         XCTAssertEqual(reader.entries.count, 121)
         let calls = Mutex(0)

@@ -216,6 +216,71 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
         }
     }
 
+    private func encode(_ data: Data, threads: Int, cancellation: CompressionCancellation = .init(), in root: URL) throws -> LHAEncodedMember {
+        let entry = try LHARecords.Entry(name: "data", mode: 0o100644, size: UInt64(data.count), date: TestSupport.date)
+        let spool = try OrderedEntrySpool(directory: root, tag: "lha-entry", diskBacked: true)
+        // 1 MiB を超える member は片の圧縮だけを使い、差し替えた encoder を呼ばない。
+        let job = LHAEntryCompressionJob(entry: entry, data: data, spool: spool, threads: threads,
+                                         encoder: { _ in throw WriterError.compression(-77) })
+        return try LHAEntryCompressor.encode(job, configuration: .init(), cancellation: cancellation)
+    }
+
+    /// 入力は既にメモリにあるので、scratch へ書くのは圧縮した byte だけ。member ごとに一つを作り、書き終えると閉じる。
+    func testWindowMembersWriteOnlyCompressedBytesToScratch() throws {
+        let root = try TestSupport.directory("lha-direct-scratch")
+        let text = Self.text(3 * Self.chunk + 17), random = LHATestSupport.random(2 * Self.chunk + 17)
+        let created = Mutex<[Scratch]>([])
+        try ScratchFile.$testingCreated.withValue({ fd in created.withLock { $0.append(Scratch(fd)) } }) {
+            let items = [text, random, text].enumerated().map { ExpectedEntry(name: "member-\($0)", data: $1) }
+            let archive = try write(items + [.init(name: "after", data: Data([66]))], options: .init(), route: .window, in: root)
+            XCTAssertEqual(try LHABytes(archive).members.map(\.method), ["-lh5-", "-lh0-", "-lh5-", "-lh0-"])
+        }
+        XCTAssertEqual(created.withLock { $0.map(\.isOpen) }, [false, false, false])
+        let compressed = try stream(text, .init())
+        for threads in [1, 2] {
+            let written = Mutex(0)
+            try ZipCopyEngine.$writeObserver.withValue({ _, count in written.withLock { $0 += count } }) {
+                let member = try encode(text, threads: threads, in: root)
+                XCTAssertEqual(member.method, "-lh5-")
+                XCTAssertEqual(member.dataLength, UInt64(compressed.count))
+                guard case let .spool(spool) = member.body else { return XCTFail("compressed member left its spool") }
+                var body = Data()
+                try spool.forEachChunk { body.append($0) }
+                XCTAssertTrue(body == compressed, "threads=\(threads)")
+                spool.close()
+            }
+            XCTAssertEqual(written.withLock { $0 }, compressed.count, "threads=\(threads)")
+            let stored = try encode(random, threads: threads, in: root)
+            XCTAssertEqual(stored.method, "-lh0-")
+            XCTAssertEqual(stored.dataLength, UInt64(random.count))
+            guard case let .memory(body) = stored.body else { return XCTFail("stored member was copied to a spool") }
+            XCTAssertTrue(body == random, "threads=\(threads)")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
+    /// writer の abort は worker の取消しに同じ印を使う。次の片を渡す前に止まり、spool を閉じる。
+    func testCancellationBetweenPiecesReleasesSpool() throws {
+        let root = try TestSupport.directory("lha-direct-cancel-pieces")
+        let data = LHATestSupport.random(5 * Self.chunk + 1, alphabetMask: 31)
+        for threads in [1, 2] {
+            let created = Mutex<[Scratch]>([]), writes = Mutex(0), cancellation = CompressionCancellation()
+            try ScratchFile.$testingCreated.withValue({ fd in created.withLock { $0.append(Scratch(fd)) } }) {
+                try ZipCopyEngine.$writeObserver.withValue({ _, _ in
+                    writes.withLock { $0 += 1 }
+                    cancellation.cancel()
+                }) {
+                    XCTAssertThrowsError(try encode(data, threads: threads, cancellation: cancellation, in: root)) {
+                        XCTAssertTrue($0 is CancellationError, "\($0)")
+                    }
+                }
+            }
+            XCTAssertEqual(writes.withLock { $0 }, 1, "threads=\(threads)")
+            XCTAssertEqual(created.withLock { $0.map(\.isOpen) }, [false], "threads=\(threads)")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
     private static func text(_ count: Int) -> Data {
         var result = Data(), line = 0
         while result.count < count {
