@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Synchronization
 import XCTest
 @_spi(SevenZipEditLayout) import KaitoKit
@@ -315,5 +316,64 @@ final class SegmentedRelocationTests: XCTestCase {
         let old = try XCTUnwrap(SevenZipEditModel.read(SevenZipEditSupport.reader(solid))), new = try XCTUnwrap(SevenZipEditModel.read(SevenZipEditSupport.reader(result)))
         XCTAssertGreaterThan(new.packs[0].length, old.packs[0].length)
         XCTAssertGreaterThan(UInt64(grown.clone.bytes.count), new.mainPackEnd)
+    }
+
+    // 計測（opt-in）。大きい file を一つ追加した後の予約で prefix の長さを変え、commit の時間と書いた量、出力の SHA-256 を出す。
+    // remove は追加を前へ、rename は後ろへ動かす。SHA-256 は計測の外で取り、変更の前後の出力を比べる。
+    func testLargeRelocatedAppendCommitTimings() throws {
+        let size = try OptInGate.count("GYOSHUKU_RELOCATED_APPEND_MIB", minimum: 1)
+        // 入力、scratch、出力の新旧の範囲。
+        try TestSupport.requireScratchBytes(UInt64(size) << 22)
+        let rounds = max(1, OptInGate.integer("GYOSHUKU_RELOCATED_APPEND_ROUNDS", default: 3))
+        let root = try TestSupport.directory("relocated-append-\(size)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("input.bin")
+        FileManager.default.createFile(atPath: input.path, contents: nil)
+        let file = try FileHandle(forWritingTo: input)
+        var block = TestCorpus.random(1 << 20)
+        for index in 0..<size {
+            // 塊ごとに先頭を変え、順序や位置の取違えも SHA-256 に出す。
+            withUnsafeBytes(of: UInt64(index).littleEndian) { block.replaceSubrange(0..<8, with: $0) }
+            try file.write(contentsOf: block)
+        }
+        try file.synchronize()
+        try file.close()
+        try FileManager.default.setAttributes([.modificationDate: TestSupport.date, .posixPermissions: 0o644], ofItemAtPath: input.path)
+        let tar = try TarEditTestSupport.fixture(root, size: 65536), sevenZip = try SevenZipEditSupport.source(root)
+        func now() -> Double { ProcessInfo.processInfo.systemUptime }
+        ScaleProbe.report(tag: "RELOCATED-APPEND", columns: ["format", "op", "round", "mib", "add_ms", "commit_ms", "packs_ms", "verification_ms",
+            "written_bytes", "strategy", "output_bytes", "sha256"])
+        for round in 0..<rounds {
+            for (format, operation) in [("tar", "remove"), ("tar", "rename"), ("7z", "remove")] {
+                let output = root.appendingPathComponent("output." + format), writes = IOEvents(), verification = Mutex(0.0)
+                let editor: any ArchiveEditing = format == "tar" ? try TarUpdater.open(url: tar, output: output)
+                    : try SevenZipUpdater.open(url: sevenZip, output: output, options: .init(sevenZipMethod: .copy))
+                let start = now()
+                try editor.add(contentsOf: input, as: "input.bin")
+                if operation == "remove" { try editor.remove(entriesAt: [0]) } else { try editor.rename(entryAt: 0, to: String(repeating: "n", count: 150)) }
+                let edited = now()
+                try SegmentedArchiveOutput.$testingVerificationElapsed.withValue({ seconds in verification.withLock { $0 = seconds } }) {
+                    try ZipCopyEngine.$writeObserver.withValue(writes.write) { try editor.commit() }
+                }
+                let commit = now() - edited, statistics = (editor as? SevenZipUpdater)?.lastCommitStatistics
+                // 7z は updater が共有部品の照合時間を自分の統計へ取り込む。
+                let checked = statistics.map { $0.v2Seconds + $0.selfCheckSeconds } ?? verification.withLock { $0 }
+                let strategy = (editor as? TarUpdater)?.lastCommitStrategy.map { "\($0)" } ?? (editor as? SevenZipUpdater)?.lastCommitStrategy.map { "\($0)" } ?? "-"
+                XCTAssertEqual(strategy, "relocatedAppend")
+                let result = try FileHandle(forReadingFrom: output)
+                var hash = SHA256(), length = 0
+                while try autoreleasepool(invoking: {
+                    guard let bytes = try result.read(upToCount: 4 << 20), !bytes.isEmpty else { return false }
+                    hash.update(data: bytes); length += bytes.count
+                    return true
+                }) {}
+                try result.close()
+                let times = [edited - start, commit, statistics?.packsSeconds ?? (commit - checked), checked].map { String(format: "%.3f", $0 * 1000) }
+                let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+                ScaleProbe.report(tag: "RELOCATED-APPEND", columns: [format, operation, "\(round)", "\(size)"] + times
+                    + ["\(writes.bytes)", strategy, "\(length)", digest])
+                try FileManager.default.removeItem(at: output)
+            }
+        }
     }
 }
