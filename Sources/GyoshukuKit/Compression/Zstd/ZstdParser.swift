@@ -5,40 +5,66 @@ final class ZstdParser {
     let finder: ZstdMatchFinder
     private let p: ZstdEncoderProperties
     private let scratch: UnsafeMutablePointer<ZstdMatch>
-    private let nodes: UnsafeMutablePointer<Node>
+    private var nodes: UnsafeMutablePointer<Node>?
+    private var nodeCount = 0
     private let literalCosts: UnsafeMutablePointer<UInt16>
     private let matchCosts: UnsafeMutablePointer<UInt16>
     private var retainedSequences: [ZstdSequence] = []
-    private var llPrices = [Int](repeating: 0, count: 36)
-    private var mlPrices = [Int](repeating: 0, count: 53)
-    private var ofPrices = [Int](repeating: 0, count: 29)
-    init(properties: ZstdEncoderProperties) {
+    // frame の最初の block は RFC の既定分布で値付けする。
+    private static let initialLLPrices = initialPrices(ZstdFSEEncoder.literals.probabilities, size: 64)
+    private static let initialMLPrices = initialPrices(ZstdFSEEncoder.matches.probabilities, size: 64)
+    private static let initialOFPrices = initialPrices(ZstdFSEEncoder.offsets.probabilities, size: 32)
+    private var llPrices = ZstdParser.initialLLPrices
+    private var mlPrices = ZstdParser.initialMLPrices
+    private var ofPrices = ZstdParser.initialOFPrices
+    private var pricesAreInitial = true
+    // 長さ別の価格表は価格が変わっても次の block まで作り直さない。前の frame の最後の統計は読まれずに終わる。
+    private var costsAreInitial = false
+    private var costsAreStale = true
+    init(properties: ZstdEncoderProperties, positions: Int = .max) {
         let capacity = properties.strategy == .optimal ? ZstdFrameEncoder.blockSize + 1 : 0
-        nodes = .allocate(capacity: capacity)
-        nodes.initialize(repeating: Node(), count: capacity)
-        literalCosts = .allocate(capacity: capacity); literalCosts.initialize(repeating: 0, count: capacity)
-        matchCosts = .allocate(capacity: capacity); matchCosts.initialize(repeating: 0, count: capacity)
-        p = properties; finder = ZstdMatchFinder(properties: p)
+        literalCosts = zstdAllocate(UInt16.self, count: capacity)
+        matchCosts = zstdAllocate(UInt16.self, count: capacity)
+        p = properties; finder = ZstdMatchFinder(properties: p, positions: positions)
         scratch = .allocate(capacity: (p.depth + 4) * (p.strategy == .optimal ? 2 : 1))
-        func prices(_ distribution: [Int], size: Int) -> [Int] {
-            distribution.map { Int(log2(Double(size) / Double(max(1, abs($0)))) * 256) }
-        }
-        if p.strategy == .optimal {
-            llPrices = prices(ZstdFSEEncoder.literals.probabilities, size: 64)
-            mlPrices = prices(ZstdFSEEncoder.matches.probabilities, size: 64)
-            ofPrices = prices(ZstdFSEEncoder.offsets.probabilities, size: 32)
-            refreshCosts()
-        }
+    }
+    private static func initialPrices(_ distribution: [Int], size: Int) -> [Int] {
+        distribution.map { Int(log2(Double(size) / Double(max(1, abs($0)))) * 256) }
+    }
+    /// 前の frame の統計で変わった価格を既定に戻す。finder の表は別に消す。
+    func resetPrices() {
+        guard !pricesAreInitial else { return }
+        llPrices = Self.initialLLPrices; mlPrices = Self.initialMLPrices; ofPrices = Self.initialOFPrices
+        pricesAreInitial = true; costsAreStale = !costsAreInitial
+    }
+    /// 一つの block の全位置と終端の分。残せる大きさで足りなければ最大の block の分を確保する。
+    private func reserveNodes(_ count: Int) -> UnsafeMutablePointer<Node> {
+        if let nodes, count <= nodeCount { return nodes }
+        let retained = ZstdWorkspace.retainedTableBytes / MemoryLayout<Node>.stride
+        free(nodes)
+        nodeCount = count <= retained ? retained : ZstdFrameEncoder.blockSize + 1
+        let result = zstdAllocate(Node.self, count: nodeCount)
+        nodes = result
+        return result
+    }
+    func releaseLargeTables() {
+        finder.releaseLargeLinks()
+        if nodeCount * MemoryLayout<Node>.stride > ZstdWorkspace.retainedTableBytes { free(nodes); nodes = nil; nodeCount = 0 }
+        if retainedSequences.capacity * MemoryLayout<ZstdSequence>.stride > ZstdWorkspace.retainedTableBytes { retainedSequences = [] }
+    }
+    var allocatedBytes: Int {
+        let costs = p.strategy == .optimal ? 2 * (ZstdFrameEncoder.blockSize + 1) * MemoryLayout<UInt16>.stride : 0
+        return finder.allocatedBytes + costs + nodeCount * MemoryLayout<Node>.stride
+            + retainedSequences.capacity * MemoryLayout<ZstdSequence>.stride
+            + (p.depth + 4) * (p.strategy == .optimal ? 2 : 1) * MemoryLayout<ZstdMatch>.stride
     }
     deinit {
         scratch.deallocate()
-        let capacity = p.strategy == .optimal ? ZstdFrameEncoder.blockSize + 1 : 0
-        nodes.deinitialize(count: capacity); nodes.deallocate()
-        literalCosts.deinitialize(count: capacity); literalCosts.deallocate()
-        matchCosts.deinitialize(count: capacity); matchCosts.deallocate()
+        free(nodes); free(literalCosts); free(matchCosts)
     }
     private func refreshCosts() {
-        guard p.strategy == .optimal else { return }
+        guard costsAreStale else { return }
+        costsAreStale = false; costsAreInitial = pricesAreInitial
         for code in ZstdSequences.literalBases.indices {
             let start = ZstdSequences.literalBases[code]
             let end = code + 1 < ZstdSequences.literalBases.count ? ZstdSequences.literalBases[code + 1] : ZstdFrameEncoder.blockSize + 1
@@ -65,7 +91,7 @@ final class ZstdParser {
             return counts.map { max(64, Int(log2(total / Double($0)) * 256)) }
         }
         llPrices = prices(ll); mlPrices = prices(ml); ofPrices = prices(of)
-        refreshCosts()
+        pricesAreInitial = false; costsAreStale = true
     }
     func parse(_ bytes: UnsafePointer<UInt8>, count: Int, position: Int, repeats: ZstdRepeatOffsets) -> [ZstdSequence] {
         precondition(position >= 0 && count >= 0 && count <= ZstdFrameEncoder.blockSize
@@ -88,7 +114,7 @@ final class ZstdParser {
         return result
     }
     @inline(__always) private func best(_ bytes: UnsafePointer<UInt8>, index: Int, count: Int,
-                                       position: Int, repeats: ZstdRepeatOffsets, literals: Int) -> ZstdMatch {
+                                       position: Int, repeats: ZstdRepeatOffsets) -> ZstdMatch {
         var match = ZstdMatch(length: 0, distance: 0)
         let available = count - index
         let maximumDistance = min(p.windowSize, position + index)
@@ -329,15 +355,17 @@ final class ZstdParser {
     private func greedy(_ bytes: UnsafePointer<UInt8>, count: Int, position: Int, repeats: ZstdRepeatOffsets) -> [ZstdSequence] {
         var reps = repeats, sequences = takeSequences(count)
         var index = 0, anchor = 0
-        let lazy = p.strategy == .lazy ? 1 : p.strategy == .lazy2 ? 2 : 0
+        // 他の方式は parse が別の経路へ振り分ける。先読みは必ず1か2。
+        assert(p.strategy == .lazy || p.strategy == .lazy2)
+        let lazy = p.strategy == .lazy ? 1 : 2
         while index + 4 <= count {
-            var match = best(bytes, index: index, count: count, position: position, repeats: reps, literals: index - anchor)
+            var match = best(bytes, index: index, count: count, position: position, repeats: reps)
             guard match.length >= 3 else {
                 index += 1
                 continue
             }
             var inserted = index, start = index
-            if lazy > 0 && match.length < p.niceLength {
+            if match.length < p.niceLength {
                 for ahead in 1...lazy where index + ahead + 4 <= count {
                     // 先読み1で長い改善一致を得たら、先読み2は辞書挿入だけにする。
                     // 挿入位置を保ち、一致内のサンプリングの位相を変えない。
@@ -346,8 +374,7 @@ final class ZstdParser {
                         inserted = index + ahead
                         break
                     }
-                    let next = best(bytes, index: index + ahead, count: count, position: position, repeats: reps,
-                                    literals: index + ahead - anchor)
+                    let next = best(bytes, index: index + ahead, count: count, position: position, repeats: reps)
                     inserted = index + ahead
                     if next.length > match.length + ahead {
                         match = next; start = index + ahead
@@ -390,6 +417,8 @@ final class ZstdParser {
         var frequencies = [Int](repeating: 1, count: 256)
         for i in 0..<count { frequencies[Int(bytes[i])] += 1 }
         let literalPrices = frequencies.map { min(2048, max(256, Int(log2(Double(count + 256) / Double($0)) * 256))) }
+        refreshCosts()
+        let nodes = reserveNodes(count + 1)
         nodes.update(repeating: Node(), count: count + 1)
         nodes[0] = Node(price: literalPrice(0), reps: repeats)
         let second = scratch + p.depth + 4

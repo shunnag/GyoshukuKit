@@ -1,4 +1,5 @@
 // Independent implementation from RFC 8878; no zstd source consulted.
+import CryptoKit
 import Foundation
 import XCTest
 @testable import GyoshukuKit
@@ -59,6 +60,37 @@ final class ZstdEncoderBenchmarkTests: XCTestCase {
                 try profile.write(input, finish: true) { _ in }
                 TestSupport.report(profile.profile.report(corpus: name, level: level))
             }
+        }
+        #endif
+    }
+    /// ZIP の小さい項目と同じ 1〜4 KiB の独立 frame を続けて作る。符号化より表の確保と消去が重くなる大きさ。
+    func testSmallFrameBenchmark() throws {
+        try OptInGate.flag("GYOSHUKU_ZSTD_BENCHMARK")
+        #if DEBUG
+        XCTFail("Run ZstdEncoderBenchmarkTests with -c release")
+        #else
+        let text = LZMAEncoderCorpus.text(size: 4 << 20)
+        var random = TestCorpus.XorShift64(state: 0x534D_414C_4C46_524D)
+        let frames = (0..<10_000).map { _ in
+            let size = 1024 + Int(random.next() % 3073), start = Int(random.next() % UInt64(text.count - size))
+            return text.subdata(in: start..<(start + size))
+        }
+        let input = frames.reduce(0) { $0 + $1.count }
+        TestSupport.report("ZSTD-SMALL\tlevel\tframes\tinput\toutput\tseconds\tbest-us/frame\tSHA-256")
+        for level in [3, 9, 19] {
+            var hash = SHA256(), output = 0, total = 0.0, fastest = Double.infinity
+            // 全体の時間と、1,000 frame ごとの区間で最も速い平均を出す。hash は計測に含めない。
+            for start in stride(from: 0, to: frames.count, by: 1000) {
+                let slice = frames[start..<(start + 1000)]
+                let begin = ProcessInfo.processInfo.systemUptime
+                let encoded = try slice.map { try ZstdFrameEncoder.encode($0, level: level) }
+                let seconds = ProcessInfo.processInfo.systemUptime - begin
+                total += seconds; fastest = min(fastest, seconds / 1000)
+                for frame in encoded { hash.update(data: frame); output += frame.count }
+            }
+            let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            TestSupport.report(String(format: "ZSTD-SMALL\t%d\t%d\t%d\t%d\t%.6f\t%.3f\t%@", level, frames.count, input, output,
+                                      total, fastest * 1e6, digest))
         }
         #endif
     }
