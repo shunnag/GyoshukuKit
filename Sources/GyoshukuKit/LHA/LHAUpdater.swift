@@ -22,16 +22,12 @@ public final class LHAUpdater: ArchiveEditing {
     private let options: WriterOptions
     private let reader: ArchiveReader
     private let layout: LHALayout
-    private let ledger: EntryEditLedger
+    private let session: UpdaterSession
+    private var ledger: EntryEditLedger { session.ledger }
     private let destination: SegmentedArchiveOutput
     private let encoder: (@Sendable (Data) throws -> Data)?
     private var renamedHeaders: [Int: Data] = [:]
-    private var writerPathsNeedRefresh = false
-    private var writer: ArchiveWriter?
     private var appendStart: UInt64?
-    private enum State { case adding, committing, committed, failed }
-    private var state = State.adding
-    private var additionsClosed = false
 
     /// open 時の KaitoKit の名前。予約や追加は反映しない。
     public var entryNames: [String] { reader.entries.map(\.name) }
@@ -40,11 +36,11 @@ public final class LHAUpdater: ArchiveEditing {
                  layout: LHALayout, names: [String], encoder: (@Sendable (Data) throws -> Data)?) {
         self.snapshot = snapshot; self.output = output; self.options = options
         self.reader = reader; self.layout = layout; self.encoder = encoder
-        ledger = EntryEditLedger(names: names, entries: reader.entries)
+        session = UpdaterSession(ledger: EntryEditLedger(names: names, entries: reader.entries))
         destination = SegmentedArchiveOutput(snapshot: snapshot, output: output, pathExtension: "lzh",
                                            sequential: Self.testingDisablesClone)
     }
-    deinit { if state != .committed { cleanup() } }
+    deinit { if session.state != .committed { cleanup() } }
 
     /// output は存在しない file URL。親 directory は呼出側で用意する。
     /// .beginning と編集できない構造は open でだけ requiresRewrite を返す。
@@ -93,25 +89,16 @@ public final class LHAUpdater: ArchiveEditing {
     }
 
     public func finishAdditions(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws {
-        try perform {
-            additionsClosed = true
-            if let writer { try writer.finishAdditions(progress: progress) }
-            else {
-                let meter = CommitProgressMeter(total: 0, progress: progress)
-                try meter.start()
-                try meter.finish()
-            }
-        }
+        try perform { try session.closeAdditions(drainsWriter: true, progress: progress) }
     }
 
     private func performAddition(_ body: () throws -> Void) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
-        try perform(body)
+        try session.performAddition(cleanup: cleanup, body)
     }
 
     public func add(contentsOf url: URL, as path: String) throws { try add(contentsOf: url, as: path, ownerIDs: nil) }
     public func add(contentsOf url: URL, as path: String, ownerIDs: ArchiveOwnerIDs?) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
+        try session.checkAdditionsOpen()
         guard ownerIDs == nil else { throw WriterError.unsupportedOption("ownerIDs") }
         try performAddition { try preparedWriter().add(contentsOf: url, as: path) }
     }
@@ -120,20 +107,19 @@ public final class LHAUpdater: ArchiveEditing {
     }
     public func addDirectory(_ path: String) throws { try addDirectory(path, modificationDate: nil, ownerIDs: nil) }
     public func addDirectory(_ path: String, modificationDate: Date?, ownerIDs: ArchiveOwnerIDs?) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
+        try session.checkAdditionsOpen()
         guard ownerIDs == nil else { throw WriterError.unsupportedOption("ownerIDs") }
         try performAddition { try preparedWriter().addDirectory(path, modificationDate: modificationDate, ownerIDs: nil) }
     }
     public func remove(entriesAt indices: [Int]) throws {
         try perform {
-            try ledger.remove(indices, appendedBy: writer)
+            try session.remove(indices)
             for index in indices { renamedHeaders.removeValue(forKey: index) }
-            writerPathsNeedRefresh = true
         }
     }
     public func rename(entryAt index: Int, to path: String) throws {
         try perform {
-            let name = try ledger.rename(index, to: path, format: .lha, appendedBy: writer)
+            let name = try session.rename(index, to: path, format: .lha)
             let entry = reader.entries[index], directory = entry.kind == .directory
             if name == ledger.names[index] { renamedHeaders.removeValue(forKey: index) }
             else {
@@ -144,7 +130,6 @@ public final class LHAUpdater: ArchiveEditing {
                             packedSize: directory ? 0 : UInt32(member.dataRange.byteLength),
                             crc: directory ? 0 : member.crc16)
             }
-            writerPathsNeedRefresh = true
         }
     }
     public func commit() throws { try commit(progress: nil) }
@@ -152,13 +137,11 @@ public final class LHAUpdater: ArchiveEditing {
     /// total は書く byte、V2/V5 の照合読取、追加 block の長さの和。計画後は固定する。
     /// callback の throw・取消し・再入は失敗となる。成功後の再呼出しは何もしない。
     public func commit(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws {
-        if state == .committed { return }
-        try perform {
-            state = .committing
+        try session.commit(cleanup: cleanup) {
             try snapshot.checkUnchanged()
-            let appendedEnd = try writer?.endAppendedMembers()
-            let records = writer?.appendedLHAMemberRecords ?? []
-            writer = nil
+            let appendedEnd = try session.writer?.endAppendedMembers()
+            let records = session.writer?.appendedLHAMemberRecords ?? []
+            session.writer = nil
             let appended = appendedEnd.map { appendStart!..<$0 }
             let additionLength = appended?.byteLength ?? 0
             let plan = try makePlan(additionLength: additionLength)
@@ -166,10 +149,7 @@ public final class LHAUpdater: ArchiveEditing {
             let finalLength = plan.isChanged ? try checkedAdd(plan.membersEnd, checkedAdd(additionLength, 1)) : snapshot.source.length
             let outputPlan = SegmentCommitPlan(prefix: prefix, appended: appended, terminal: plan.terminal,
                 finalLength: finalLength, formatVerificationUnits: try checkedAdd(plan.boundaryBytes * 2, additionLength))
-            let meter = CommitProgressMeter(total: destination.units(for: outputPlan), progress: { update in
-                try progress?(update)
-                guard self.state == .committing else { throw UpdaterError.invalidState }
-            })
+            let meter = CommitProgressMeter(total: destination.units(for: outputPlan), progress: session.commitProgress(progress))
             try Task.checkCancellation()
             try meter.start()
             let fault = Self.testingFault.map {
@@ -186,7 +166,6 @@ public final class LHAUpdater: ArchiveEditing {
             try Task.checkCancellation()
             snapshot.cleanup()
             lastCommitStrategy = CommitStrategy(strategy, appendWasSplice: !ledger.removed.isEmpty || !plan.changed.isEmpty)
-            state = .committed
         }
     }
 
@@ -194,28 +173,19 @@ public final class LHAUpdater: ArchiveEditing {
         try LHAEditPlan.make(layout: layout, removed: ledger.removed, renamed: renamedHeaders, additionLength: additionLength)
     }
     private func preparedWriter() throws -> ArchiveWriter {
-        if let writer {
-            if writerPathsNeedRefresh { writer.replaceExistingPaths(ledger.existingPaths); writerPathsNeedRefresh = false }
+        try session.preparedWriter {
+            let plan = try makePlan()
+            let handle = try destination.beginAppend(at: plan.membersEnd, prefix: plan.prefix)
+            let writer = try ArchiveWriter.lhaAppend(output: handle, url: output, at: plan.membersEnd,
+                                                     options: options, existingPaths: ledger.existingPaths, encoder: encoder)
+            appendStart = plan.membersEnd
             return writer
         }
-        let plan = try makePlan()
-        let handle = try destination.beginAppend(at: plan.membersEnd, prefix: plan.prefix)
-        let writer = try ArchiveWriter.lhaAppend(output: handle, url: output, at: plan.membersEnd,
-                                                 options: options, existingPaths: ledger.existingPaths, encoder: encoder)
-        self.writer = writer; appendStart = plan.membersEnd; writerPathsNeedRefresh = false
-        return writer
     }
 
-    private func perform(_ body: () throws -> Void) throws {
-        guard state == .adding else {
-            if state == .committing { state = .failed }
-            throw UpdaterError.invalidState
-        }
-        do { try Task.checkCancellation(); try body() }
-        catch { state = .failed; cleanup(); throw error }
-    }
+    private func perform(_ body: () throws -> Void) throws { try session.perform(cleanup: cleanup, body) }
     // writer の衝突・符号化失敗も transaction 全体の失敗。abort は clone も含め出力を無効にする。
-    private func cleanup() { writer = nil; destination.discard() }
+    private func cleanup() { session.writer = nil; destination.discard() }
 }
 
 extension LHAUpdater.CommitStrategy {
