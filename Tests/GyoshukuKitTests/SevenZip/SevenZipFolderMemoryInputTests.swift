@@ -266,7 +266,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
 
     func testFolderInputStaysInMemoryUpToLimit() throws {
         let root = try TestSupport.directory("7z-folder-input-placement"), limit = Self.limit
-        // 非 solid の一 file は入力窓の上限まで。超えると入力の一つと、並列の窓では出力の一つを disk に置く。
+        // 1 MiB より小さい入力窓では、pipeline の有無によらず窓の上限まで。超えると入力の一つと、並列の窓では出力の一つを disk に置く。
         try EntryCompressionConfiguration.$testingInputLimit.withValue(limit) {
             for method in Self.methods {
                 for (size, serial, parallel) in [(limit - 1, 0, 0), (limit, 0, 0), (limit + 1, 1, 2)] {
@@ -276,7 +276,17 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
             }
         }
         let window = EntryCompressionConfiguration.inputLimit, solidLimit = Self.solidLimit
-        let cases: [([Int], SevenZipSolidMode, Int)] = [([window], .off, 0), ([window + 1], .off, 1),
+        // 既定の 16 MiB の窓。出力が小さくなる deflate で、入力の置き場所だけを数える。
+        let deflate = Self.options(.deflate, threads: 4)
+        XCTAssertEqual(try Self.scratchCount([window], options: deflate, in: root), 0)
+        XCTAssertEqual(try Self.scratchCount([window + 1], options: deflate, in: root), 2)
+        // 予算に二枠が入らず pipeline を作らないときは、thread 数によらず 1 MiB まで。
+        try EntryCompressionConfiguration.$testingMemoryBudget.withValue(1) {
+            XCTAssertEqual(try Self.scratchCount([solidLimit], options: deflate, in: root), 0)
+            XCTAssertEqual(try Self.scratchCount([solidLimit + 1], options: deflate, in: root), 1)
+        }
+        // 一 thread も pipeline がなく、枠の I/O 予約もないので、非 solid でも 1 MiB まで。
+        let cases: [([Int], SevenZipSolidMode, Int)] = [([solidLimit], .off, 0), ([solidLimit + 1], .off, 1), ([window], .off, 1),
             // 後から育つ solid は出力 spool と同じ 1 MiB まで。最初の file だけで超えても、途中で超えても一つ。
             ([solidLimit - 1], .on(), 0), ([solidLimit], .on(), 0), ([solidLimit + 1], .on(), 1),
             ([300_001, 700_001, solidLimit - 1_000_003], .on(), 0), ([300_001, 700_001, solidLimit - 1_000_002], .on(), 0),

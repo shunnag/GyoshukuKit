@@ -124,10 +124,11 @@ final class SevenZipBlockWriter {
     private var parallelLimit: UInt64 {
         options.sevenZipSolid == .off ? UInt64(EntryCompressionConfiguration.inputLimit) : options.resolvedSevenZipBlockSize
     }
-    /// メモリに置く folder 入力の上限。非 solid の一 file は、枠の I/O 予約が数える入力と同じ量まで。
-    /// 後から育つ solid は出力 spool と同じ量まで。pendingInputBytes は一 folder を parallelLimit までしか数えないので、それも超えない。
+    /// メモリに置く folder 入力の上限。pipeline のある非 solid の一 file は、枠の I/O 予約が数える入力と同じ量まで。
+    /// 後から育つ solid と、枠の予約を持たない pipeline なしの逐次経路は、出力 spool と同じ 1 MiB まで。
+    /// pendingInputBytes は一 folder を parallelLimit までしか数えないので、それも超えない。
     private var memoryInputLimit: UInt64 {
-        options.sevenZipSolid == .off ? parallelLimit : min(parallelLimit, UInt64(OrderedEntrySpool.memoryLimit))
+        options.sevenZipSolid == .off && pipeline != nil ? parallelLimit : min(parallelLimit, UInt64(OrderedEntrySpool.memoryLimit))
     }
     var pendingInputBytes: UInt64 { min(assembly?.length ?? 0, parallelLimit) + (pipeline?.pendingInputBytes ?? 0) }
     private var attribution: AdditionAttribution?
