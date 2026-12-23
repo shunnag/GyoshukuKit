@@ -10,19 +10,20 @@ final class TarWriter {
     private let compressor: (any TarCompressor)?
     private let usesCompressionHeuristic: Bool
     private var position: UInt64 = 0
-    // 出力へ書き終えた位置。溜めている byte は position にだけ含まれる。
-    private var writtenEnd: UInt64
     // 追加した member の区切りを memberLayouts に残す。圧縮 tar の更新が splice の計画に使う。
     private let recordsMemberLayout: Bool
-    // 書き出した範囲を ZipCopyEngine.writeObserver に知らせる。updater の末尾追加だけが立てる。
+    // 書いた byte を ZipCopyEngine.writeObserver に知らせる。updater の末尾追加だけが立てる。
     private let observesWrites: Bool
-    // 書き出す直前に byte 数を渡す。圧縮 tar の更新が作業ファイルの書込量を数える。
+    // 書く直前に byte 数を渡す。圧縮 tar の更新が作業ファイルの書込量を数える。
     private let willWrite: ((Int) throws -> Void)?
     private(set) var memberLayouts: [(groupStart: UInt64, dataStart: UInt64, end: UInt64)] = []
     private var finished = false
     private var aborted = false
     private var outputBuffer = Data()
     private var bufferedAttribution: AdditionAttribution?
+    private var buffersOutput: Bool {
+        compressor == nil && !recordsMemberLayout && !observesWrites && willWrite == nil
+    }
     private struct FileID: Hashable { let device: Int64; let inode: UInt64 }
     private var hardLinks: [FileID: (path: String, signature: [Int64])] = [:]
 
@@ -34,7 +35,6 @@ final class TarWriter {
         self.compressor = compressor
         self.usesCompressionHeuristic = usesCompressionHeuristic
         self.position = startPosition
-        writtenEnd = startPosition
         self.recordsMemberLayout = recordsMemberLayout
         self.observesWrites = observesWrites
         self.willWrite = willWrite
@@ -106,9 +106,6 @@ final class TarWriter {
             try write(Data(count: TarRecords.padding(size)))
         }
         if recordsMemberLayout { memberLayouts.append((groupStart, dataStart, position)) }
-        // updater への項目別の追加は戻る前に書き終える。書込の失敗をその呼出しで返し、commit の進捗が数えない書込を残さない。
-        // 一括追加の分は ArchiveWriter が通知の前と最後に flushOutput を呼ぶ。
-        if observesWrites, Self.additionAttribution == nil { try flushOutput() }
     }
 
     func endMembers() throws -> UInt64 {
@@ -156,34 +153,28 @@ final class TarWriter {
 
     private func emit(_ data: Data) throws {
         try Task.checkCancellation()
-        // 圧縮器は自分でまとめた片を渡すので、溜めるのは非圧縮の tar だけ。
-        guard compressor == nil else { return try writeOut(data) }
-        // 長さ 0 の padding を溜めた扱いにすると、次の項目の書込の失敗が書き終えた項目へ帰属する。
-        guard !data.isEmpty else { return }
-        if data.count >= IOChunk.size {
-            try flushOutput()
-            // 書き出しの通知で取り消されたら、続く本文は書かない。
-            try Task.checkCancellation()
-            try writeOut(data)
-        } else {
-            if outputBuffer.count + data.count > IOChunk.size { try flushOutput() }
-            if bufferedAttribution == nil { bufferedAttribution = Self.additionAttribution }
-            outputBuffer.append(data)
+        if buffersOutput {
+            // 長さ 0 の padding を溜めた扱いにすると、次の項目の書込の失敗が書き終えた項目へ帰属する。
+            guard !data.isEmpty else { return }
+            if data.count >= IOChunk.size {
+                try flushOutput()
+                try output.write(contentsOf: data)
+            } else {
+                if outputBuffer.count + data.count > IOChunk.size { try flushOutput() }
+                if bufferedAttribution == nil { bufferedAttribution = Self.additionAttribution }
+                outputBuffer.append(data)
+            }
+            return
         }
-    }
-
-    // 計上は byte が出力に届く前に済ませ、通知は書いた後に、書いた範囲の先頭から行う。
-    private func writeOut(_ data: Data) throws {
         try willWrite?(data.count)
         try output.write(contentsOf: data)
-        if observesWrites { ZipCopyEngine.writeObserver?(writtenEnd, data.count) }
-        writtenEnd += UInt64(data.count)
+        if observesWrites { ZipCopyEngine.writeObserver?(position, data.count) }
     }
 
     func flushOutput() throws {
         guard !outputBuffer.isEmpty else { return }
         try Task.checkCancellation()
-        do { try writeOut(outputBuffer) }
+        do { try output.write(contentsOf: outputBuffer) }
         catch {
             if let entry = bufferedAttribution { throw additionFailure(error, index: entry.index, addition: entry.addition) }
             throw error

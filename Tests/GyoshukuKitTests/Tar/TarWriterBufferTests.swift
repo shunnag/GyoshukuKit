@@ -198,25 +198,6 @@ final class TarWriterBufferTests: XCTestCase {
         }
     }
 
-    func testAppendCoalescesSmallMembers() throws {
-        let root = try TestSupport.directory("tar-append-coalesced")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let items = try BatchAdditionTestSupport.small(root, count: 600, size: 1_024), total = items.count * 1_536
-        // 一括追加は 256 KiB ごと、項目ごとに通知する一括追加と項目別の追加は一項目に一度だけ書く。
-        for (mode, limit) in [(total + IOChunk.size - 1) / IOChunk.size + 1, items.count, items.count].enumerated() {
-            let accounting = try Accounting(root.appendingPathComponent("\(mode).tar")), writes = IOEvents()
-            let writer = try accounting.writer()
-            try ZipCopyEngine.$writeObserver.withValue(writes.write) {
-                if mode == 2 { try BatchAdditionTestSupport.singles(writer, items) }
-                else { try writer.add(items, events: mode == 0 ? nil : { _ in }) }
-                XCTAssertEqual(try writer.endAppendedMembers(), UInt64(Accounting.start + total))
-            }
-            XCTAssertEqual(writes.bytes, UInt64(total))
-            XCTAssertEqual(writes.events.count, accounting.calls)
-            XCTAssertLessThanOrEqual(accounting.calls, limit, "mode \(mode)")
-        }
-    }
-
     // 項目別の追加は戻る前に書き終え、書込の失敗もその呼出しで返す。
     func testPerItemAppendIsWrittenBeforeReturning() throws {
         let root = try TestSupport.directory("tar-append-per-item")
@@ -235,90 +216,5 @@ final class TarWriterBufferTests: XCTestCase {
             }
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
-    }
-
-    // 溜めた分の計上に失敗したら、前の書き出しまでで止め、まだ書いていない最初の項目へ帰属させる。
-    func testAppendSpaceFailureStopsAtPreviousFlush() throws {
-        let root = try TestSupport.directory("tar-append-flush-space")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let items = try BatchAdditionTestSupport.small(root, count: 400, size: 1_024)
-        let accounting = try Accounting(root.appendingPathComponent("out.tar"), limit: 300_000), writes = IOEvents()
-        let writer = try accounting.writer()
-        XCTAssertThrowsError(try ZipCopyEngine.$writeObserver.withValue(writes.write) { try writer.add(items, events: nil) }) {
-            let failure = $0 as? ArchiveAdditionError
-            XCTAssertEqual(failure?.index, accounting.accepted / 1_536)
-            XCTAssertEqual(failure?.index, 170)
-            XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure)
-        }
-        XCTAssertEqual(accounting.calls, 1)
-        // 170 項目と次の項目の header まで。まだ書いていない最初の byte は 170 番の本文になる。
-        XCTAssertEqual(accounting.accepted, 261_632)
-        XCTAssertEqual(writes.ranges, [UInt64(Accounting.start)..<UInt64(Accounting.start + accounting.accepted)])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
-    }
-
-    // folder を追加した時の、溜めた分の失敗の帰属。index と path は追加した項目のまま、
-    // sourceURL はまだ書いていない最初の byte を渡した子孫になる。folder 自身の header なら、追加した folder を返す。
-    func testAppendFlushFailureInsideFolderReportsDescendant() throws {
-        let root = try TestSupport.directory("tar-append-folder-space")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("tree")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        let children = try BatchAdditionTestSupport.small(folder, count: 400, size: 1_024).map { $0.sourceURL!.lastPathComponent }.sorted()
-        let item = ArchiveAddition(path: "added", source: .contents(of: folder))
-        // 512 + 400 * 1,536 byte は三度に分けて書く。最初と途中の書き出し、再帰を終えた後の最後の書き出しで失敗させる。
-        // 三度の書き出しは、folder の header、名前順で 170 番の本文、341 番の header から始まる。
-        for (limit, source) in [(0, folder), (262_144, folder.appendingPathComponent(children[170])),
-                                (524_288, folder.appendingPathComponent(children[341]))] {
-            for notifies in [false, true] {
-                let label = "limit \(limit), events \(notifies)"
-                let accounting = try Accounting(root.appendingPathComponent("\(limit)-\(notifies).tar"), limit: limit)
-                let writer = try accounting.writer()
-                XCTAssertThrowsError(try writer.add([item], events: notifies ? { _ in } : nil), label) {
-                    let failure = $0 as? ArchiveAdditionError
-                    XCTAssertEqual(failure?.index, 0, label)
-                    XCTAssertEqual(failure?.path, "added", label)
-                    XCTAssertEqual(failure?.sourceURL, source, label)
-                    XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure, label)
-                }
-                XCTAssertEqual(accounting.accepted, limit, label)
-                XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path), label)
-            }
-        }
-    }
-
-    // 新規作成の tar も同じ。入れ子の folder の中の子孫まで帰属させ、項目別の追加の失敗は包まない。
-    func testCreationFlushFailureInsideNestedFolderReportsDescendant() throws {
-        let root = try TestSupport.directory("tar-create-folder-space")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("tree"), nested = folder.appendingPathComponent("nested")
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
-        let children = try BatchAdditionTestSupport.small(nested, count: 200, size: 1_024).map { $0.sourceURL!.lastPathComponent }.sorted()
-        for batch in [false, true] {
-            let output = root.appendingPathComponent("\(batch).tar")
-            try Data().write(to: output)
-            let handle = try FileHandle(forWritingTo: output)
-            var accepted = 0
-            let tar = TarWriter(output: handle, url: output, compressor: nil, willWrite: { count in
-                guard accepted + count <= 262_144 else { throw Self.spaceFailure }
-                accepted += count
-            })
-            let writer = ArchiveWriter(output: handle, url: output, format: .tar,
-                                       options: .init(compressionThreads: 4), tarWriter: tar)
-            XCTAssertThrowsError(try {
-                if batch { try writer.add([.init(path: "added", source: .contents(of: folder))], events: nil) }
-                else { try writer.add(contentsOf: folder, as: "added"); try writer.finish() }
-            }()) { error in
-                guard batch else { return XCTAssertEqual(error as? WriterError, Self.spaceFailure) }
-                let failure = error as? ArchiveAdditionError
-                XCTAssertEqual(failure?.index, 0)
-                XCTAssertEqual(failure?.path, "added")
-                // 二つの header と 170 個の file で最初の書き出しがちょうど埋まり、次は 170 番の header から始まる。
-                XCTAssertEqual(failure?.sourceURL, nested.appendingPathComponent(children[170]))
-                XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure)
-            }
-            XCTAssertEqual(accepted, 262_144)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
-        }
     }
 }
