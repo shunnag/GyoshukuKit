@@ -60,32 +60,22 @@ final class SevenZipBlockWriter {
         folderThreads = threads
         codecThreads = configuration.codecThreads
         longPoleThreads = configuration.longPoleThreads
-        let cancellation = self.cancellation
-        let bzip2Encoder = ParallelBzip2StreamEncoder.testingEncoder
-        let workerRead = SevenZipWriter.testingWorkerRead
+        let worker = SevenZipFolderWorker(chunkSize: chunkSize, cancellation: cancellation, workerActivity: workerActivity)
 
         pipeline = threads > 1 || configuration.longPoleThreads > 0 ? OrderedChunkPipeline(threads: threads, failure: { tag, error in
             guard let attribution = tag.attribution else { return error }
             return additionFailure(error, index: attribution.index, addition: attribution.addition)
         }) { job in
             do {
-                var workerOptions = options
-                workerOptions.compressionThreads = job.threads
-                workerOptions.sevenZipMethod = job.method
+                var folderOptions = options
+                folderOptions.sevenZipMethod = job.method
                 var crc: UInt32 = 0
                 func encode(read: (Int) throws -> Data) throws -> SevenZipFolderEncoder {
-                    try ParallelBzip2StreamEncoder.$testingEncoder.withValue(bzip2Encoder) {
-                        try SevenZipFolderEncoder.encode(size: job.size, options: workerOptions, chunkSize: chunkSize, inlineSingleThread: true,
-                            aes: job.aes, filter: job.filter, workerActivity: workerActivity, cancellation: cancellation, read: { count in
-                                try cancellation.check()
-                                try workerRead?(job.name, job.size)
-                                let bytes = try read(count)
-                                if case .file = job.input { crc = updateCRC(crc, bytes) }
-                                return bytes
-                            }, write: { bytes in
-                                try cancellation.check()
-                                try job.output.append(bytes)
-                            })
+                    try worker.encode(name: job.name, size: job.size, options: folderOptions, threads: job.threads,
+                                      aes: job.aes, filter: job.filter, to: job.output) { count in
+                        let bytes = try read(count)
+                        if case .file = job.input { crc = updateCRC(crc, bytes) }
+                        return bytes
                     }
                 }
                 let encoder: SevenZipFolderEncoder
@@ -243,12 +233,11 @@ final class SevenZipBlockWriter {
         let oversized = size > parallelLimit
         if oversized, let earlyEntry { try pipeline!.joinEarly(earlyEntry.ticket) }
         if let pipeline, !(oversized && SevenZipWriter.testingOldDrain), !(final && pipeline.pendingCount == 0) {
-            let reservedCodec = oversized && longPoleThreads > 0
             try pipeline.waitForCapacity(reserved: oversized, didEmit: didEmit) {
                 tag, result in try self.emit(tag, result, position: position, write: write)
             }
-            let normalCodecs = codecThreads - longPoleThreads
-            let finderThreads = oversized && options.sevenZipMethod == .lzma ? min(2, normalCodecs) : 1
+            let share = SevenZipThreadShare(method: options.sevenZipMethod, isLongPole: oversized, requestedThreads: options.resolvedCompressionThreads,
+                codecThreads: codecThreads, longPoleThreads: longPoleThreads)
             // 単一 stream の codec は一枠、片並列は実際の片数まで予約する。
             let pieces: Int
             switch currentMethod {
@@ -260,18 +249,16 @@ final class SevenZipBlockWriter {
                 pieces = Int(min(UInt64(options.resolvedCompressionThreads), (size - 1) / UInt64(width) + 1))
             case .bzip2:
                 pieces = ParallelBzip2StreamEncoder.estimatedChunkCount(size: size, level: options.bzip2Level)
-            case .lzma: pieces = finderThreads
+            case .lzma: pieces = share.finderThreads
             case .ppmd, .copy: pieces = 1
             }
             // 大きいfolderにも最低限の片並列を確保し、満杯窓から一枠だけで始めない。
             // 専用枠がないLZMAも、同じcodec予算からparserとfinderの二枠を確保する。
-            let minimum = oversized ? max(finderThreads, min(pieces, max(1, (normalCodecs + 1) / 2))) : 1
-            while !reservedCodec && normalCodecs - assignedThreads < minimum {
+            let minimum = oversized ? max(share.finderThreads, min(pieces, max(1, (share.normalCodecs + 1) / 2))) : 1
+            while share.mustWait(assigned: assignedThreads, minimum: minimum) {
                 try pipeline.emitNext({ tag, result in try self.emit(tag, result, position: position, write: write) }, didEmit: didEmit)
             }
-            // 長いfolderは空いているcodec枠まで使い、通常folder向けの等分で逐次化しない。
-            let share = oversized ? normalCodecs : max(1, options.resolvedCompressionThreads / (pipeline.pendingCount + 1))
-            var innerThreads = reservedCodec ? longPoleThreads : min(pieces, normalCodecs - assignedThreads, share)
+            var innerThreads = share.threads(pieces: pieces, assigned: assignedThreads, pending: pipeline.pendingCount)
             if options.sevenZipMethod == .bzip2, options.sevenZipSolid != .off, currentFilter != .none, !final, !oversized {
                 // filterはfolder内で逐次。次folderがあるときは予約を分け、複数filterを同時に進める。
                 innerThreads = min(innerThreads, max(1, codecThreads / min(4, folderThreads)))
@@ -281,8 +268,7 @@ final class SevenZipBlockWriter {
             let job = Job(input: .scratch(scratch), size: size, output: output, aes: try makeEncryptor(), filter: currentFilter, method: currentMethod, files: indices.count,
                 threads: innerThreads, name: records[indices[0]].name)
             SevenZipWriter.testingWillSubmit?(job.name, pipeline.pendingCount, oversized, innerThreads)
-            // 専用codecは通常窓の予約に混ぜず、専用pipeline枠の返却で再利用する。
-            let normalThreads = reservedCodec ? 0 : innerThreads
+            let normalThreads = share.normalThreads(innerThreads)
             assignedThreads += normalThreads
             try pipeline.submit(job, tag: BlockTag(files: indices, streams: streams, threads: normalThreads, attribution: attribution), weight: min(size, parallelLimit), reserved: oversized,
                 didEmit: didEmit) { tag, result in try self.emit(tag, result, position: position, write: write) }
