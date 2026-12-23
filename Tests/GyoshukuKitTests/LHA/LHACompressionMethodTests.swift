@@ -8,7 +8,14 @@ final class LHACompressionMethodTests: XCTestCase {
     private let levels = [1, WriterOptions().lhaLevel, 9]
     private var lhaUnix: String { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/lha-unix").path }
 
-    func testMethodsLevelsAndParallelHistoriesRoundTripWithIndependentTools() throws {
+    func testMethodsLevelsAndParallelHistoriesRoundTripWithIndependentTools() throws { try verifyMethodsAndLevels(full: false) }
+
+    func testMethodsLevelsAndParallelHistoriesRoundTripWithIndependentToolsFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyMethodsAndLevels(full: true)
+    }
+
+    private func verifyMethodsAndLevels(full: Bool) throws {
         let long = longDistanceInput()
         let line = Data("LHA static Huffman text 日本語\n".utf8)
         var text = Data()
@@ -19,7 +26,7 @@ final class LHACompressionMethodTests: XCTestCase {
             .init(name: "distance.bin", data: long), .init(name: "folder/", kind: .directory, permissions: 0o755),
             .init(name: "日本語.txt", data: text.prefix(4096))
         ]
-        // 8 MiB の縮まない member は、既定の方式と level の組だけに置く。threads 4 では次の member と同じ窓に入り、
+        // 8 MiB の縮まない member は、既定では lh5 の level 6 だけに置き、FullSize では全ての組に置く。threads 4 では次の member と同じ窓に入り、
         // 1 MiB の片ごとに並列で圧縮してから無圧縮に切り替わる。他の組の 64 KiB は一回の圧縮で切り替わる。
         var itemsWithLargeRandom = items
         itemsWithLargeRandom[3].data = LHATestSupport.random(8 << 20)
@@ -27,7 +34,7 @@ final class LHACompressionMethodTests: XCTestCase {
         for method in methods {
             // 無圧縮は level を読まない。LHAWriter.add は最初に addStored へ分かれ、level で変わる encoder も並列の窓も作らない。
             for level in method == .stored ? [WriterOptions().lhaLevel] : levels {
-                let items = method == .lh5 && level == WriterOptions().lhaLevel ? itemsWithLargeRandom : items
+                let items = full || (method == .lh5 && level == WriterOptions().lhaLevel) ? itemsWithLargeRandom : items
                 let label = "lha-method-\(method)-\(level)"
                 let root = try TestSupport.directory(label)
                 var reference: Data?
