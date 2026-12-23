@@ -96,6 +96,12 @@ final class ZstdFrameEncoder {
         zstdAppendLE(storedSize, bytes: fieldBytes, to: &result)
         return result
     }
+    /// 符号化を終えた section や入力を写して一つの block に繋ぐ時間を、段階の計測に足す。
+    private func assemble(_ copy: () -> Void) {
+        let start = collectProfile ? ProcessInfo.processInfo.systemUptime : 0
+        copy()
+        if collectProfile { profile.assembly += ProcessInfo.processInfo.systemUptime - start }
+    }
     private func block(last: Bool, emit: (Data) throws -> Void) throws {
         try Task.checkCancellation()
         let workspace = workspace!, parser = workspace.parser, storage = workspace.window
@@ -151,16 +157,19 @@ final class ZstdFrameEncoder {
             let timing: ((Double, Double, Double) -> Void)? = collectProfile ? { [self] codes, tables, bits in
                 profile.sequenceCodes += codes; profile.sequenceTables += tables; profile.sequenceBits += bits
             } : nil
-            compressed.append(ZstdSequences.encode(sequences, repeats: &proposedRepeats, workspace: workspace.sequences, fast: properties.strategy == .fast, profile: timing))
+            let section = ZstdSequences.encode(sequences, repeats: &proposedRepeats, workspace: workspace.sequences, fast: properties.strategy == .fast, profile: timing)
             if collectProfile { profile.sequences += ProcessInfo.processInfo.systemUptime - start }
+            assemble { compressed.append(section) }
             if compressed.count < n && compressed.count <= Self.blockSize {
                 type = 2; payload = compressed
                 parser.updatePrices(sequences, repeats: repeats); repeats = proposedRepeats
-            } else { payload.append(bytes, count: n) }
+            } else { assemble { payload.append(bytes, count: n) } }
         }
         var output = Data()
-        zstdAppendLE(UInt64(((type == 1 ? n : payload.count) << 3) | (type << 1) | (last ? 1 : 0)), bytes: 3, to: &output)
-        output.append(payload)
+        assemble {
+            zstdAppendLE(UInt64(((type == 1 ? n : payload.count) << 3) | (type << 1) | (last ? 1 : 0)), bytes: 3, to: &output)
+            output.append(payload)
+        }
         try Task.checkCancellation()
         try emit(output)
         position += n; blockStart += n; pendingCount = 0
@@ -277,8 +286,9 @@ struct ZstdEncoderProfile {
     var sequenceCodes = 0.0
     var sequenceTables = 0.0
     var sequenceBits = 0.0
+    var assembly = 0.0
     func report(corpus: String, level: Int) -> String {
-        String(format: "ZSTD-PROFILE\t%@\t%d\tinput+xxh64=%.6f\tmatch+parse=%.6f\tliterals=%.6f\tsequences=%.6f\tcodes=%.6f\ttables=%.6f\tbits=%.6f\tliteral-histogram=%.6f\tliteral-tables=%.6f\tliteral-bits=%.6f",
-               corpus, level, inputAndChecksum, matchAndParse, literals, sequences, sequenceCodes, sequenceTables, sequenceBits, literalHistogram, literalTables, literalBits)
+        String(format: "ZSTD-PROFILE\t%@\t%d\tinput+xxh64=%.6f\tmatch+parse=%.6f\tliterals=%.6f\tsequences=%.6f\tcodes=%.6f\ttables=%.6f\tbits=%.6f\tliteral-histogram=%.6f\tliteral-tables=%.6f\tliteral-bits=%.6f\tassembly=%.6f",
+               corpus, level, inputAndChecksum, matchAndParse, literals, sequences, sequenceCodes, sequenceTables, sequenceBits, literalHistogram, literalTables, literalBits, assembly)
     }
 }
