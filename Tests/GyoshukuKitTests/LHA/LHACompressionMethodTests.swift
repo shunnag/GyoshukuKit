@@ -21,7 +21,8 @@ final class LHACompressionMethodTests: XCTestCase {
         ]
         var packed: [String: Int] = [:]
         for method in methods {
-            for level in levels {
+            // 無圧縮は level を読まない。LHAWriter.add は最初に addStored へ分かれ、level で変わる encoder も並列の窓も作らない。
+            for level in method == .stored ? [WriterOptions().lhaLevel] : levels {
                 let label = "lha-method-\(method)-\(level)"
                 let root = try TestSupport.directory(label)
                 var reference: Data?
