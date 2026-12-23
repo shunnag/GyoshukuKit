@@ -69,14 +69,23 @@ final class SpeedPriorityTests: XCTestCase {
         }, operation: body)
     }
 
-    func testArchivesAcrossThreadsAndPowerPolicies() throws {
+    func testArchivesAcrossThreadsAndPowerPolicies() throws { try verifyArchives(full: false) }
+
+    func testArchivesAcrossThreadsAndPowerPoliciesFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyArchives(full: true)
+    }
+
+    // 既定は明示した1と4 threadだけを比べ、残りの並列数・電力方針・小さい予算はFullSizeで見る。
+    // 単独fileの試験（testSingleFiles…）は既定でも全条件を通す。入力は固定fixtureと同じなので小さくしない。
+    private func verifyArchives(full: Bool) throws {
         let directory = try TestSupport.directory("speed-priority-archives")
         let items = [ExpectedEntry(name: "medium", data: SpeedPriorityDefaultOutputTests.medium),
                      .init(name: "large", data: SpeedPriorityDefaultOutputTests.large),
                      .init(name: "last", data: SpeedPriorityDefaultOutputTests.medium)]
         for (name, format, base) in SpeedPriorityDefaultOutputTests.configurations {
             var baseline: Data?
-            for (index, options) in variants(base).enumerated() {
+            for (index, options) in variants(base).prefix(full ? .max : 2).enumerated() {
                 let url = directory.appendingPathComponent("\(index)-\(name)")
                 try withTopology {
                     let writer = try ArchiveWriter.create(url: url, format: format, options: options)
