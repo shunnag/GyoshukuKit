@@ -48,6 +48,9 @@ public final class ArchiveRewriter: ArchiveEditing {
     private enum State { case adding, committing, committed, failed }
     private var state = State.adding
     private var additionsClosed = false
+    // 一つのファイルに続けて退避する参照先の合計の上限。FAT32 のファイルの上限に合わせる。
+    @TaskLocal static var testingBufferFileLimit: UInt64?
+    static var bufferFileLimit: UInt64 { testingBufferFileLimit ?? 0xFFFF_FFFF }
 
     public let sourceFormat: KaitoKit.ArchiveFormat
     public let hasEncryptedEntries: Bool
@@ -317,6 +320,10 @@ public final class ArchiveRewriter: ArchiveEditing {
     private func carrySurvivors(_ survivors: [ArchiveEntry], neededTargets: Set<Int>, writer: ArchiveWriter,
                                 meter: CommitProgressMeter?, didCarry: ((Int, Int) throws -> Void)?) throws {
         var buffered: [Int: BufferedEntry] = [:]
+        // 参照先の内容は一つのファイルに続けて置く。参照先ごとに持つと、最後の link まで参照先の数だけ fd を占める。
+        // 合計がファイルの上限を超える前に次のファイルへ移る。前のファイルも後の link が読むので、最後まで閉じない。
+        var targets: [ScratchFile] = []
+        defer { targets.forEach { $0.close() } }
         var done = 0
         for entry in reader.entries.sorted(by: { $0.index < $1.index }) {
             guard ledger.survives(entry.index) || neededTargets.contains(entry.index) else { continue }
@@ -324,7 +331,14 @@ public final class ArchiveRewriter: ArchiveEditing {
                 try Task.checkCancellation()
                 do {
                     if entry.isEncrypted, reader.password == nil { throw KaitoError.passwordRequired }
-                    if neededTargets.contains(entry.index) { buffered[entry.index] = try buffer(entry, meter: meter) }
+                    if neededTargets.contains(entry.index) {
+                        let file: ScratchFile
+                        if let last = targets.last, hasRoom(for: entry, in: last) { file = last } else {
+                            file = try entryBuffer()
+                            targets.append(file)
+                        }
+                        buffered[entry.index] = try buffer(entry, in: file, meter: meter)
+                    }
                     if !ledger.survives(entry.index) { return }
                     try carry(entry, writer: writer, buffered: buffered, meter: meter)
                 } catch let error as KaitoError {
@@ -440,41 +454,55 @@ public final class ArchiveRewriter: ArchiveEditing {
                 let stream = try reader.stream(entry)
                 try add(size: size) { try stream.readFully(upTo: min($0, IOChunk.size)) }
             } else {
-                let payload = try buffer(entry)
-                defer { try? FileManager.default.removeItem(at: payload.url) }
-                try withBuffered(payload) { size, read in try add(size: size, read: read) }
+                let file = try entryBuffer()
+                defer { file.close() }
+                try withBuffered(buffer(entry, in: file)) { size, read in try add(size: size, read: read) }
             }
         }
     }
 
-    private struct BufferedEntry { let url: URL; let size: UInt64 }
+    /// 退避した内容がある ScratchFile の範囲。
+    private struct BufferedEntry { let file: ScratchFile; let range: Range<UInt64> }
 
     // 不明サイズと hard link の参照先だけをディスクへ退避し、通常ファイルを readAll しない。
-    private func buffer(_ entry: ArchiveEntry, meter: CommitProgressMeter? = nil) throws -> BufferedEntry {
-        let url = workDirectory!.appendingPathComponent("entry-\(entry.index)-\(UUID().uuidString)")
-        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw WriterError.io(operation: "create entry buffer", code: errno) }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? file.close() }
+    private func entryBuffer() throws -> ScratchFile {
+        do { return try ScratchFile(directory: workDirectory!, tag: "rewrite-entry", pathExtension: "spool") }
+        catch let WriterError.io(_, code) { throw WriterError.io(operation: "create entry buffer", code: code) }
+    }
+
+    /// 空のファイルには上限より大きい参照先も置く。サイズの分からない参照先は、空でないファイルには置かない。
+    private func hasRoom(for entry: ArchiveEntry, in file: ScratchFile) -> Bool {
+        let limit = Self.bufferFileLimit
+        return file.length == 0 || (entry.uncompressedSize ?? .max) <= limit - min(limit, file.length)
+    }
+
+    private func buffer(_ entry: ArchiveEntry, in file: ScratchFile, meter: CommitProgressMeter? = nil) throws -> BufferedEntry {
+        let start = file.length
+        try file.handle.seek(toOffset: start)
         let stream = try reader.stream(entry)
-        var size: UInt64 = 0
         while true {
             let chunk = try stream.readFully(upTo: IOChunk.size)
             if chunk.isEmpty { break }
-            size = try checkedAdd(size, UInt64(chunk.count))
-            try file.write(contentsOf: chunk)
+            // append は書込の失敗を WriterError.io に変え、write ごとに取消しも確かめる。FileHandle の error をそのまま返すため handle へ書く。
+            try file.willWrite(chunk.count)
+            try file.handle.write(contentsOf: chunk)
             if entry.uncompressedSize != nil { try meter?.advance(UInt64(chunk.count)) }
         }
-        if let expected = entry.uncompressedSize, size != expected { throw WriterError.sourceChanged(entry.name) }
-        return BufferedEntry(url: url, size: size)
+        let range = start..<file.length
+        if let expected = entry.uncompressedSize, range.byteLength != expected { throw WriterError.sourceChanged(entry.name) }
+        return BufferedEntry(file: file, range: range)
     }
 
+    /// 範囲の先頭から順に読む。範囲の後ろには別の参照先の内容が続くので、残りの byte 数で止める。
     private func withBuffered(_ entry: BufferedEntry, body: (UInt64, (Int) throws -> Data) throws -> Void) throws {
-        let file = try FileHandle(forReadingFrom: entry.url)
-        defer { try? file.close() }
-        try body(entry.size) {
+        let handle = entry.file.handle
+        try handle.seek(toOffset: entry.range.lowerBound)
+        var remaining = entry.range.byteLength
+        try body(remaining) {
             try Task.checkCancellation()
-            return try FileRead.readChunk(file.fileDescriptor, upTo: min($0, IOChunk.size))
+            let chunk = try FileRead.readChunk(handle.fileDescriptor, upTo: Int(min(UInt64(min($0, IOChunk.size)), remaining)))
+            remaining -= UInt64(chunk.count)
+            return chunk
         }
     }
 
