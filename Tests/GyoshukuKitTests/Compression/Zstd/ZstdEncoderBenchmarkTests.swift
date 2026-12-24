@@ -34,6 +34,8 @@ final class ZstdEncoderBenchmarkTests: XCTestCase {
                 } while runs < 5 || (measured < 0.3 && runs < 20)
                 let swiftSpeed = Double(input.count) / 1_000_000 / fastest
                 report(name, level, "swift", encoded.count, fastest, input.count)
+                // 別の build の frame と、大きさだけでなく全ての byte を比べる。
+                TestSupport.report("ZSTD-BENCH-SHA256\t\(name)\t\(level)\t" + SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined())
                 let url = directory.appendingPathComponent("\(name)-\(level).zst")
                 try encoded.write(to: url)
                 try ReferenceTool.run(tool, ["-t",url.path], in: directory, log: "\(name)-\(level)-verify")

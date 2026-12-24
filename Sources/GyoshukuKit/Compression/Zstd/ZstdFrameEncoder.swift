@@ -96,6 +96,16 @@ final class ZstdFrameEncoder {
         zstdAppendLE(storedSize, bytes: fieldBytes, to: &result)
         return result
     }
+    /// 3 byte の header と count byte の中身を、合計の長さで一度だけ確保した Data に写す。header の size は RLE だけ中身と違う。
+    private func assemble(type: Int, size: Int, count: Int, last: Bool, _ copy: (inout Data) -> Void) -> Data {
+        let start = collectProfile ? ProcessInfo.processInfo.systemUptime : 0
+        var output = Data(); output.reserveCapacity(3 + count)
+        zstdAppendLE(UInt64((size << 3) | (type << 1) | (last ? 1 : 0)), bytes: 3, to: &output)
+        copy(&output)
+        assert(output.count == 3 + count)
+        if collectProfile { profile.assembly += ProcessInfo.processInfo.systemUptime - start }
+        return output
+    }
     private func block(last: Bool, emit: (Data) throws -> Void) throws {
         try Task.checkCancellation()
         let workspace = workspace!, parser = workspace.parser, storage = workspace.window
@@ -109,10 +119,10 @@ final class ZstdFrameEncoder {
                 parser.finder.insert(bytes - back, position: position - back, available: n + back)
             }
         }
-        var type = 0, payload = Data()
+        let output: Data
         let rle = n > 0 && (1..<n).allSatisfy { bytes[$0] == bytes[0] }
         if rle {
-            type = 1; payload.append(bytes[0])
+            output = assemble(type: 1, size: n, count: 1, last: last) { $0.append(bytes[0]) }
             // RLE/raw blocks preserve repeat offsets and entropy state, but still enter the LZ history.
             for i in stride(from: 0, to: n, by: 4) { parser.finder.insert(bytes + i, position: position + i, available: n - i) }
         } else if n > 0 {
@@ -145,22 +155,24 @@ final class ZstdFrameEncoder {
             let literalTiming: ((Double, Double, Double) -> Void)? = collectProfile ? { [self] histogram, tables, bits in
                 profile.literalHistogram += histogram; profile.literalTables += tables; profile.literalBits += bits
             } : nil
-            var compressed = ZstdHuffmanEncoder.literals(UnsafeRawBufferPointer(start: workspace.literalBytes, count: literalCount), workspace: workspace.literals, profile: literalTiming)
+            let literals = ZstdHuffmanEncoder.literals(UnsafeRawBufferPointer(start: workspace.literalBytes, count: literalCount), workspace: workspace.literals, profile: literalTiming)
             if collectProfile { profile.literals += ProcessInfo.processInfo.systemUptime - start }
             start = collectProfile ? ProcessInfo.processInfo.systemUptime : 0
             let timing: ((Double, Double, Double) -> Void)? = collectProfile ? { [self] codes, tables, bits in
                 profile.sequenceCodes += codes; profile.sequenceTables += tables; profile.sequenceBits += bits
             } : nil
-            compressed.append(ZstdSequences.encode(sequences, repeats: &proposedRepeats, workspace: workspace.sequences, fast: properties.strategy == .fast, profile: timing))
+            let section = ZstdSequences.encode(sequences, repeats: &proposedRepeats, workspace: workspace.sequences, fast: properties.strategy == .fast, profile: timing)
             if collectProfile { profile.sequences += ProcessInfo.processInfo.systemUptime - start }
-            if compressed.count < n && compressed.count <= Self.blockSize {
-                type = 2; payload = compressed
+            let size = literals.count + section.count
+            if size < n && size <= Self.blockSize {
+                output = assemble(type: 2, size: size, count: size, last: last) { $0.append(literals); $0.append(section) }
                 parser.updatePrices(sequences, repeats: repeats); repeats = proposedRepeats
-            } else { payload.append(bytes, count: n) }
+            } else {
+                output = assemble(type: 0, size: n, count: n, last: last) { $0.append(bytes, count: n) }
+            }
+        } else {
+            output = assemble(type: 0, size: 0, count: 0, last: last) { _ in }
         }
-        var output = Data()
-        zstdAppendLE(UInt64(((type == 1 ? n : payload.count) << 3) | (type << 1) | (last ? 1 : 0)), bytes: 3, to: &output)
-        output.append(payload)
         try Task.checkCancellation()
         try emit(output)
         position += n; blockStart += n; pendingCount = 0
@@ -277,8 +289,9 @@ struct ZstdEncoderProfile {
     var sequenceCodes = 0.0
     var sequenceTables = 0.0
     var sequenceBits = 0.0
+    var assembly = 0.0
     func report(corpus: String, level: Int) -> String {
-        String(format: "ZSTD-PROFILE\t%@\t%d\tinput+xxh64=%.6f\tmatch+parse=%.6f\tliterals=%.6f\tsequences=%.6f\tcodes=%.6f\ttables=%.6f\tbits=%.6f\tliteral-histogram=%.6f\tliteral-tables=%.6f\tliteral-bits=%.6f",
-               corpus, level, inputAndChecksum, matchAndParse, literals, sequences, sequenceCodes, sequenceTables, sequenceBits, literalHistogram, literalTables, literalBits)
+        String(format: "ZSTD-PROFILE\t%@\t%d\tinput+xxh64=%.6f\tmatch+parse=%.6f\tliterals=%.6f\tsequences=%.6f\tcodes=%.6f\ttables=%.6f\tbits=%.6f\tliteral-histogram=%.6f\tliteral-tables=%.6f\tliteral-bits=%.6f\tassembly=%.6f",
+               corpus, level, inputAndChecksum, matchAndParse, literals, sequences, sequenceCodes, sequenceTables, sequenceBits, literalHistogram, literalTables, literalBits, assembly)
     }
 }

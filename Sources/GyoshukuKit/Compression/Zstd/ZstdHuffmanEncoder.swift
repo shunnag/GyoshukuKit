@@ -166,7 +166,8 @@ enum ZstdHuffmanEncoder {
         bits.append(states[1], bits: table.log); bits.append(states[0], bits: table.log)
         var payload = table.description; payload.append(bits.finish())
         precondition(payload.count < 128)
-        return Data([UInt8(payload.count)]) + payload
+        var result = Data([UInt8(payload.count)]); result.append(payload)
+        return result
     }
     /// 独立した四つの依存鎖を同じループで進める。
     private static func fourStreams(_ bytes: UnsafeRawBufferPointer, segment: Int, codes: [Code]) -> [Data] {
