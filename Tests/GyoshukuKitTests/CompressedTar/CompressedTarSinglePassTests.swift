@@ -284,4 +284,45 @@ final class CompressedTarSinglePassTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(record.encoded.count, reencoded, "\(format)")
         }
     }
+
+    /// 全 part をちょうど一度ずつ符号化する。
+    func testEachPartIsEncodedOnce() throws {
+        for format in CompressedTarTestSupport.formats {
+            for threads in [1, 3] {
+                let fixture = try fixture("once", format, mebibytes: 9, threads: threads), record = Record()
+                _ = try Self.commit(fixture, record: record)
+                XCTAssertEqual(record.encoded.sorted(), fixture.parts.map { Int($0.byteLength) }.sorted(), "\(format) \(threads)")
+                XCTAssertEqual(record.encoded.count, record.count("encoding"), "\(format) \(threads)")
+            }
+        }
+    }
+
+    /// 出力は符号化の前に作り、圧縮 byte を溜めずに書き進める。途中で取り消せば消える。
+    func testOutputGrowsWhileEncoding() throws {
+        for format in CompressedTarTestSupport.formats {
+            let fixture = try fixture("growing", format), record = Record()
+            let output = fixture.output, last = fixture.parts.count, sizes = Mutex<[off_t]>([])
+            XCTAssertThrowsError(try Self.commit(fixture, record: record, stage: { stage in
+                guard stage == .encoding else { return }
+                if let size = try? ZipEditTestSupport.info(output).st_size { sizes.withLock { $0.append(size) } }
+                if record.count("encoding") == last { throw CancellationError() }
+            })) { XCTAssertTrue($0 is CancellationError, "\(format): \($0)") }
+            let seen = sizes.withLock { $0 }
+            XCTAssertEqual(seen.count, last, "\(format)")
+            XCTAssertEqual(seen, seen.sorted(), "\(format)")
+            XCTAssertGreaterThan(seen.last ?? 0, 0, "\(format)")
+            XCTAssertEqual(record.progress, [], "\(format)")
+            try assertOnlySourceRemains(fixture, "\(format)")
+        }
+    }
+
+    /// 出力を作れない保存は、一つも符号化せず、進捗も通知しない。
+    func testCreateFailureComesBeforeEncoding() throws {
+        for format in CompressedTarTestSupport.formats {
+            let fixture = try fixture("create-first", format), record = Record()
+            XCTAssertThrowsError(try Self.commit(fixture, record: record, beforeCommit: { try Data([99]).write(to: fixture.output) }))
+            XCTAssertEqual(record.events, ["planned"], "\(format)")
+            XCTAssertEqual(record.encoded, [], "\(format)")
+        }
+    }
 }

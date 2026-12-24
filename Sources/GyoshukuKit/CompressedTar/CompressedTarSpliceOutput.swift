@@ -63,9 +63,12 @@ final class CompressedTarSpliceOutput {
     deinit { if !retained { discard() } }
     func keep() { retained = true }
     func discard() { file.discard() }
-    private func create() throws {
+    private func checkSource() throws {
         try Task.checkCancellation()
         guard snapshot.archiveIsUnchanged() else { throw UpdaterError.sourceChanged }
+    }
+    private func create() throws {
+        try checkSource()
         try file.open(flags: O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, operation: "create compressed tar")
     }
     static func encode(_ input: Input, format: ArchiveFormat, options: WriterOptions) throws -> Encoded {
@@ -105,18 +108,36 @@ final class CompressedTarSpliceOutput {
         var reencoded: UInt64 = 0, old: UInt64 = 0, carried: UInt64 = 0
     }
 
+    /// 全 part を符号化した順に出力へ書いた結果。engine は tail まで続けて使う。
+    private struct WrittenParts {
+        var preflight = Preflight()
+        var engine: ZipCopyEngine
+        /// part ごとの出力範囲。故障注入で書かなかった part は nil。
+        var outputs: [Range<UInt64>?] = []
+    }
+
     /// 橋の事前符号化 → tail の確定 → total を固定した meter → 出力の作成 → framing header と parts の書出し → tail →
     /// 故障注入 → fsync → 自己照合 → 公開、の順に進む。
+    /// 運ぶ chunk が一つも無ければ、出力を先に作って事前符号化の結果をその場で書き、meter を始めた後は書いた part を数えるだけにする。
     func commit(image: TarImageSource?, plan: CompressedTarSplicePlan?,
                 progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws -> CompressedTarCommitResult {
         guard let image, let plan else { return try unchanged(progress: progress) }
-        var preflight = try preflightEncode(plan: plan, image: image)
+        let written = try plan.parts.allSatisfy { $0.reused == nil } ? encodeIntoOutput(plan: plan, image: image) : nil
+        var preflight = try written?.preflight ?? preflightEncode(plan: plan, image: image)
         try prepareTail(metas: preflight.metas, plan: plan, image: image)
         let verification = CompressedTarSelfCheck.units(format: format, metas: preflight.metas, encoded: plan.parts.map { $0.reused == nil }, tail: expectedTail.count)
         let meter = CommitProgressMeter(total: try checkedAdd(try checkedAdd(preflight.reencoded, preflight.carried), verification), progress: progress)
         try meter.start()
-        try create()
-        var engine = try writeParts(plan: plan, image: image, metas: preflight.metas, cache: &preflight.cache, meter: meter)
+        var engine: ZipCopyEngine
+        if let written {
+            // 符号化の間に変わった原本は、出力を後で作る経路と同じくここで見つける。
+            try checkSource()
+            try recordParts(written.outputs, plan: plan, metas: preflight.metas, meter: meter)
+            engine = written.engine
+        } else {
+            try create()
+            engine = try writeParts(plan: plan, image: image, metas: preflight.metas, cache: &preflight.cache, meter: meter)
+        }
         try writeTail(image: image, engine: &engine)
         try injectFault()
         try file.synchronize()
@@ -141,7 +162,57 @@ final class CompressedTarSpliceOutput {
         }
     }
 
-    /// 圧縮長を先に確定して total を固定する。cache は並列数 × 上限サイズの定数倍で、大きい fullEncode も平らに保存しない。
+    /// 運ぶ chunk が無いとき、part の出力位置は前の part までの圧縮長だけで決まる。出力を先に作り、一度だけ符号化して順に書く。
+    /// 結果は書いた時点で手放し、pipeline の枠と engine の buffer のほかには圧縮 byte を持たない。
+    private func encodeIntoOutput(plan: CompressedTarSplicePlan, image: TarImageSource) throws -> WrittenParts {
+        try create()
+        var result = WrittenParts(engine: ZipCopyEngine(descriptor: file.descriptor, totalBytes: 0))
+        let header = framingHeader
+        try result.engine.append(header, at: 0, progress: nil)
+        var cursor = UInt64(header.count)
+        let pipeline = makePipeline()
+        let place: (Int, Encoded?) throws -> Void = { index, encoded in
+            guard let encoded, index == result.outputs.count else {
+                throw TarUpdaterError.outputVerificationFailed(reason: "encoded part order")
+            }
+            let part = plan.parts[index]
+            self.encodingSeconds += encoded.seconds
+            result.preflight.metas.append(Metadata(encoded))
+            result.preflight.reencoded += part.image.byteLength; result.preflight.old += image.oldBytes(in: part.image)
+            if self.shouldDrop(part: part, index: index, of: plan.parts.count, alreadyDropped: false) { result.outputs.append(nil); return }
+            let start = cursor
+            try result.engine.append(encoded.bytes, at: start, progress: nil)
+            cursor += UInt64(encoded.bytes.count)
+            result.outputs.append(start..<cursor)
+        }
+        for (index, part) in plan.parts.enumerated() {
+            try CompressedTarUpdater.testingStage?(.encoding)
+            try pipeline.waitForCapacity(emit: place)
+            try pipeline.submit(input(part, image: image), tag: index, weight: part.image.byteLength, emit: place)
+        }
+        try pipeline.finish(emit: place)
+        return result
+    }
+
+    /// encodeIntoOutput が書いた part を、長さと連なりを確かめながら parts / segments と進捗へ順に数え、payloadEnd を記録する。
+    private func recordParts(_ outputs: [Range<UInt64>?], plan: CompressedTarSplicePlan, metas: [Metadata], meter: CommitProgressMeter) throws {
+        var cursor = UInt64(framingHeader.count)
+        for (index, part) in plan.parts.enumerated() {
+            try Task.checkCancellation()
+            guard let output = outputs[index] else { continue }
+            guard output.lowerBound == cursor, output.byteLength == metas[index].length else {
+                throw TarUpdaterError.outputVerificationFailed(reason: "encoded part placement")
+            }
+            cursor = output.upperBound
+            try meter.advance(part.image.byteLength)
+            appendSegment(.encoded(output: output))
+            encodedCount += 1
+            parts.append(WrittenPart(image: part.image, output: output, baseIndex: nil, meta: metas[index]))
+        }
+        payloadEnd = cursor
+    }
+
+    /// 圧縮長を先に確定して total を固定する。cache は並列数 × 上限サイズの定数倍で、橋が大きくても平らに保存しない。
     private func preflightEncode(plan: CompressedTarSplicePlan, image: TarImageSource) throws -> Preflight {
         var result = Preflight()
         var metadata: [Int: Metadata] = [:]
@@ -199,13 +270,17 @@ final class CompressedTarSpliceOutput {
         }
     }
 
+    private var framingHeader: Data {
+        format == .tarGzip ? GzipFraming.header(level: options.deflateLevel) : format == .tarXZ ? XZFraming.streamHeader : Data()
+    }
+
     /// framing header に続けて part を順に書く。運ぶ chunk は原本から copy し、橋は cache か再符号化の結果を置く。
     /// cache の橋は書いた時点で取り除いて解放する。parts / segments / payloadEnd を記録し、まだ flush していない engine を返す。
     private func writeParts(plan: CompressedTarSplicePlan, image: TarImageSource, metas: [Metadata],
                             cache: inout [Int: Encoded], meter: CommitProgressMeter) throws -> ZipCopyEngine {
         var engine = ZipCopyEngine(descriptor: file.descriptor, totalBytes: 0)
         var cursor: UInt64 = 0
-        let header = format == .tarGzip ? GzipFraming.header(level: options.deflateLevel) : format == .tarXZ ? XZFraming.streamHeader : Data()
+        let header = framingHeader
         try engine.append(header, at: cursor, progress: nil); cursor += UInt64(header.count)
         let pipeline = makePipeline()
         var dropped = false
