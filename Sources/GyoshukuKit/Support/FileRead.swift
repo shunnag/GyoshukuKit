@@ -49,12 +49,7 @@ enum FileRead {
     /// buffer を満たすまで pread を繰り返す。途中で EOF になれば shortRead の error を投げる。
     static func preadExactly(_ fd: Int32, into buffer: UnsafeMutableRawBufferPointer, at offset: UInt64,
                              operation: String, shortRead: () -> any Error) throws {
-        var filled = 0
-        while filled < buffer.count {
-            let actual = try pread(fd, into: UnsafeMutableRawBufferPointer(rebasing: buffer[filled...]),
-                                   at: offset + UInt64(filled), operation: operation)
-            guard actual > 0 else { throw shortRead() }
-            filled += actual
-        }
+        let filled = try fill(buffer) { try pread(fd, into: $0, at: offset + UInt64($1), operation: operation) }
+        guard filled == buffer.count else { throw shortRead() }
     }
 }
