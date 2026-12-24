@@ -156,6 +156,9 @@ final class ZipEntryRouteTests: XCTestCase {
          ("xz", .init(compressionMethod: .xz)),
          ("xz speed", .init(compressionMethod: .xz, prefersSpeed: true)),
          ("xz level 0 speed", .init(compressionMethod: .xz, lzmaLevel: 0, prefersSpeed: true)),
+         // 辞書 32 MiB の片は 96 MiB で、設定は解決できても項目窓の一枠に入らない。速さ優先では 256 MiB を超える項目だけがそうなる。
+         ("xz level 8", .init(compressionMethod: .xz, lzmaLevel: 8)),
+         ("xz level 8 speed", .init(compressionMethod: .xz, lzmaLevel: 8, prefersSpeed: true)),
          ("zstd", .init(compressionMethod: .zstd)),
          ("zstd speed", .init(compressionMethod: .zstd, prefersSpeed: true)),
          ("zstd level 6 speed", .init(compressionMethod: .zstd, zstdLevel: 6, prefersSpeed: true)),
@@ -190,6 +193,14 @@ final class ZipEntryRouteTests: XCTestCase {
                                 XCTAssertEqual(try decision(writer, name: name, mode: mode, size: size),
                                                legacy.decision(name: name, mode: mode, size: size), context)
                                 checkWindow(writer, legacy, name: name, mode: mode, size: size, context)
+                            }
+                            if base.lzmaLevel == 8, threads == 4 {
+                                // memory の少ない host で項目窓が無くなり、片の幅と関係なく流せないだけの行にしない。
+                                XCTAssertTrue(legacy.hasEntryPipeline, label)
+                                let size: UInt64 = (256 << 20) + 1
+                                XCTAssertGreaterThan(try LZMAWriterConfiguration(options: options, size: size).pieceSize,
+                                                     EntryCompressionConfiguration.inputLimit, label)
+                                XCTAssertFalse(try decision(writer, name: "a.txt", mode: Self.regular, size: size).streams, label)
                             }
                             for size in Self.boundarySizes { try check("a.txt", Self.regular, size) }
                             for name in names {
@@ -232,6 +243,10 @@ final class ZipEntryRouteTests: XCTestCase {
         "xz speed a.png": ["stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream"],
         "xz level 0 speed a.txt": ["stored 1048576 stream", "xz 2097152 stream", "xz 2097152 stream", "xz 2097152 stream", "xz 2097152 stream", "xz 3145728 stream"],
         "xz level 0 speed a.png": ["stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream"],
+        "xz level 8 a.txt": ["stored 1048576 stream", "xz 16777216", "xz 16777216", "xz 16777216", "xz 16777216", "xz 16777216"],
+        "xz level 8 a.png": ["stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream"],
+        "xz level 8 speed a.txt": ["stored 1048576 stream", "xz 2097152 stream", "xz 2097152 stream", "xz 2097152 stream", "xz 2097152 stream", "xz 3145728 stream"],
+        "xz level 8 speed a.png": ["stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream"],
         "zstd a.txt": ["stored 1048576 stream", "zstd 16777216 stream", "zstd 16777216 stream", "zstd 16777216 stream", "zstd 16777216 stream early", "zstd 16777216 stream early"],
         "zstd a.png": ["stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream", "stored 1048576 stream"],
         "zstd speed a.txt": ["stored 1048576 stream", "zstd 262144 stream", "zstd 262144 stream", "zstd 262144 stream", "zstd 262144 stream", "zstd 262144 stream"],
