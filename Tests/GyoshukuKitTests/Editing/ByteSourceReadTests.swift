@@ -288,6 +288,81 @@ final class ByteSourceReadTests: XCTestCase {
             }
         }
     }
+
+    // MARK: ByteSource.readExactly / bytes と FileRead.fill
+
+    private enum ReadFailure: Error { case short, source }
+
+    /// 足りている読取が shortRead を評価すれば失敗にする。
+    private static func unexpected(line: UInt = #line) -> any Error {
+        XCTFail("shortRead was evaluated", line: line)
+        return ReadFailure.short
+    }
+
+    func testHelperFillsTheRangeFromPartialReads() throws {
+        let data = Data((0..<100).map { UInt8($0) })
+        for (offset, count) in [(0, 100), (3, 90), (99, 1)] {
+            for maximumRead in [1, 7, 89, 90, Int.max] {
+                let source = ScriptedByteSource(data, .init(maximumRead: maximumRead))
+                XCTAssertEqual(try source.bytes(at: UInt64(offset), count: count) { Self.unexpected() }, data[offset..<(offset + count)])
+                XCTAssertEqual(source.requests, Self.split([Request(offset, count)], maximumRead))
+            }
+        }
+    }
+
+    func testHelperThrowsTheCallersErrorOnShortReads() throws {
+        for (readable, requests) in [(3, [Request(3, 90)]), (50, [Request(3, 90), Request(50, 43)]),
+                                     (92, [Request(3, 90), Request(92, 1)])] {
+            let source = ScriptedByteSource(Data(count: 100), .init(readable: UInt64(readable)))
+            XCTAssertThrowsError(try source.bytes(at: 3, count: 90) { ReadFailure.short }) { XCTAssertEqual($0 as? ReadFailure, .short) }
+            XCTAssertEqual(source.requests, requests)
+        }
+        // 契約に反する byte 数も、足りない読取として断る。
+        for miscount in [1, -90, -91] {
+            let source = ScriptedByteSource(Data(count: 100), .init(miscount: miscount))
+            XCTAssertThrowsError(try source.bytes(at: 3, count: 90) { ReadFailure.short }) { XCTAssertEqual($0 as? ReadFailure, .short) }
+            XCTAssertEqual(source.requests, [Request(3, 90)])
+        }
+        // source 自身の error は置き換えない。
+        struct FailingSource: ByteSource {
+            let length: UInt64 = 10
+            func read(into buffer: UnsafeMutableRawBufferPointer, at offset: UInt64) throws -> Int { throw ReadFailure.source }
+        }
+        XCTAssertThrowsError(try FailingSource().bytes(at: 0, count: 1) { Self.unexpected() }) { XCTAssertEqual($0 as? ReadFailure, .source) }
+    }
+
+    func testHelperBoundsAndZeroCounts() throws {
+        let source = ScriptedByteSource(Data(count: 100))
+        for offset: UInt64 in [0, 50, 100] { XCTAssertEqual(try source.bytes(at: offset, count: 0) { Self.unexpected() }, Data()) }
+        for (offset, count) in [(50, 51), (100, 1), (101, 0), (.max, 1), (0, -1), (1, .max)] as [(UInt64, Int)] {
+            XCTAssertThrowsError(try source.bytes(at: offset, count: count) { ReadFailure.short }) { XCTAssertEqual($0 as? ReadFailure, .short) }
+        }
+        XCTAssertEqual(source.requests, [])
+        // buffer へ読む側は範囲を確かめず、source が終端で返す 0 で断る。
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 10, alignment: 1)
+        defer { buffer.deallocate() }
+        for offset in [95, 100, 200] {
+            XCTAssertThrowsError(try source.readExactly(into: buffer, at: UInt64(offset)) { ReadFailure.short }) { XCTAssertEqual($0 as? ReadFailure, .short) }
+        }
+        try source.readExactly(into: .init(rebasing: buffer[..<0]), at: 200) { Self.unexpected() }
+        XCTAssertEqual(source.requests, [Request(95, 10), Request(100, 5), Request(100, 10), Request(200, 10)])
+    }
+
+    func testFillReportsHowMuchWasRead() throws {
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 10, alignment: 1)
+        defer { buffer.deallocate() }
+        for (available, calls) in [(10, [0, 4, 8]), (8, [0, 4, 8]), (5, [0, 4, 5]), (0, [0])] {
+            var seen: [Int] = []
+            let filled = FileRead.fill(buffer) { rest, done in
+                seen.append(done)
+                XCTAssertEqual(rest.count, 10 - done)
+                XCTAssertEqual(rest.baseAddress, buffer.baseAddress! + done)
+                return min(4, available - done, rest.count)
+            }
+            XCTAssertEqual(filled, available)
+            XCTAssertEqual(seen, calls)
+        }
+    }
 }
 
 /// 要求の位置と量を記録し、短い読取・length より手前の終端・誤った返り値を起こす ByteSource。
