@@ -34,6 +34,10 @@ final class CompressedTarSpliceOutput {
         let final: Bool
     }
 
+    /// 試験用。part を符号化する直前に worker が呼び、投げた error は encoder の失敗になる。
+    /// worker から task-local は見えないので、makePipeline が呼出側の thread で読んで渡す。
+    @TaskLocal static var testingWillEncode: (@Sendable (Input) throws -> Void)?
+
     let output: URL
     let snapshot: TarEditingSnapshot
     let format: ArchiveFormat
@@ -130,8 +134,10 @@ final class CompressedTarSpliceOutput {
     private func makePipeline() -> OrderedChunkPipeline<Input, Encoded, Int> {
         let format = self.format, options = self.options, threads = self.threads
         let lightWeightLimit = format == .tarXZ && options.lzmaLevel == nil && threads > 1 ? UInt64(ParallelXZCompressor.lightChunkLimit) : 0
+        let willEncode = Self.testingWillEncode
         return OrderedChunkPipeline(threads: threads, lightWeightLimit: lightWeightLimit) {
-            try Self.encode($0, format: format, options: options)
+            try willEncode?($0)
+            return try Self.encode($0, format: format, options: options)
         }
     }
 
