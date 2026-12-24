@@ -16,10 +16,17 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
         case serial
         /// 並列数 4。後続があるので項目 worker が圧縮する。
         case window
-        /// 並列数 4。項目窓の入力上限を 1 MiB へ下げ、大きい入力と同じように出力へ流す。
+        /// 並列数 2。項目窓の入力上限を 1 MiB へ下げ、大きい入力と同じように出力へ流す。
+        /// 片が並列数より多い member では、残りの raw byte を出力へ書く前に、先頭の片の圧縮 byte を scratch へ書き始める。
         case streamed
 
-        var threads: Int { self == .serial ? 1 : 4 }
+        var threads: Int {
+            switch self {
+            case .serial: 1
+            case .window: 4
+            case .streamed: 2
+            }
+        }
         var inputLimit: Int { self == .streamed ? chunk : 16 << 20 }
     }
 
@@ -217,16 +224,20 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
         }
     }
 
+    private func entry(_ data: Data) throws -> LHARecords.Entry {
+        try LHARecords.Entry(name: "data", mode: 0o100644, size: UInt64(data.count), date: TestSupport.date)
+    }
+
     private func encode(_ data: Data, threads: Int, cancellation: CompressionCancellation = .init(), in root: URL) throws -> LHAEncodedMember {
-        let entry = try LHARecords.Entry(name: "data", mode: 0o100644, size: UInt64(data.count), date: TestSupport.date)
         let spool = try OrderedEntrySpool(directory: root, tag: "lha-entry", diskBacked: true)
         // 1 MiB を超える member は片の圧縮だけを使い、差し替えた encoder を呼ばない。
-        let job = LHAEntryCompressionJob(entry: entry, data: data, spool: spool, threads: threads,
-                                         encoder: { _ in throw WriterError.compression(-77) })
+        let job = try LHAEntryCompressionJob(entry: entry(data), data: data, spool: spool, threads: threads,
+                                             encoder: { _ in throw WriterError.compression(-77) })
         return try LHAEntryCompressor.encode(job, configuration: .init(), cancellation: cancellation)
     }
 
     /// 入力は既にメモリにあるので、scratch へ書くのは圧縮した byte だけ。member ごとに一つを作り、書き終えると閉じる。
+    /// 並列数 1 の乱数は最後の片を読む前に圧縮をやめるので、header の CRC に読み残した byte も入ることを確かめる。
     func testWindowMembersWriteOnlyCompressedBytesToScratch() throws {
         let root = try TestSupport.directory("lha-direct-scratch")
         let text = Self.text(3 * Self.chunk + 17), random = LHATestSupport.random(2 * Self.chunk + 17)
@@ -238,12 +249,15 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
         }
         XCTAssertEqual(created.withLock { $0.map(\.isOpen) }, [false, false, false])
         let compressed = try stream(text, .init())
+        let compressedHeader = try entry(text).header(method: "-lh5-", packedSize: UInt32(compressed.count), crc: LHACRC16.update(0, text))
+        let storedHeader = try entry(random).header(method: "-lh0-", packedSize: UInt32(random.count), crc: LHACRC16.update(0, random))
         for threads in [1, 2] {
             let written = Mutex(0)
             try ZipCopyEngine.$writeObserver.withValue({ _, count in written.withLock { $0 += count } }) {
                 let member = try encode(text, threads: threads, in: root)
                 XCTAssertEqual(member.method, "-lh5-")
                 XCTAssertEqual(member.dataLength, UInt64(compressed.count))
+                XCTAssertEqual(member.header, compressedHeader, "threads=\(threads)")
                 guard case let .spool(spool) = member.body else { return XCTFail("compressed member left its spool") }
                 var body = Data()
                 try spool.forEachChunk { body.append($0) }
@@ -254,6 +268,7 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
             let stored = try encode(random, threads: threads, in: root)
             XCTAssertEqual(stored.method, "-lh0-")
             XCTAssertEqual(stored.dataLength, UInt64(random.count))
+            XCTAssertEqual(stored.header, storedHeader, "threads=\(threads)")
             guard case let .memory(body) = stored.body else { return XCTFail("stored member was copied to a spool") }
             XCTAssertTrue(body == random, "threads=\(threads)")
         }
