@@ -63,24 +63,15 @@ final class ArchiveFileSource: ByteSource {
         guard count >= 0, offset <= length, UInt64(count) <= length - offset else {
             throw UpdaterError.invalidArchive("終端構造がファイル範囲外です")
         }
-        var result = Data(count: count)
-        try result.withUnsafeMutableBytes { try readExactly(into: $0, at: offset) }
-        return result
+        return try bytes(at: offset, count: count) { UpdaterError.sourceChanged }
     }
 
     // copy の固定長 scratch を再利用し、短い pread も全範囲を満たすまで継続する。
     func readExactly(into buffer: UnsafeMutableRawBufferPointer, at offset: UInt64) throws {
-        let count = buffer.count
-        guard offset <= length, UInt64(count) <= length - offset else {
+        guard offset <= length, UInt64(buffer.count) <= length - offset else {
             throw UpdaterError.invalidArchive("終端構造がファイル範囲外です")
         }
-        var filled = 0
-        while filled < count {
-            let actual = try read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[filled..<count]),
-                                  at: offset + UInt64(filled))
-            guard actual > 0 else { throw UpdaterError.sourceChanged }
-            filled += actual
-        }
+        try readExactly(into: buffer, at: offset) { UpdaterError.sourceChanged }
     }
 }
 
