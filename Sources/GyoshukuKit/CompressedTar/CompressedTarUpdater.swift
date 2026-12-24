@@ -17,8 +17,8 @@ private import Darwin
 /// 全体の open による検証へ戻してよいのは K5 が baseNotSpliceable を返した場合だけ。
 /// thread-safe ではない。失敗後は再利用できず、deinit は未完了の出力を削除する。
 public final class CompressedTarUpdater: ArchiveEditing {
-    // Swift 6.3 の @TaskLocal は展開した `$` の宣言に @_spi を付けないため、SPI の型を使う試験用の値は
-    // 他の updater と同じく internal にする（試験は @testable import で使う）。
+    // 試験用の Fault・Stage と task-local は、他の updater の Fault と同じく internal にする。使うのは
+    // @testable import する試験（KaitoFinder の試験を含む）だけ。Swift 6.4 は @_spi も受け付けるが、公開する理由がない。
     enum Fault: Sendable {
         case trailerCRC, missingDictionaryProtection, dropBzip2Stream, xzIndexLength, dropXZBlock,
              flipEncodedByte, shiftLedger, flipReusedByte
@@ -37,14 +37,12 @@ public final class CompressedTarUpdater: ArchiveEditing {
     private let format: ArchiveFormat
     private let options: WriterOptions
     private let layout: TarLayout
-    private let ledger: EntryEditLedger, rawNames: [Data]
+    private let session: UpdaterSession
+    private var ledger: EntryEditLedger { session.ledger }
+    private let rawNames: [Data]
     private let hardLinkTargets: [Int: Int], dataTargets: [Int: Int]
-    private var writerPathsNeedRefresh = false
-    private var writer: ArchiveWriter?, storage: ScratchFile?
+    private var storage: ScratchFile?
     private var destination: CompressedTarSpliceOutput?
-    private enum State { case adding, committing, committed, failed }
-    private var state = State.adding
-    private var additionsClosed = false
     private var result: CompressedTarCommitResult?
 
     private init(editingSnapshot: TarEditingSnapshot, entries: [ArchiveEntry], output: URL, format: ArchiveFormat,
@@ -52,10 +50,10 @@ public final class CompressedTarUpdater: ArchiveEditing {
                  hardLinkTargets: [Int: Int], dataTargets: [Int: Int]) {
         self.editingSnapshot = editingSnapshot; self.entries = entries; entryNames = entries.map(\.name)
         self.output = output; self.format = format; self.options = options; self.layout = layout
-        ledger = EntryEditLedger(names: names, entries: entries); rawNames = entries.map { Data($0.rawName.bytes) }
+        session = UpdaterSession(ledger: EntryEditLedger(names: names, entries: entries)); rawNames = entries.map { Data($0.rawName.bytes) }
         self.hardLinkTargets = hardLinkTargets; self.dataTargets = dataTargets
     }
-    deinit { if state != .committed { cleanup() } }
+    deinit { if session.state != .committed { cleanup() } }
 
     public static func assess(reader: ArchiveReader) -> CompressedTarAssessment? {
         guard reader.nameEncoding == nil, let snapshot = reader.tarEditingSnapshot(),
@@ -121,16 +119,12 @@ public final class CompressedTarUpdater: ArchiveEditing {
     }
 
     public func finishAdditions(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws {
-        try perform {
-            additionsClosed = true
-            let meter = CommitProgressMeter(total: 0, progress: progress)
-            try meter.start()
-            try meter.finish()
-        }
+        // tar の末尾追加は待ちの入力を溜めない。圧縮は commit で行う。
+        try perform { try session.closeAdditions(drainsWriter: false, progress: progress) }
     }
 
     private func performAddition(_ body: () throws -> Void) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
+        try session.checkAdditionsOpen()
         try perform(body)
     }
 
@@ -146,30 +140,23 @@ public final class CompressedTarUpdater: ArchiveEditing {
         try performAddition { try preparedWriter().addDirectory(path, modificationDate: modificationDate, ownerIDs: ownerIDs) }
     }
     public func remove(entriesAt indices: [Int]) throws {
-        try perform {
-            try ledger.remove(indices, appendedBy: writer)
-            writerPathsNeedRefresh = true
-        }
+        try perform { try session.remove(indices) }
     }
     public func rename(entryAt index: Int, to path: String) throws {
-        try perform {
-            try ledger.rename(index, to: path, format: .tar, appendedBy: writer)
-            writerPathsNeedRefresh = true
-        }
+        try perform { try session.rename(index, to: path, format: .tar) }
     }
     public func commit() throws { _ = try commit(progress: nil) }
 
     @discardableResult
     public func commit(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws -> CompressedTarCommitResult {
         if let result { return result }
-        try perform {
-            state = .committing
+        try mappingRefusal { try session.commit(cleanup: cleanup) {
             let started = ProcessInfo.processInfo.systemUptime
             let snapshot = self.editingSnapshot!
             guard snapshot.archiveIsUnchanged() else { throw UpdaterError.sourceChanged }
-            let additionLength = try writer?.endAppendedMembers() ?? 0
-            let additions = writer?.appendedTarMemberLayouts ?? []
-            writer = nil
+            let additionLength = try session.writer?.endAppendedMembers() ?? 0
+            let additions = session.writer?.appendedTarMemberLayouts ?? []
+            session.writer = nil
             let plan = try TarEditPlan.make(layout: layout, source: snapshot.image, names: ledger.names, rawNames: rawNames,
                 hardLinkTargets: hardLinkTargets, dataTargets: dataTargets, removed: ledger.removed,
                 renamed: ledger.renamed, additionLength: additionLength)
@@ -186,17 +173,13 @@ public final class CompressedTarUpdater: ArchiveEditing {
             try Task.checkCancellation()
             let destination = CompressedTarSpliceOutput(output: output, snapshot: snapshot, format: format, options: options)
             self.destination = destination
-            let committed = try destination.commit(image: image, plan: splice, progress: { update in
-                try progress?(update)
-                guard self.state == .committing else { throw UpdaterError.invalidState }
-            })
+            let committed = try destination.commit(image: image, plan: splice, progress: session.commitProgress(progress))
             try Task.checkCancellation()
             lastCommitStatistics = destination.statistics(planning: planning, scratch: storage?.length ?? 0, result: committed)
             result = committed
             destination.keep()
             self.destination = nil; storage = nil; self.editingSnapshot = nil
-            state = .committed
-        }
+        } }
         return result!
     }
 
@@ -207,35 +190,26 @@ public final class CompressedTarUpdater: ArchiveEditing {
         return storage
     }
     private func preparedWriter() throws -> ArchiveWriter {
-        if let writer {
-            if writerPathsNeedRefresh { writer.replaceExistingPaths(ledger.existingPaths); writerPathsNeedRefresh = false }
-            return writer
+        try session.preparedWriter {
+            let storage = try preparedStorage()
+            let fd = fcntl(storage.handle.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+            guard fd >= 0 else { throw WriterError.io(operation: "dup append storage", code: errno) }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            // 保存先は unlink 済みの fd。writer の URL は出力先を示し、inode 照合でその名前は削除されない。
+            return try ArchiveWriter.tarAppend(output: handle, url: output, at: 0, options: options,
+                                               existingPaths: ledger.existingPaths, recordsMemberLayout: true,
+                                               willWrite: { [storage] in try storage.willWrite($0) })
         }
-        let storage = try preparedStorage()
-        let fd = fcntl(storage.handle.fileDescriptor, F_DUPFD_CLOEXEC, 0)
-        guard fd >= 0 else { throw WriterError.io(operation: "dup append storage", code: errno) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        // 保存先は unlink 済みの fd。writer の URL は出力先を示し、inode 照合でその名前は削除されない。
-        let writer = try ArchiveWriter.tarAppend(output: handle, url: output, at: 0, options: options,
-                                                 existingPaths: ledger.existingPaths, recordsMemberLayout: true,
-                                                 willWrite: { [storage] in try storage.willWrite($0) })
-        self.writer = writer; writerPathsNeedRefresh = false
-        return writer
     }
     private func perform(_ body: () throws -> Void) throws {
-        guard state == .adding else {
-            if state == .committing { state = .failed }
-            throw UpdaterError.invalidState
-        }
-        do { try Task.checkCancellation(); try body() }
-        catch {
-            state = .failed; cleanup()
-            if case TarUpdaterError.requiresRewrite = error { throw UpdaterError.sourceChanged }
-            throw error
-        }
+        try mappingRefusal { try session.perform(cleanup: cleanup, body) }
+    }
+    /// open が通った原本を後から拒否するのは、原本が変わったとき。
+    private func mappingRefusal(_ operation: () throws -> Void) throws {
+        do { try operation() } catch TarUpdaterError.requiresRewrite { throw UpdaterError.sourceChanged }
     }
     private func cleanup() {
-        writer = nil; storage = nil
+        session.writer = nil; storage = nil
         destination?.discard(); destination = nil; editingSnapshot = nil
     }
 }

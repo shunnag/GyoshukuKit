@@ -19,19 +19,15 @@ public final class TarUpdater: ArchiveEditing {
     private let options: WriterOptions
     private let reader: ArchiveReader
     private let layout: TarLayout
-    private let ledger: EntryEditLedger
+    private let session: UpdaterSession
+    private var ledger: EntryEditLedger { session.ledger }
     private let rawNames: [Data]
     private let hardLinkTargets: [Int: Int]
     private let dataTargets: [Int: Int]
     private let destination: SegmentedArchiveOutput
-    private var writerPathsNeedRefresh = false
-    private var writer: ArchiveWriter?
     private var appendStart: UInt64?
     /// 追加を始めた時の計画と、それを作った予約。計画の他の入力は open の後に変わらない。
     private var appendPlan: (plan: TarEditPlan, removed: Set<Int>, renamed: [Int: String])?
-    private enum State { case adding, committing, committed, failed }
-    private var state = State.adding
-    private var additionsClosed = false
 
     /// 常に open 時の名前。予約や追加は反映しない。
     public var entryNames: [String] { reader.entries.map(\.name) }
@@ -43,14 +39,14 @@ public final class TarUpdater: ArchiveEditing {
         self.options = options
         self.reader = reader
         self.layout = layout
-        ledger = EntryEditLedger(names: names, entries: reader.entries)
+        session = UpdaterSession(ledger: EntryEditLedger(names: names, entries: reader.entries))
         rawNames = reader.entries.map { Data($0.rawName.bytes) }
         self.hardLinkTargets = hardLinkTargets
         self.dataTargets = dataTargets
         destination = SegmentedArchiveOutput(snapshot: snapshot, output: output, pathExtension: "tar",
                                            sequential: Self.testingDisablesClone)
     }
-    deinit { if state != .committed { cleanup() } }
+    deinit { if session.state != .committed { cleanup() } }
 
     /// output は既存でない file URL。その親 directory は呼出側で作成する。
     /// .beginning / .reset は原本の内容を変更せず requiresRewrite を返す。
@@ -93,17 +89,12 @@ public final class TarUpdater: ArchiveEditing {
     }
 
     public func finishAdditions(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws {
-        try perform {
-            additionsClosed = true
-            let meter = CommitProgressMeter(total: 0, progress: progress)
-            try meter.start()
-            try meter.finish()
-        }
+        // tar の末尾追加は待ちの入力を溜めない。
+        try perform { try session.closeAdditions(drainsWriter: false, progress: progress) }
     }
 
     private func performAddition(_ body: () throws -> Void) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
-        try perform(body)
+        try session.performAddition(cleanup: cleanup, body)
     }
 
     public func add(contentsOf url: URL, as path: String) throws { try add(contentsOf: url, as: path, ownerIDs: nil) }
@@ -118,29 +109,21 @@ public final class TarUpdater: ArchiveEditing {
         try performAddition { try preparedWriter().addDirectory(path, modificationDate: modificationDate, ownerIDs: ownerIDs) }
     }
     public func remove(entriesAt indices: [Int]) throws {
-        try perform {
-            try ledger.remove(indices, appendedBy: writer)
-            writerPathsNeedRefresh = true
-        }
+        try perform { try session.remove(indices) }
     }
     public func rename(entryAt index: Int, to path: String) throws {
-        try perform {
-            try ledger.rename(index, to: path, format: .tar, appendedBy: writer)
-            writerPathsNeedRefresh = true
-        }
+        try perform { try session.rename(index, to: path, format: .tar) }
     }
     public func commit() throws { try commit(progress: nil) }
 
     /// total は計画後に固定し、書く byte と V2/V5 の照合で読む byte を数える。
     /// 同期 callback の throw と再入は commit を失敗させる。成功後の再呼出しは no-op。
     public func commit(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws {
-        if state == .committed { return }
-        try perform {
-            state = .committing
+        try session.commit(cleanup: cleanup) {
             try snapshot.checkUnchanged()
-            let appendedPaths = writer?.appendedPaths ?? []
-            let appendedEnd = try writer?.endAppendedMembers()
-            writer = nil
+            let appendedPaths = session.writer?.appendedPaths ?? []
+            let appendedEnd = try session.writer?.endAppendedMembers()
+            session.writer = nil
             let appended = appendedEnd.map { appendStart!..<$0 }
             let plan = try makePlan(additionLength: appended?.byteLength ?? 0)
             appendPlan = nil
@@ -149,10 +132,7 @@ public final class TarUpdater: ArchiveEditing {
                 checkedAdd(appended?.byteLength ?? 0, UInt64(plan.terminal.count))) : snapshot.source.length
             let outputPlan = SegmentCommitPlan(prefix: prefix, appended: appended, terminal: plan.terminal,
                 finalLength: finalLength, formatVerificationUnits: UInt64(plan.boundaries.count) * TarSelfCheck.boundaryUnits)
-            let meter = CommitProgressMeter(total: destination.units(for: outputPlan), progress: { update in
-                try progress?(update)
-                guard self.state == .committing else { throw UpdaterError.invalidState }
-            })
+            let meter = CommitProgressMeter(total: destination.units(for: outputPlan), progress: session.commitProgress(progress))
             try Task.checkCancellation()
             try meter.start()
             let fault = Self.testingFault.map { TarSelfCheck.faultAction($0, plan: plan, finalLength: finalLength) }
@@ -166,7 +146,6 @@ public final class TarUpdater: ArchiveEditing {
             try meter.finish()
             try Task.checkCancellation()
             lastCommitStrategy = CommitStrategy(strategy, appendWasSplice: !ledger.removed.isEmpty || !plan.changed.isEmpty)
-            state = .committed
         }
     }
 
@@ -181,40 +160,19 @@ public final class TarUpdater: ArchiveEditing {
         catch TarUpdaterError.requiresRewrite { throw UpdaterError.sourceChanged }
     }
     private func preparedWriter() throws -> ArchiveWriter {
-        if let writer {
-            if writerPathsNeedRefresh { writer.replaceExistingPaths(ledger.existingPaths); writerPathsNeedRefresh = false }
+        try session.preparedWriter {
+            let plan = try makePlan()
+            let handle = try destination.beginAppend(at: plan.membersEnd, prefix: plan.prefix)
+            let writer = try ArchiveWriter.tarAppend(output: handle, url: output, at: plan.membersEnd,
+                                                     options: options, existingPaths: ledger.existingPaths)
+            appendStart = plan.membersEnd
+            appendPlan = (plan, ledger.removed, ledger.renamed)
             return writer
         }
-        let plan = try makePlan()
-        let handle = try destination.beginAppend(at: plan.membersEnd, prefix: plan.prefix)
-        let writer = try ArchiveWriter.tarAppend(output: handle, url: output, at: plan.membersEnd,
-                                                 options: options, existingPaths: ledger.existingPaths)
-        self.writer = writer; appendStart = plan.membersEnd; writerPathsNeedRefresh = false
-        appendPlan = (plan, ledger.removed, ledger.renamed)
-        return writer
     }
 
-    private func perform(_ body: () throws -> Void) throws {
-        guard state == .adding else {
-            if state == .committing { state = .failed }
-            throw UpdaterError.invalidState
-        }
-        do { try Task.checkCancellation(); try body() }
-        catch { state = .failed; cleanup(); throw error }
-    }
-    private func cleanup() { writer = nil; appendPlan = nil; destination.discard() }
+    private func perform(_ body: () throws -> Void) throws { try session.perform(cleanup: cleanup, body) }
+    private func cleanup() { session.writer = nil; appendPlan = nil; destination.discard() }
 }
 
-extension TarUpdater.CommitStrategy {
-    /// 共有 engine の戦略を tar の戦略に写す。engine には追加だけに見える commit でも、削除や header 変更を含めば splice。
-    init(_ shared: SegmentCommitStrategy, appendWasSplice: Bool) {
-        switch shared {
-        case .unchanged: self = .unchanged
-        case .inPlacePatch: self = .inPlacePatch
-        case .appendOnly: self = appendWasSplice ? .splice : .appendOnly
-        case .splice: self = .splice
-        case .sequential: self = .sequential
-        case .relocatedAppend: self = .relocatedAppend
-        }
-    }
-}
+extension TarUpdater.CommitStrategy: SegmentedUpdaterStrategy {}
