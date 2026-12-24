@@ -228,8 +228,8 @@ final class LHAWriter {
             dataLength: dataLength, method: method, rawName: name))
     }
 
-    /// 1 MiB を超える member。仮 header を書いてから raw byte を出力へ、圧縮 byte を spool へ書き進め、
-    /// 最後に縮んだ側を残して header を確定する。
+    /// 1 MiB を超え、項目 worker に渡さない member。並列数が 1 の時、項目の入力上限を超える時、項目窓を作れない時に使う。
+    /// 仮 header を書いてから raw byte を出力へ、圧縮 byte を spool へ書き進め、最後に縮んだ側を残して header を確定する。
     /// 圧縮 byte は名前を残さない ScratchFile に保存し、member を書き終えると閉じる。
     private struct StreamedMember {
         let writer: LHAWriter
