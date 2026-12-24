@@ -54,8 +54,9 @@ final class MulticoreWriterTests: XCTestCase {
                                                 zipEncryption: encryption ?? .aes256, compressionThreads: threads)
                     try write(url, format: .zip, options: options)
                     let bytes = try Data(contentsOf: url)
-                    if let baseline { XCTAssertEqual(bytes, baseline, "\(method) / \(String(describing: encryption))") }
-                    else { baseline = bytes }
+                    // 二つ目の並列数は最初の出力と同じ byte なので、7zz と KaitoKit は最初の一つだけを見る。
+                    if let baseline { XCTAssertEqual(bytes, baseline, "\(method) / \(String(describing: encryption))"); continue }
+                    baseline = bytes
                     try ReferenceTool.run(ReferenceTool.sevenZip, ["t", url.path] + (options.password.map { ["-p" + $0] } ?? []), in: root, log: "oracle")
                     let reader = try ArchiveReader.open(url: url, options: ReaderOptions(password: options.password))
                     XCTAssertEqual(reader.entries.map(\.name), (0..<15).map { "file-\($0)" })
@@ -95,7 +96,8 @@ final class MulticoreWriterTests: XCTestCase {
                             sevenZipFilter: filter, password: "secret", encryptsSevenZipHeaders: true, compressionThreads: threads)
                         try write(url, format: .sevenZip, options: options)
                         let bytes = try Data(contentsOf: url)
-                        if let baseline { XCTAssertEqual(bytes, baseline, "\(method) / \(solid) / \(filter)") } else { baseline = bytes }
+                        if let baseline { XCTAssertEqual(bytes, baseline, "\(method) / \(solid) / \(filter)"); continue }
+                        baseline = bytes
                         try ReferenceTool.run(ReferenceTool.sevenZip, ["t", "-psecret", url.path], in: root, log: "oracle")
                         let reader = try ArchiveReader.open(url: url, options: ReaderOptions(password: "secret"))
                         for (index, entry) in reader.entries.enumerated() {

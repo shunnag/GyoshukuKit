@@ -23,12 +23,15 @@ enum LZMAEncoderCorpus {
         }
         return result
     }
+    // mixed の呼出しごとに作り直さない。
+    private static let mixedRandom = TestCorpus.random(768 << 10)
+    private static let mixedWords = text(size: 512 << 10)
+
     static func mixed(size: Int) -> Data {
         let phaseStart = EncoderTestTiming.start()
         defer { EncoderTestTiming.end("corpus.mixed", phaseStart, input: size) }
         // 1 MiB 辞書の境界を越える距離、raw → compressed の遷移を含む。
-        let random = TestCorpus.random(768 << 10)
-        let words = text(size: 512 << 10)
+        let random = mixedRandom, words = mixedWords
         var result = Data(); result.reserveCapacity(size)
         while result.count < size {
             for data in [random, words, random, Data(repeating: 0, count: 128 << 10), words] {

@@ -4,15 +4,23 @@ import XCTest
 @testable import GyoshukuKit
 
 final class LZMAMultithreadedFinderTests: XCTestCase {
+    /// window 二つ分を越える入力。辞書ごとに一度だけ作り、二つの試験で使う。
+    private static let compactingInputs: [Int: Data] = Dictionary(uniqueKeysWithValues: [4096, 1 << 20].map { dictionary in
+        let window = dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
+            + LZMAEncodingEngine.lookahead + 65536
+        return (dictionary, LZMAEncoderCorpus.mixed(size: 2 * window + 777))
+    })
+
     private func encode(_ input: Data, properties: LZMAEncoderProperties, width: Int,
                         threads: Int, finishWithLastPush: Bool = false, unknownSize: Bool = false) throws -> Data {
         let encoder = try LZMAEncoder(properties: properties,
             expectedSize: unknownSize ? nil : UInt64(input.count), finderThreads: threads)
         var output = Data()
-        for start in stride(from: 0, to: input.count, by: width) {
-            let end = min(input.count, start + width)
-            output.append(try encoder.push(input.subdata(in: start..<end)))
-            if finishWithLastPush && end == input.count { output.append(try encoder.finish()) }
+        for start in stride(from: input.startIndex, to: input.endIndex, by: width) {
+            // width 1 でも一回ごとに確保しないよう、写さずに slice を渡す。先頭の index が 0 でない入力も通る。
+            let end = min(input.endIndex, start + width)
+            output.append(try encoder.push(input[start..<end]))
+            if finishWithLastPush && end == input.endIndex { output.append(try encoder.finish()) }
         }
         if !finishWithLastPush || input.isEmpty { output.append(try encoder.finish()) }
         return output
@@ -91,13 +99,19 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
         }
     }
 
-    func testEveryPresetCompactsBeyondTwoWindows() throws {
-        for dictionary in [4096, 1 << 20] {
-            let window = dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
-                + LZMAEncodingEngine.lookahead + 65536
-            let input = LZMAEncoderCorpus.mixed(size: 2 * window + 777)
-            for level in 0...9 {
-                for extreme in [false, true] {
+    func testEveryPresetCompactsBeyondTwoWindows() throws { try verifyPresetsCompactBeyondTwoWindows(full: false) }
+
+    func testEveryPresetCompactsBeyondTwoWindowsFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyPresetsCompactBeyondTwoWindows(full: true)
+    }
+
+    // 既定は小さい辞書と、浅い HC4・深い HC4・BT4 の代表だけにする。1 MiB の辞書と残りの preset は FullSize で見る。
+    private func verifyPresetsCompactBeyondTwoWindows(full: Bool) throws {
+        for dictionary in full ? [4096, 1 << 20] : [4096] {
+            let input = try XCTUnwrap(Self.compactingInputs[dictionary])
+            for level in full ? Array(0...9) : [0, 3, 6] {
+                for extreme in full ? [false, true] : [false] {
                     var properties = LZMAEncoderProperties.preset(level, extreme: extreme)
                     properties.dictSize = dictionary
                     let expected = try encode(input, properties: properties, width: 65537, threads: 1, unknownSize: true)
@@ -109,20 +123,32 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
         }
     }
 
-    func testLookaheadFinishAndCompactionAtSmallAndLargeDictionaries() throws {
-        for dictionary in [4096, 1 << 20] {
-            for level in [0, 3, 6] {
+    func testLookaheadFinishAndCompactionAtSmallAndLargeDictionaries() throws { try verifyLookaheadFinishAndCompaction(full: false) }
+
+    func testLookaheadFinishAndCompactionAtSmallAndLargeDictionariesFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyLookaheadFinishAndCompaction(full: true)
+    }
+
+    // 既定は小さい辞書だけにし、1 MiB の辞書は FullSize で見る。
+    private func verifyLookaheadFinishAndCompaction(full: Bool) throws {
+        for (row, dictionary) in (full ? [4096, 1 << 20] : [4096]).enumerated() {
+            let large = try XCTUnwrap(Self.compactingInputs[dictionary])
+            for (column, level) in [0, 3, 6].enumerated() {
                 var properties = LZMAEncoderProperties.preset(level)
                 properties.dictSize = dictionary
-                let window = dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
-                    + LZMAEncodingEngine.lookahead + 65536
-                let large = LZMAEncoderCorpus.mixed(size: 2 * window + 777)
                 for (index, size) in [3, 272, 273, 274, 4368, 4369, 4370, 65535, 65536, 65537, large.count].enumerated() {
-                    let input = Data(large.prefix(size))
+                    let input = large.prefix(size)
                     // 全widthは小入力の全preset試験で網羅し、compactも全widthで検査する。
-                    let widths = size == large.count ? [1, 7, 4096, 65537, 262144] : [7, 65537]
+                    // compactの65537は、同じ入力・preset・threadsの組をtestEveryPresetCompactsBeyondTwoWindowsが見る。
+                    let widths = size == large.count ? [1, 7, 4096, 262144] : [7, 65537]
+                    // 逐次の出力はwidth 65537で一度だけ作り、全widthの並列と、もう一つの逐次のwidthを比べる。
+                    // compactの逐次のwidthは、辞書とlevelの組ごとに順に替える。
+                    let expected = try encode(input, properties: properties, width: 65537, threads: 1, unknownSize: true)
+                    let serialWidth = size == large.count ? widths[(3 * row + column) % widths.count] : 7
+                    XCTAssertEqual(try encode(input, properties: properties, width: serialWidth, threads: 1, unknownSize: true), expected,
+                                   "dict=\(dictionary), level=\(level), size=\(size), serial width=\(serialWidth)")
                     for width in widths {
-                        let expected = try encode(input, properties: properties, width: width, threads: 1, unknownSize: true)
                         let actual = try encode(input, properties: properties, width: width, threads: 2,
                             finishWithLastPush: index.isMultiple(of: 2), unknownSize: true)
                         XCTAssertEqual(actual, expected, "dict=\(dictionary), level=\(level), size=\(size), width=\(width)")
