@@ -385,6 +385,52 @@ final class ZipEntryRouteTests: XCTestCase {
         XCTAssertGreaterThan(outside, 0)
     }
 
+    // MARK: 失敗の帰属
+
+    // XZ の片の失敗は、後の項目の前に窓を空けるときにも受け取る。そこは項目ごとの catch の外なので、worker が付けた帰属だけが残る。
+    func testXZPieceFailureReceivedBeforeLaterItemKeepsItsAttribution() throws {
+        let root = try TestSupport.directory("zip-entry-route-piece-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let width = 64 << 10
+        // 先頭の二片と小さい二項目で四枠が埋まり、index 3 の開始を通知する前に先頭の片を受け取る。
+        let items = try [2 * width, 100, 100, 100].enumerated().map { index, size in
+            let source = root.appendingPathComponent("source-\(index)")
+            try Data(repeating: UInt8(index), count: size).write(to: source)
+            return ArchiveAddition(path: "file-\(index)", source: .contents(of: source))
+        }
+        let pieces = Mutex(0)
+        var started: [Int] = [], finished: [Int] = []
+        try EntryCompressionConfiguration.$testingEntryThreadLimit.withValue(4) {
+            try EntryCompressionConfiguration.$testingInputLimit.withValue(width) {
+                try LZMAWriterConfiguration.$testingPieceSize.withValue(width) {
+                    try ZipWriter.$testingBatchXZEncoder.withValue({ _ in
+                        pieces.withLock { $0 += 1 }
+                        throw WriterError.compression(-73)
+                    }) {
+                        let options = WriterOptions(compressionMethod: .xz, useCompressionHeuristic: false, compressionThreads: 4)
+                        XCTAssertEqual(EntryCompressionConfiguration(options: options).threads, 4)
+                        let writer = try ArchiveWriter.create(url: root.appendingPathComponent("archive"), options: options)
+                        XCTAssertThrowsError(try writer.add(items, events: { event in
+                            switch event {
+                            case let .willStart(index): started.append(index)
+                            case let .didFinish(index): finished.append(index)
+                            default: break
+                            }
+                        })) { error in
+                            let failure = error as? ArchiveAdditionError
+                            XCTAssertEqual(failure?.index, 0, "\(error)")
+                            XCTAssertEqual(failure?.sourceURL, items[0].sourceURL, "\(error)")
+                            XCTAssertEqual(failure?.underlying as? WriterError, .compression(-73), "\(error)")
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(pieces.withLock { $0 }, 0)
+        XCTAssertEqual(started, [0, 1, 2])
+        XCTAssertEqual(finished, [])
+    }
+
     // MARK: job の種類
 
     private struct Observation: Equatable {
