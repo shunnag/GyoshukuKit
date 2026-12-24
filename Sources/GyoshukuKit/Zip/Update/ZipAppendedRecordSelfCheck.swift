@@ -90,11 +90,14 @@ enum ZipAppendedRecordSelfCheck {
 
     static func read(_ descriptor: Int32, at offset: UInt64, count: Int) throws -> Data {
         var bytes = Data(count: count)
-        try bytes.withUnsafeMutableBytes { buffer in
-            try FileRead.preadExactly(descriptor, into: buffer, at: offset, operation: "pread appended") {
-                UpdaterError.invalidArchive("追加 record が途中で終わっています")
-            }
-        }
+        try bytes.withUnsafeMutableBytes { try read(descriptor, at: offset, into: $0) }
         return bytes
+    }
+
+    /// 確保済みの buffer を満たすまで読む。error は Data を返す読取と同じ。
+    static func read(_ descriptor: Int32, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
+        try FileRead.preadExactly(descriptor, into: buffer, at: offset, operation: "pread appended") {
+            UpdaterError.invalidArchive("追加 record が途中で終わっています")
+        }
     }
 }
