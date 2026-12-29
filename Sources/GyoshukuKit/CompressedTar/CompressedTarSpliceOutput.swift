@@ -93,11 +93,15 @@ final class CompressedTarSpliceOutput {
         return Encoded(bytes: bytes, crc: crc, headerSize: header, payloadSize: payload, unpaddedSize: unpadded,
                        seconds: ProcessInfo.processInfo.systemUptime - start)
     }
+    /// 計画の後に image や原本が足りなくなるのは、原本が変わったとき。
+    private static func bytes(_ source: any ByteSource, at offset: UInt64, count: Int) throws -> Data {
+        try source.bytes(at: offset, count: count) { UpdaterError.sourceChanged }
+    }
     private func input(_ part: CompressedTarSplicePlan.Part, image: TarImageSource) throws -> Input {
-        let bytes = try TarLayout.bytes(image, at: part.image.lowerBound, count: Int(part.image.byteLength))
+        let bytes = try Self.bytes(image, at: part.image.lowerBound, count: Int(part.image.byteLength))
         let start = part.image.lowerBound
         let window = min(start, UInt64(DeflateBlock.windowSize))
-        let dictionary = format == .tarGzip ? try TarLayout.bytes(image, at: start - window, count: Int(window)) : Data()
+        let dictionary = format == .tarGzip ? try Self.bytes(image, at: start - window, count: Int(window)) : Data()
         return Input(bytes: bytes, dictionary: dictionary, final: part.image.upperBound == image.length)
     }
 
@@ -392,22 +396,22 @@ final class CompressedTarSpliceOutput {
         if let first = chunks.first, let last = chunks.last { return first.compressedRange.lowerBound..<last.compressedRange.upperBound }
         if format == .tarBzip2 { return 0..<snapshot.archive.length }
         if format == .tarGzip {
-            let header = try TarLayout.bytes(snapshot.archive, at: 0, count: 10)
+            let header = try Self.bytes(snapshot.archive, at: 0, count: 10)
             var offset: UInt64 = 10
             if header[3] & 4 != 0 {
-                let extra = try TarLayout.bytes(snapshot.archive, at: offset, count: 2)
+                let extra = try Self.bytes(snapshot.archive, at: offset, count: 2)
                 offset += 2 + UInt64(extra[0]) + UInt64(extra[1]) * 256
             }
             for flag: UInt8 in [8, 16] where header[3] & flag != 0 {
-                while try TarLayout.bytes(snapshot.archive, at: offset, count: 1)[0] != 0 { offset += 1 }
+                while try Self.bytes(snapshot.archive, at: offset, count: 1)[0] != 0 { offset += 1 }
                 offset += 1
             }
             if header[3] & 2 != 0 { offset += 2 }
             return offset..<(snapshot.archive.length - 8)
         }
         var end = snapshot.archive.length
-        while try TarLayout.bytes(snapshot.archive, at: end - 4, count: 4) == Data(count: 4) { end -= 4 }
-        let footer = try TarLayout.bytes(snapshot.archive, at: end - 12, count: 12)
+        while try Self.bytes(snapshot.archive, at: end - 4, count: 4) == Data(count: 4) { end -= 4 }
+        let footer = try Self.bytes(snapshot.archive, at: end - 12, count: 12)
         return 12..<(end - 12 - (UInt64(footer.le32(4)) + 1) * 4)
     }
 

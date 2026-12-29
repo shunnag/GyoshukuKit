@@ -6,14 +6,10 @@ extension EntryStream {
     /// count byte を満たすまで read を繰り返す。EOF で短くなり、空は終端。
     func readFully(upTo count: Int) throws -> Data {
         var data = Data(count: count)
-        var filled = 0
-        let capacity = data.count
-        try data.withUnsafeMutableBytes { storage in
-            while filled < capacity {
+        let filled = try data.withUnsafeMutableBytes { storage in
+            try FileRead.fill(storage) { rest, _ in
                 try Task.checkCancellation()
-                let count = try read(into: UnsafeMutableRawBufferPointer(rebasing: storage[filled..<capacity]))
-                if count == 0 { break }
-                filled += count
+                return try read(into: rest)
             }
         }
         data.count = filled

@@ -221,7 +221,7 @@ final class SegmentedArchiveOutput {
             try source.readExactly(into: .init(rebasing: bytes[..<count]), at: appended.lowerBound + offset)
             try ZipCopyEngine.pwrite(file.descriptor, bytes: .init(rebasing: bytes[..<count]), at: destination + offset)
             try meter.advance(UInt64(count))
-            try Self.read(file.descriptor, at: destination + offset, into: .init(rebasing: written[..<count]))
+            try Self.read(file.descriptor, at: destination + offset, into: .init(rebasing: written[..<count]), counted: true)
             try meter.advance(UInt64(count))
             guard memcmp(bytes.baseAddress!, written.baseAddress!, count) == 0 else {
                 throw UpdaterRouteError.outputVerificationFailed(reason: "relocated bytes")
@@ -329,8 +329,8 @@ final class SegmentedArchiveOutput {
             while cursor < segment.length {
                 try Task.checkCancellation()
                 let count = Int(min(UInt64(capacity), segment.length - cursor))
-                try Self.read(snapshot.source.descriptor, at: range.lowerBound + cursor, into: .init(rebasing: original[..<count]))
-                try Self.read(file.descriptor, at: outputOffset + cursor, into: .init(rebasing: written[..<count]))
+                try Self.read(snapshot.source.descriptor, at: range.lowerBound + cursor, into: .init(rebasing: original[..<count]), counted: true)
+                try Self.read(file.descriptor, at: outputOffset + cursor, into: .init(rebasing: written[..<count]), counted: true)
                 try meter.advance(UInt64(count) * 2)
                 guard memcmp(original.baseAddress!, written.baseAddress!, count) == 0 else {
                     throw UpdaterRouteError.outputVerificationFailed(reason: "V5 source bytes")
@@ -346,12 +346,10 @@ final class SegmentedArchiveOutput {
         return data
     }
 
-    // V5 と、動かした追加の読戻し用。上の counted の読取と同じ失敗と観測で、確保済みの buffer へ読む。
-    private static func read(_ fd: Int32, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
-        try FileRead.preadExactly(fd, into: buffer, at: offset, operation: "pread appended") {
-            UpdaterError.invalidArchive("追加 record が途中で終わっています")
-        }
-        verificationReadObserver?(offset, buffer.count)
+    // 上と同じ失敗と観測で、確保済みの buffer へ読む。V5、動かした追加の読戻し、tar の V3 が使う。
+    static func read(_ fd: Int32, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer, counted: Bool = false) throws {
+        try ZipAppendedRecordSelfCheck.read(fd, at: offset, into: buffer)
+        if counted { verificationReadObserver?(offset, buffer.count) }
     }
 
     func discard() {
