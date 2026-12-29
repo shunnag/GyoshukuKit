@@ -490,10 +490,11 @@ public final class ArchiveUpdater: ArchiveEditing {
             position = (try? ZipRebuild.predictedEnd(source: source, directory: directory, removed: removed, renamed: renamed)) ?? position
         }
         appendStart = position
-        let hook = EncryptionPrimitives.testingRandomBytes
+        // 後の commit が salt を引く時も、writer を作った時点の差替えを使う。
+        let seams = WorkerSeams()
         let writer = ArchiveWriter(output: outputHandle!, url: replacement!,
             format: .zip, options: options,
-            zipSalt: { try hook?(16) ?? EncryptionPrimitives.random(count: 16) })
+            zipSalt: { try seams.bind { try EncryptionPrimitives.testingRandomBytes?(16) ?? EncryptionPrimitives.random(count: 16) } })
         self.writer = writer
         if canScanNames {
             try writer.prepareAppend(at: position, existingPaths: [], recordBase: layout.centralOffset)

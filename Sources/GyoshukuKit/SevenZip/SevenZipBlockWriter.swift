@@ -131,6 +131,11 @@ final class SevenZipBlockWriter {
         options.sevenZipSolid == .off && pipeline != nil ? parallelLimit : min(parallelLimit, UInt64(OrderedEntrySpool.memoryLimit))
     }
     var pendingInputBytes: UInt64 { min(assembly?.length ?? 0, parallelLimit) + (pipeline?.pendingInputBytes ?? 0) }
+    /// SevenZipWriter が写す、受け取っている項目。
+    var additionAttribution: AdditionAttribution?
+    /// SevenZipWriter が写す、一括追加の項目数。窓を使わず呼出側で符号化する folder だけに渡す。
+    var batchCount = 1
+    // 組立中の folder の最初の項目。folder の失敗はここへ帰属する。
     private var attribution: AdditionAttribution?
 
     /// 本文と header の鍵導出を共有し、IV は folder ごとに作る。
@@ -168,7 +173,7 @@ final class SevenZipBlockWriter {
         SevenZipWriter.testingWillSubmit?(name, pipeline.pendingCount, true, longPoleThreads)
         try pipeline.submitEarly(earlyEntry.ticket, tag: BlockTag(files: [index],
             streams: [.init(folderIndex: 0, offset: 0, size: size, crc32: nil)], threads: 0,
-            attribution: SevenZipWriter.additionAttribution, verification: file), reserved: true) {
+            attribution: additionAttribution, verification: file), reserved: true) {
             tag, result in try self.emit(tag, result, position: position, write: write)
         }
         self.earlyEntry = nil
@@ -206,7 +211,7 @@ final class SevenZipBlockWriter {
             assembly = started
             currentFilter = filter
             currentMethod = method
-            attribution = SevenZipWriter.additionAttribution
+            attribution = additionAttribution
         } else {
             try assembly!.prepare(for: size, limit: memoryInputLimit, directory: directory)
         }
@@ -306,7 +311,7 @@ final class SevenZipBlockWriter {
         var blockOptions = options
         blockOptions.sevenZipMethod = currentMethod
         let encoder = try SevenZipFolderEncoder.encode(size: size, options: blockOptions, chunkSize: chunkSize,
-            aes: makeEncryptor(), filter: currentFilter,
+            batchCount: batchCount, aes: makeEncryptor(), filter: currentFilter,
             read: { count in
                 let bytes = try read(count)
                 // 巨大folderの待ち入力は一窓分の予約として報告する。

@@ -7,8 +7,8 @@ struct LHAEntryCompressionJob: Sendable {
     let spool: OrderedEntrySpool?
     let threads: Int
     let encoder: @Sendable (Data) throws -> Data
-    // GCDはTaskLocalを継承しない。workerからspoolへ書く時も既存の故障注入を保つ。
-    let scratchReserve = ScratchFile.testingFreeSpaceReserve
+    // workerからspoolへ書く時も既存の故障注入を保つ。
+    let seams = WorkerSeams()
 }
 
 struct LHAEncodedMember: Sendable {
@@ -36,7 +36,7 @@ struct LHAEncodedMember: Sendable {
 enum LHAEntryCompressor {
     static func encode(_ job: LHAEntryCompressionJob, configuration: LH5Encoder.Configuration,
                        cancellation: CompressionCancellation) throws -> LHAEncodedMember {
-        try ScratchFile.$testingFreeSpaceReserve.withValue(job.scratchReserve) {
+        try job.seams.bind {
             try cancellation.check()
             let member = if let spool = job.spool {
                 try encodePieces(job, to: spool, configuration: configuration, cancellation: cancellation)

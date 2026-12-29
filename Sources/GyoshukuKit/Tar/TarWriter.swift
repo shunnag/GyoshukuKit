@@ -3,7 +3,6 @@ private import Darwin
 
 // 名前の検証・衝突検査・ディスク探索は ArchiveWriter と共有し、ここでは tar だけを扱う。
 final class TarWriter {
-    @TaskLocal static var additionAttribution: AdditionAttribution?
     private typealias TypeFlag = TarRecords.TypeFlag
     private let output: FileHandle
     private let url: URL
@@ -20,6 +19,8 @@ final class TarWriter {
     private var finished = false
     private var aborted = false
     private var outputBuffer = Data()
+    /// 一括追加が受け取っている項目。溜めた出力の書込みの失敗を、最初に溜めた項目へ帰属させる。
+    var additionAttribution: AdditionAttribution?
     private var bufferedAttribution: AdditionAttribution?
     private var buffersOutput: Bool {
         compressor == nil && !recordsMemberLayout && !observesWrites && willWrite == nil
@@ -154,7 +155,7 @@ final class TarWriter {
                 try output.write(contentsOf: data)
             } else {
                 if outputBuffer.count + data.count > IOChunk.size { try flushOutput() }
-                if bufferedAttribution == nil { bufferedAttribution = Self.additionAttribution }
+                if bufferedAttribution == nil { bufferedAttribution = additionAttribution }
                 outputBuffer.append(data)
             }
             return

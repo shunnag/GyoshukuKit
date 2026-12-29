@@ -60,13 +60,15 @@ final class SevenZipChunkPipeline<Tag> {
         return CompressionPieceSize.resolve(standard: chunkSize, size: size, prefersSpeed: options.prefersSpeed)
     }
 
+    /// batchCount は一括追加の項目数。補助 finder を使うかの判断だけに使い、出力 byte は変えない。
     func submit(_ data: Data?, tag: Tag, isLast: Bool, weight: UInt64 = 0, entrySize: UInt64? = nil,
+                batchCount: Int = LZMAWriterConfiguration.batchCount,
                 emit: (Tag, SevenZipChunkOutput?) throws -> Void) throws {
         if let data { precondition(!data.isEmpty && data.count <= chunkSize) }
         switch method {
         case .lzma2:
             let helper = assisted != nil && (entrySize.map { $0 <= UInt64(pieceSize(for: $0)) * assistedPieces } ?? true)
-                && LZMAWriterConfiguration.worthAssisting(data, threads: pipeline.threads) ? assisted : nil
+                && LZMAWriterConfiguration.worthAssisting(data, threads: pipeline.threads, batchCount: batchCount) ? assisted : nil
             try pipeline.submit(data.map { .lzma2($0) }, tag: tag, weight: weight, assistedEncoder: helper, emit: emit)
         case .deflate:
             let block = data.map { DeflateBlock(input: $0, dictionary: dictionary, final: isLast) }

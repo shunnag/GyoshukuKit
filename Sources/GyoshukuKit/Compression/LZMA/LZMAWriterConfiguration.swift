@@ -4,7 +4,13 @@ import Foundation
 struct LZMAWriterConfiguration: Sendable {
     // XZの実際の片境界を縮め、巨大項目の構造試験を小入力で行う。
     @TaskLocal static var testingPieceSize: Int?
+    /// 引数で項目数を渡さない呼出側が見る値。7z の呼出側の thread は writer の状態を渡す。
+    /// tar.xz / tar.lz / ZIP の XZ の片を投入する側と 7z の folder の worker は、まだここから読む。
+    /// GCD の thread は継承しないので、folder の worker は一括追加の中でも 1 を見る。呼出側が未着手の folder を引き受けた時だけ、
+    /// 呼出側の値になる。
     @TaskLocal static var batchCount = 1
+    /// 片ごとの判断を、見えた項目数と一緒に知らせる。判断した thread で同期的に呼ぶ。
+    @TaskLocal static var testingAssistance: (@Sendable (_ batchCount: Int, _ assists: Bool) -> Void)?
     let properties: LZMAEncoderProperties?
     let pieceSize: Int
     let threads: Int
@@ -57,7 +63,13 @@ struct LZMAWriterConfiguration: Sendable {
             && (size ?? 0) <= UInt64(pieceSize) * UInt64(threads / 2)
     }
 
-    static func worthAssisting(_ input: Data?, threads: Int) -> Bool {
+    static func worthAssisting(_ input: Data?, threads: Int, batchCount: Int = LZMAWriterConfiguration.batchCount) -> Bool {
+        let assists = hasWorkForAssistant(input, threads: threads, batchCount: batchCount)
+        testingAssistance?(batchCount, assists)
+        return assists
+    }
+
+    private static func hasWorkForAssistant(_ input: Data?, threads: Int, batchCount: Int) -> Bool {
         guard let input, input.count >= 128 << 10, batchCount <= threads / 2 else { return false }
         return input.withUnsafeBytes { bytes in
             let pattern = UInt64(bytes[bytes.count / 2]) &* 0x0101_0101_0101_0101

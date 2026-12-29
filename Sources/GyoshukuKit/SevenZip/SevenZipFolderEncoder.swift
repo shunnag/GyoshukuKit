@@ -135,7 +135,7 @@ final class SevenZipFolderEncoder {
     }
 
     static func encode(size: UInt64, options: WriterOptions, chunkSize: Int? = nil, inlineSingleThread: Bool = false,
-                       aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
+                       batchCount: Int = LZMAWriterConfiguration.batchCount, aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
                        workerActivity: (@Sendable (Bool) -> Void)? = nil, cancellation: CompressionCancellation? = nil, read: (Int) throws -> Data,
                        write: (Data) throws -> Void) throws -> SevenZipFolderEncoder {
         let encoder = try SevenZipFolderEncoder(size: size, options: options, aes: aes, filter: filter,
@@ -157,7 +157,7 @@ final class SevenZipFolderEncoder {
                 try filtered.map { try $0.read(requested, source: read) } ?? read(requested)
             }
             remaining -= UInt64(data.count)
-            try pipeline.submit(data, tag: (), isLast: remaining == 0, emit: emit)
+            try pipeline.submit(data, tag: (), isLast: remaining == 0, batchCount: batchCount, emit: emit)
         }
         try SourceRead.expectEnd(label: "7z folder", read: read)
         try pipeline.finish(emit: emit)
@@ -173,9 +173,8 @@ struct SevenZipFolderWorker: Sendable {
     private let chunkSize: Int?
     private let cancellation: CompressionCancellation
     private let workerActivity: (@Sendable (Bool) -> Void)?
-    // task-local は worker の thread へ引き継がれないので、窓を作った時点の注入を捕捉する。
-    private let bzip2Encoder = ParallelBzip2StreamEncoder.testingEncoder
-    private let workerRead = SevenZipWriter.testingWorkerRead
+    // 窓を作った時点の差替えを、全ての job が使う。
+    private let seams = WorkerSeams()
 
     init(chunkSize: Int?, cancellation: CompressionCancellation, workerActivity: (@Sendable (Bool) -> Void)? = nil) {
         self.chunkSize = chunkSize; self.cancellation = cancellation; self.workerActivity = workerActivity
@@ -186,8 +185,9 @@ struct SevenZipFolderWorker: Sendable {
                 read: (Int) throws -> Data) throws -> SevenZipFolderEncoder {
         var workerOptions = options
         workerOptions.compressionThreads = threads
-        return try ParallelBzip2StreamEncoder.$testingEncoder.withValue(bzip2Encoder) {
-            try SevenZipFolderEncoder.encode(size: size, options: workerOptions, chunkSize: chunkSize, inlineSingleThread: true,
+        return try seams.bind {
+            let workerRead = SevenZipWriter.testingWorkerRead
+            return try SevenZipFolderEncoder.encode(size: size, options: workerOptions, chunkSize: chunkSize, inlineSingleThread: true,
                 aes: aes, filter: filter, workerActivity: workerActivity, cancellation: cancellation, read: { count in
                     try cancellation.check()
                     try workerRead?(name, size)

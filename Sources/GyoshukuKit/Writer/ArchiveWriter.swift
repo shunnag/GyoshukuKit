@@ -829,6 +829,10 @@ extension ArchiveWriter {
         guard !additions.isEmpty else { return }
         guard !additionsClosed else { throw WriterError.invalidState }
         precondition(expected == nil || expected!.count == additions.count)
+        let outer = sevenZipWriter?.batchCount ?? 1
+        sevenZipWriter?.batchCount = additions.count
+        defer { sevenZipWriter?.batchCount = outer }
+        // 7z 以外の圧縮器は項目数を引数で受け取らないので、同じ値を TaskLocal でも渡す。
         try LZMAWriterConfiguration.$batchCount.withValue(additions.count) {
             try addBatch(additions, expected: expected, meter: meter, events: events)
         }
@@ -843,6 +847,19 @@ extension ArchiveWriter {
             try progress.advance(min(CommitProgressMeter.notificationInterval, entry.inputBytes - progress.completed))
         }
         try progress.finish()
+    }
+
+    // 項目を受け取る間だけ、tar / 7z の writer に失敗の帰属先を持たせる。ZIP は引数で渡し、他の形式は使わない。
+    // 通知の中の入れ子の追加から戻る時も、throw と取消しで抜ける時も、外側の値へ戻す。
+    private func attributing(to attribution: AdditionAttribution, _ body: () throws -> Void) rethrows {
+        let outer = tarWriter?.additionAttribution ?? sevenZipWriter?.additionAttribution
+        func set(_ value: AdditionAttribution?) {
+            tarWriter?.additionAttribution = value
+            sevenZipWriter?.additionAttribution = value
+        }
+        set(attribution)
+        defer { set(outer) }
+        try body()
     }
 
     private func addBatch(_ additions: [ArchiveAddition], expected: [DiskSignature?]?, meter: CommitProgressMeter?,
@@ -868,14 +885,14 @@ extension ArchiveWriter {
                     }
                     appendedPaths.append((entry.name, entry.mode.isDirectoryMode))
                 } else if let sevenZipWriter {
-                    try SevenZipWriter.$additionAttribution.withValue(entry.attribution) {
+                    try attributing(to: entry.attribution) {
                         try sevenZipWriter.add(name: entry.name, mode: entry.mode, date: entry.date,
                             prefetched: result ?? Prefetched(data: data, crc: updateCRC(0, data)))
                     }
                     appendedPaths.append((entry.name, entry.mode.isDirectoryMode))
                 } else {
                     var offset = 0
-                    try TarWriter.$additionAttribution.withValue(entry.attribution) {
+                    try attributing(to: entry.attribution) {
                         try addReservedEntry(name: entry.name, mode: entry.mode, size: entry.size, date: entry.date,
                                              atime: entry.atime, owners: entry.owners, hardLink: entry.hardLink) { requested in
                             let count = min(requested, data.count - offset)
@@ -905,7 +922,7 @@ extension ArchiveWriter {
                 try Task.checkCancellation()
                 try additionEvent(.progress(index: entry.index, .init(completedBytes: 0, totalBytes: entry.inputBytes)), events)
                 guard state == .writing, !additionsClosed else { throw WriterError.invalidState }
-                try SevenZipWriter.$additionAttribution.withValue(entry.attribution) {
+                try attributing(to: entry.attribution) {
                     try sevenZipWriter!.add(name: entry.name, mode: entry.mode, date: entry.date, file: file)
                 }
                 // 長いworkerを先に投入してから入力の受取を確定し、同期の通知順を保つ。
@@ -986,13 +1003,11 @@ extension ArchiveWriter {
                                     try drain()
                                     var failedSource: URL?
                                     do {
-                                        try TarWriter.$additionAttribution.withValue(.init(index: index, addition: addition)) {
-                                            try SevenZipWriter.$additionAttribution.withValue(.init(index: index, addition: addition)) {
-                                                try addDisk(url, as: addition.path, ownerIDs: addition.ownerIDs, expected: signature,
-                                                            progress: events.map { events in { try additionEvent(.progress(index: index, $0), events) } },
-                                                            meter: meter, sourceFailure: { if failedSource == nil { failedSource = $0 } }) {
-                                                    try FileRead.readChunk($0.fileDescriptor, upTo: $1)
-                                                }
+                                        try attributing(to: .init(index: index, addition: addition)) {
+                                            try addDisk(url, as: addition.path, ownerIDs: addition.ownerIDs, expected: signature,
+                                                        progress: events.map { events in { try additionEvent(.progress(index: index, $0), events) } },
+                                                        meter: meter, sourceFailure: { if failedSource == nil { failedSource = $0 } }) {
+                                                try FileRead.readChunk($0.fileDescriptor, upTo: $1)
                                             }
                                         }
                                         // ZIP の遅延 block の失敗も、この fallback 項目へ帰属させる。

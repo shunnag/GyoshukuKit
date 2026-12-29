@@ -7,8 +7,7 @@ final class OrderedEntrySpool: @unchecked Sendable {
     private let directory: URL
     private let tag: String
     private let maximumLength: UInt64
-    private let reserve = ScratchFile.testingFreeSpaceReserve
-    private let created = ScratchFile.testingCreated
+    private let seams = WorkerSeams()
     private var buffer = Data()
     private(set) var scratch: ScratchFile?
     private(set) var length: UInt64 = 0
@@ -24,11 +23,7 @@ final class OrderedEntrySpool: @unchecked Sendable {
         guard !bytes.isEmpty else { return }
         guard UInt64(bytes.count) <= maximumLength - length else { throw WriterError.sizeOverflow }
         if scratch == nil, bytes.count > Self.memoryLimit - buffer.count {
-            scratch = try ScratchFile.$testingFreeSpaceReserve.withValue(reserve) {
-                try ScratchFile.$testingCreated.withValue(created) {
-                    try ScratchFile(directory: directory, tag: tag, pathExtension: "spool")
-                }
-            }
+            scratch = try seams.bind { try ScratchFile(directory: directory, tag: tag, pathExtension: "spool") }
             try scratch!.append(buffer)
             buffer = Data()
         }
