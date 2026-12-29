@@ -91,7 +91,7 @@ final class ZstdWorkspaceTests: XCTestCase {
             withUnsafeBytes(of: UInt64(output.count).littleEndian) { hash.update(bufferPointer: $0) }
             hash.update(data: output)
         }
-        XCTAssertEqual(hash.finalize().map { String(format: "%02x", $0) }.joined(), pinned, "level \(level)")
+        XCTAssertEqual(hash.finalize().hex, pinned, "level \(level)")
     }
 
     func testMixedSizesOnOneThreadMatchNewThreadsAndPinnedOutput() throws {

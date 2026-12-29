@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Synchronization
 import XCTest
 @_spi(SevenZipEditLayout) import KaitoKit
@@ -20,7 +19,7 @@ final class SevenZipReencryptionTests: XCTestCase {
             for vector in expectedDecrypted[name + ".7z"] ?? [] where vector["scope"] as? String == "main" {
                 let index = try XCTUnwrap(vector["folderIndex"] as? Int)
                 XCTAssertEqual(originalPacks[index].count, vector["plaintextLength"] as? Int)
-                XCTAssertEqual(SHA256.hash(data: originalPacks[index]).map { String(format: "%02x", $0) }.joined(), vector["plaintextSHA256"] as? String)
+                XCTAssertEqual(originalPacks[index].sha256Hex, vector["plaintextSHA256"] as? String)
             }
             for password: String? in ["changed", nil] {
                 for sequential in [false, true] {

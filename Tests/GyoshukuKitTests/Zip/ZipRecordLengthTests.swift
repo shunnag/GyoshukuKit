@@ -37,7 +37,7 @@ final class ZipRecordLengthTests: XCTestCase {
                 let digest = SHA256.hash(data: try Data(contentsOf: output, options: .mappedIfSafe))
                 ScaleProbe.report(tag: "ZIP-APPEND", columns: [name, "\(round)", "\(count)"]
                     + [opened - start, added - opened, end - added].map { String(format: "%.3f", $0 * 1000) }
-                    + [digest.map { String(format: "%02x", $0) }.joined()])
+                    + [digest.hex])
                 try FileManager.default.removeItem(at: output)
             }
         }

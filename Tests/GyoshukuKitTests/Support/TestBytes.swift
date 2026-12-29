@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // 試験の byte 検査器（ZipBytes・SevenZipBytes・LHABytes など）が共有する little-endian の読み出し。
@@ -15,4 +16,13 @@ extension Data {
     func uint64LE(at offset: Int) -> UInt64 {
         UInt64(uint32LE(at: offset)) | UInt64(uint32LE(at: offset + 4)) << 32
     }
+}
+
+extension Data {
+    /// 固定した digest と照合する SHA-256 の 16 進（小文字）。
+    var sha256Hex: String { SHA256.hash(data: self).hex }
+}
+
+extension SHA256.Digest {
+    var hex: String { map { String(format: "%02x", $0) }.joined() }
 }

@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Darwin
 import Synchronization
 import XCTest
@@ -113,7 +112,7 @@ final class BatchAdditionLongPoleTests: XCTestCase {
                                 XCTAssertLessThanOrEqual(writer.pendingInputBytes, options.maximumPendingInputBytes(for: c.format))
                                 try writer.finish()
                                 let bytes = try Data(contentsOf: output)
-                                let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                                let hash = bytes.sha256Hex
                                 let golden = try XCTUnwrap(Self.branchHashes[c.name]?[largeIndex], "missing golden: \(c.name), large=\(largeIndex)")
                                 XCTAssertEqual(hash, golden, "\(c.name), t=\(threads), \(mode)")
                                 if let expected { XCTAssertEqual(bytes, expected, "\(c.name), large=\(largeIndex), t=\(threads), \(mode)") }

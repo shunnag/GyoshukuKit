@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Darwin
 import KaitoKit
 import XCTest
@@ -55,7 +54,7 @@ final class ZipAESWriterTests: XCTestCase {
                 }
                 XCTAssertEqual(salts.count, sizes.count)
                 let bytes = try Data(contentsOf: url)
-                let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                let digest = bytes.sha256Hex
                 XCTAssertEqual(digest, originalHashes["\(method)"], "\(method), threads=\(threads)")
                 if let baseline { XCTAssertEqual(bytes, baseline, "\(method), threads=\(threads)") }
                 else { baseline = bytes }

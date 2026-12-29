@@ -319,7 +319,7 @@ final class ZipCryptoPrimitivesTests: XCTestCase {
     }
 
     private func digest(_ url: URL) throws -> String {
-        SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+        try Data(contentsOf: url).sha256Hex
     }
 
     private func referenceKeyMaterial(password: Data, salt: Data) throws -> Data {

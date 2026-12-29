@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Darwin
 import Synchronization
 import XCTest
@@ -77,7 +76,7 @@ final class BatchLargeFileTests: XCTestCase {
                         if let expected { XCTAssertTrue(bytes == expected, "\(format), t=\(threads), batch=\(batch)") }
                         else {
                             expected = bytes
-                            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                            let digest = bytes.sha256Hex
                             // 0a40b74 の一括・項目API、threads 1/4/16/36で取得した固定出力。
                             XCTAssertEqual(digest, format == .zip
                                 ? "ca8bbf7a9cbee81d48cf74dee486e289a616291cb070fc236626a8dc261ae4b3"

@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import XCTest
 @testable import GyoshukuKit
 
@@ -88,7 +87,7 @@ final class SpeedPriorityDefaultOutputTests: XCTestCase {
                                               .init(name: "tail.txt", data: Data("tail".utf8))]
                 for item in items { try writer.add(data: item.data, as: item.name, modificationDate: TestSupport.date) }
                 try writer.finish()
-                let hash = SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+                let hash = try Data(contentsOf: url).sha256Hex
                 TestSupport.report("R2-GOLDEN \(key) \(hash)")
                 XCTAssertEqual(hash, goldens[key], key)
                 try TestSupport.assertKaitoKitRoundTrip(url, expected: items)

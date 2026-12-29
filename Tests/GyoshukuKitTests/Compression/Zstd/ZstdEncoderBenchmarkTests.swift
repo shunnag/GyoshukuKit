@@ -35,7 +35,7 @@ final class ZstdEncoderBenchmarkTests: XCTestCase {
                 let swiftSpeed = Double(input.count) / 1_000_000 / fastest
                 report(name, level, "swift", encoded.count, fastest, input.count)
                 // 別の build の frame と、大きさだけでなく全ての byte を比べる。
-                TestSupport.report("ZSTD-BENCH-SHA256\t\(name)\t\(level)\t" + SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined())
+                TestSupport.report("ZSTD-BENCH-SHA256\t\(name)\t\(level)\t" + encoded.sha256Hex)
                 let url = directory.appendingPathComponent("\(name)-\(level).zst")
                 try encoded.write(to: url)
                 try ReferenceTool.run(tool, ["-t",url.path], in: directory, log: "\(name)-\(level)-verify")
@@ -90,7 +90,7 @@ final class ZstdEncoderBenchmarkTests: XCTestCase {
                 total += seconds; fastest = min(fastest, seconds / 1000)
                 for frame in encoded { hash.update(data: frame); output += frame.count }
             }
-            let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            let digest = hash.finalize().hex
             TestSupport.report(String(format: "ZSTD-SMALL\t%d\t%d\t%d\t%d\t%.6f\t%.3f\t%@", level, frames.count, input, output,
                                       total, fastest * 1e6, digest))
         }

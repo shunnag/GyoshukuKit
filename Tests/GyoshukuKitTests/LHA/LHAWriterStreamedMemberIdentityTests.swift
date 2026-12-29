@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import XCTest
 @testable import GyoshukuKit
@@ -36,7 +35,7 @@ final class LHAWriterStreamedMemberIdentityTests: XCTestCase {
             let bytes = try Data(contentsOf: url)
             XCTAssertEqual(try LHABytes(bytes).members.map(\.method),
                            ["-lhd-", "-lh5-", "-lh0-", "-lh0-", "-lh0-", "-lh5-"], "threads=\(threads)")
-            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            let hash = bytes.sha256Hex
             XCTAssertEqual(hash, expected, "threads=\(threads)")
         }
     }

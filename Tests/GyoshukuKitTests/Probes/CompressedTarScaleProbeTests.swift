@@ -254,7 +254,7 @@ extension CompressedTarScaleProbeTests {
                              statistics.selfCheckSeconds, onceWall, once.seconds, statistics.encodingSeconds / once.seconds]
                 ScaleProbe.report(tag: "TAR-FULL-ENCODE", columns: ["\(format)", "\(round)", "\(options.resolvedCompressionThreads)",
                     "\(result.strategy)", "\(image.length)", "\(parts.count)"] + times.map { String(format: "%.3f", $0) }
-                    + ["\(result.output.size)", digest.map { String(format: "%02x", $0) }.joined()]
+                    + ["\(result.output.size)", digest.hex]
                     + load.map { String(format: "%.2f", $0) } + ["\(waited)"])
                 try FileManager.default.removeItem(at: output)
             }

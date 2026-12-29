@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 import Synchronization
@@ -531,7 +530,7 @@ final class ZipEntryRouteTests: XCTestCase {
                             XCTAssertEqual(actual.bytes, expected, key)
                             // ZipCrypto は一括追加も項目別の経路へ戻る。
                             if encryption != .zipCrypto { XCTAssertEqual(actual.observation, c.expected, key) }
-                            let digest = SHA256.hash(data: actual.bytes).map { String(format: "%02x", $0) }.joined()
+                            let digest = actual.bytes.sha256Hex
                             XCTAssertEqual(digest, Self.digests[key], "DIGEST \"\(key)\": \"\(digest)\"")
                         }
                     }

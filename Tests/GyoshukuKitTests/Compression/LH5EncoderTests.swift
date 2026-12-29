@@ -30,7 +30,7 @@ final class LH5EncoderTests: XCTestCase {
             var bits = LH5Encoder.Bits()
             let configuration = LH5Encoder.Configuration(method: method, level: level)
             try LH5Encoder.write(input, startingAt: method.windowSize, configuration: configuration, to: &bits)
-            let digest = SHA256.hash(data: bits.finish()).map { String(format: "%02x", $0) }.joined()
+            let digest = bits.finish().sha256Hex
             XCTAssertEqual(digest, expected, "\(method) level=\(level)")
         }
     }
@@ -57,7 +57,7 @@ final class LH5EncoderTests: XCTestCase {
             }
         }
         // 比較する両側が同じように変わることを防ぐため、表を入力ごとに作っていた時の出力も固定する。
-        XCTAssertEqual(digest.finalize().map { String(format: "%02x", $0) }.joined(),
+        XCTAssertEqual(digest.finalize().hex,
                        "be53300e009e07edf79bbb35d3938bf705813aa98f6aace7993a3282d06ab92b")
     }
 

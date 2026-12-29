@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import XCTest
 @_spi(SevenZipEditLayout) import KaitoKit
 @testable import GyoshukuKit
@@ -16,7 +15,7 @@ final class SevenZipHeaderSerializerTests: XCTestCase {
             let bytes = try SevenZipHeaderSerializer.header(model)
             if model.files.isEmpty { XCTAssertEqual(bytes, Data([1, 5, 0, 0, 0]), name); continue }
             let expected = try XCTUnwrap(archives[name]?["plaintextHeader"] as? [String: Any], name)
-            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            let hash = bytes.sha256Hex
             XCTAssertEqual(hash, expected["sha256"] as? String, name)
         }
     }
