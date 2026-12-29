@@ -48,6 +48,14 @@ enum TestCorpus {
         return result
     }
 
+    /// `pattern` を `size` byte になるまで繰り返した列。最後の一回は途中で切る。
+    static func repeating(pattern: Data, size: Int) -> Data {
+        precondition(!pattern.isEmpty)
+        var result = Data(); result.reserveCapacity(size)
+        while result.count < size { result.append(pattern.prefix(size - result.count)) }
+        return result
+    }
+
     /// PPMd の英文風 prose。固定 seed で語順を選び、同一 block の繰返しを作らない。
     static func englishLike(size: Int) -> Data {
         let subjects = ["The reader", "A writer", "Our neighbor", "The teacher", "A traveller", "The scientist",
@@ -79,5 +87,23 @@ enum TestCorpus {
             state ^= state << 13; state ^= state >> 7; state ^= state << 17
             return state
         }
+
+        /// 一 step ごとに下位 8 bit を取った `count` byte。
+        mutating func data(_ count: Int) -> Data {
+            Data((0..<count).map { _ in UInt8(truncatingIfNeeded: next()) })
+        }
+    }
+
+    /// 線形合同法（Knuth の MMIX の定数）。下位の bit は周期が短いので、範囲に収める時は上位を使う。
+    struct LCG {
+        var state: UInt64
+
+        mutating func next() -> UInt64 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return state
+        }
+
+        /// 上位 32 bit から取った 0 以上 `limit` 未満の値。
+        mutating func next(below limit: Int) -> Int { Int((next() >> 32) % UInt64(limit)) }
     }
 }
