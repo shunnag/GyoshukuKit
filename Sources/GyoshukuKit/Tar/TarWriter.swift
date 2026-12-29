@@ -71,6 +71,7 @@ final class TarWriter {
             entry.size = 0
         } else if mode.isSymlinkMode {
             // link は payload ではない。readlink 由来の byte をそのまま linkname / pax に置く。
+            // 全体を一度の read で受け、分けて返す入力は断る。続きを読み足す SourceRead は使わない。
             guard size <= UInt64(PATH_MAX) else { throw WriterError.invalidPath(name) }
             entry.link = try read(Int(size))
             guard entry.link.count == Int(size), !entry.link.contains(0), try read(1).isEmpty else {
@@ -93,16 +94,8 @@ final class TarWriter {
         compressor?.beginMember(headerLength: UInt64(headers.count), bodyLength: bodyLength)
         try write(headers)
         if entry.type == TypeFlag.regular {
-            var remaining = size
-            while remaining > 0 {
-                try Task.checkCancellation()
-                let requested = Int(min(UInt64(IOChunk.size), remaining))
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
-                try write(chunk)
-                remaining -= UInt64(chunk.count)
-            }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.exactly(size, label: name, read: read) { try write($0) }
+            try SourceRead.expectEnd(label: name, read: read)
             try write(Data(count: TarRecords.padding(size)))
         }
         if recordsMemberLayout { memberLayouts.append((groupStart, dataStart, position)) }
