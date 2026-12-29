@@ -300,14 +300,8 @@ final class ZipWriter {
             let entry = try makeEntry(name: name, mode: mode, size: size, date: date, atime: atime, owners: owners, method: method)
             var input = Data()
             input.reserveCapacity(Int(size))
-            while input.count < Int(size) {
-                try Task.checkCancellation()
-                let requested = min(IOChunk.size, Int(size) - input.count)
-                let bytes = try read(requested)
-                guard !bytes.isEmpty, bytes.count <= requested else { throw WriterError.sourceChanged(name) }
-                input.append(bytes)
-            }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.collect(Int(size), into: &input, label: name, read: read)
+            try SourceRead.expectEnd(label: name, read: read)
             // 単独なら finish で直接書き、後続が来たときだけ worker へ渡す。
             if method != .stored, size >= 64 << 10, entry.encryption != .zipCrypto, entryPipeline.pendingCount == 0 {
                 waitingEntry = (entry, name, input)
@@ -456,7 +450,7 @@ final class ZipWriter {
         var dictionary = Data()
         let aes = try keyInput(for: entry)
         if remaining == 0 {
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.expectEnd(label: name, read: read)
             try pipeline.submit(.stored(Data(), aes), tag: Tag(entry: entry, crc: 0, attribution: attribution), emit: emit)
             return
         }
@@ -466,16 +460,12 @@ final class ZipWriter {
             let count = Int(min(remaining, UInt64(width)))
             var input = Data()
             input.reserveCapacity(count)
-            while input.count < count {
-                try Task.checkCancellation()
-                let requested = min(IOChunk.size, count - input.count)
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+            try SourceRead.exactly(UInt64(count), label: name, read: read) { chunk in
                 input.append(chunk)
                 crc = updateCRC(crc, chunk)
             }
             remaining -= UInt64(count)
-            if remaining == 0, try !read(1).isEmpty { throw WriterError.sourceChanged(name) }
+            if remaining == 0 { try SourceRead.expectEnd(label: name, read: read) }
             let work: ZipWork
             if entry.method == .stored { work = .stored(input, first ? aes : nil) }
             else {
@@ -897,16 +887,12 @@ final class ZipWriter {
                     try entryPipeline.waitForCapacity(emit: receive)
                     let count = Int(min(remaining, UInt64(width)))
                     var input = Data(); input.reserveCapacity(count)
-                    while input.count < count {
-                        try Task.checkCancellation()
-                        let requested = min(IOChunk.size, count - input.count)
-                        let bytes = try read(requested)
-                        guard !bytes.isEmpty, bytes.count <= requested else { throw WriterError.sourceChanged(attribution.addition.path) }
+                    try SourceRead.exactly(UInt64(count), label: attribution.addition.path, read: read) { bytes in
                         crc = updateCRC(crc, bytes)
                         input.append(bytes)
                     }
                     remaining -= UInt64(count)
-                    if remaining == 0, try !read(1).isEmpty { throw WriterError.sourceChanged(attribution.addition.path) }
+                    if remaining == 0 { try SourceRead.expectEnd(label: attribution.addition.path, read: read) }
                     try entryPipeline.submit(EntryInput(job: entry.method == .xz ? .xzPiece(input, attribution) : .zstdFrame(input, attribution),
                         aes: first ? aes : nil), tag: Tag(entry: first ? entry : nil,
                         crc: remaining == 0 ? crc : nil, attribution: attribution, inputBytes: UInt64(count),
