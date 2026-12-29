@@ -537,4 +537,128 @@ final class SourceReadTests: XCTestCase {
         }.value
         XCTAssertEqual(counts, [Self.chunk / 2, Self.chunk / 2])
     }
+
+    // MARK: SourceRead
+
+    private func bytes(_ count: Int) -> Data { Data(repeating: 1, count: count) }
+
+    /// 要求を記録し、返す長さを順に指定する closure。並びが尽きれば空を返す。
+    private final class Script {
+        private var lengths: [Int]
+        private(set) var requests: [Int] = []
+        init(_ lengths: [Int]) { self.lengths = lengths }
+        func read(_ count: Int) -> Data {
+            requests.append(count)
+            return Data(repeating: 1, count: lengths.isEmpty ? 0 : lengths.removeFirst())
+        }
+    }
+
+    func testExactlyRequestsChunksUntilCountIsReached() throws {
+        let chunk = Self.chunk
+        for (count, lengths, requests) in [
+            (0, [], []), (1, [1], [1]), (chunk - 1, [chunk - 1], [chunk - 1]), (chunk, [chunk], [chunk]),
+            (chunk + 1, [chunk, 1], [chunk, 1]), (2 * chunk, [chunk, chunk], [chunk, chunk]),
+            // 短い read の続きは、残りだけを要求する。
+            (chunk + 10, [4, chunk, 6], [chunk, chunk, 6]), (5, [2, 2, 1], [5, 3, 1])
+        ] as [(Int, [Int], [Int])] {
+            let script = Script(lengths)
+            var received: [Int] = []
+            try SourceRead.exactly(UInt64(count), label: "item", read: script.read) { received.append($0.count) }
+            XCTAssertEqual(script.requests, requests, "\(count)")
+            XCTAssertEqual(received, lengths, "\(count)")
+
+            let collected = Script(lengths)
+            var input = Data([9, 9])
+            try SourceRead.collect(count, into: &input, label: "item", read: collected.read)
+            XCTAssertEqual(collected.requests, requests, "\(count)")
+            XCTAssertEqual(input, Data([9, 9]) + bytes(count), "\(count)")
+        }
+    }
+
+    func testShortAndOverReadsThrowBeforeTheChunkIsUsed() {
+        let chunk = Self.chunk
+        for (count, lengths, bound, received) in [
+            (5, [], .requested, []), (5, [4], .requested, [4]), (5, [6], .requested, []), (5, [2, 4], .requested, [2]),
+            (chunk + 9, [chunk + 1], .requested, []), (chunk + 9, [chunk, 10], .requested, [chunk]),
+            (5, [6], .remaining, []), (chunk + 9, [chunk + 10], .remaining, []), (chunk + 9, [chunk + 1, 9], .remaining, [chunk + 1])
+        ] as [(Int, [Int], SourceRead.Bound, [Int])] {
+            let context = "\(count) \(lengths) \(bound)"
+            var used: [Int] = []
+            XCTAssertThrowsError(try SourceRead.exactly(UInt64(count), label: "item", bound: bound, read: Script(lengths).read) {
+                used.append($0.count)
+            }, context) { XCTAssertEqual($0 as? WriterError, .sourceChanged("item"), context) }
+            XCTAssertEqual(used, received, context)
+
+            var input = Data()
+            XCTAssertThrowsError(try SourceRead.collect(count, into: &input, label: "item", bound: bound, read: Script(lengths).read), context) {
+                XCTAssertEqual($0 as? WriterError, .sourceChanged("item"), context)
+            }
+            XCTAssertEqual(input.count, received.reduce(0, +), context)
+        }
+    }
+
+    func testRemainingBoundAcceptsLongerChunksWithinCount() throws {
+        let chunk = Self.chunk, script = Script([chunk + 5, 4])
+        var received: [Int] = []
+        try SourceRead.exactly(UInt64(chunk) + 9, label: "item", bound: .remaining, read: script.read) { received.append($0.count) }
+        XCTAssertEqual(script.requests, [chunk, 4])
+        XCTAssertEqual(received, [chunk + 5, 4])
+    }
+
+    func testExpectEndProbesOneByte() throws {
+        let ended = Script([])
+        try SourceRead.expectEnd(label: "item", read: ended.read)
+        XCTAssertEqual(ended.requests, [1])
+        XCTAssertThrowsError(try SourceRead.expectEnd(label: "item", read: Script([1]).read)) {
+            XCTAssertEqual($0 as? WriterError, .sourceChanged("item"))
+        }
+    }
+
+    func testErrorsFromReadAndEachPassThrough() {
+        XCTAssertThrowsError(try SourceRead.exactly(5, label: "item", read: { _ in throw SourceFailure() }, each: { _ in })) {
+            XCTAssertTrue($0 is SourceFailure)
+        }
+        XCTAssertThrowsError(try SourceRead.expectEnd(label: "item") { _ in throw SourceFailure() }) { XCTAssertTrue($0 is SourceFailure) }
+        let script = Script([2, 3])
+        XCTAssertThrowsError(try SourceRead.exactly(5, label: "item", read: script.read) { _ in throw SourceFailure() }) {
+            XCTAssertTrue($0 is SourceFailure)
+        }
+        XCTAssertEqual(script.requests, [5])
+    }
+
+    /// 取消しは read の前にだけ見る。取り消した read が返した chunk は、長さを調べてから渡す。
+    func testCancellationIsCheckedBeforeEachReadUnlessDisabled() async {
+        func outcome(_ lengths: [Int], checks: Bool, cancelsBefore: Bool = false) async -> (requests: [Int], received: [Int], outcome: String) {
+            await Task {
+                if cancelsBefore { withUnsafeCurrentTask { $0?.cancel() } }
+                let script = Script(lengths)
+                var received: [Int] = []
+                let result = Result<Void, any Error> {
+                    try SourceRead.exactly(5, label: "item", checksCancellation: checks, read: { count in
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        return script.read(count)
+                    }, each: { received.append($0.count) })
+                    try SourceRead.expectEnd(label: "item", read: script.read)
+                }
+                return (script.requests, received, Self.describe(result))
+            }.value
+        }
+        let changed = "sourceChanged(\"item\")"
+        for (lengths, checks, before, expected) in [
+            ([2, 3], true, false, ([5], [2], "cancelled")),
+            ([2, 3], false, false, ([5, 3, 1], [2, 3], "ok")),
+            ([2, 3], true, true, ([], [], "cancelled")),
+            ([2, 3], false, true, ([5, 3, 1], [2, 3], "ok")),
+            // 最後の chunk と終わりの確認には、取消しの確認を挟まない。
+            ([5], true, false, ([5, 1], [5], "ok")),
+            ([5, 1], true, false, ([5, 1], [5], changed)),
+            ([0], true, false, ([5], [], changed)),
+            ([6], true, false, ([5], [], changed))
+        ] as [([Int], Bool, Bool, ([Int], [Int], String))] {
+            let actual = await outcome(lengths, checks: checks, cancelsBefore: before), context = "\(lengths) \(checks) \(before)"
+            XCTAssertEqual(actual.requests, expected.0, context)
+            XCTAssertEqual(actual.received, expected.1, context)
+            XCTAssertEqual(actual.outcome, expected.2, context)
+        }
+    }
 }
