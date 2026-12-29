@@ -178,20 +178,14 @@ final class SevenZipBlockWriter {
              position: () -> UInt64, write: (Data) throws -> Void) throws {
         var record = SevenZipRecords.Entry(name: name, mode: mode, size: size, mtime: try SevenZipRecords.timestamp(date))
         guard size > 0 else {
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.expectEnd(label: name, read: read)
             records.append(record)
             return
         }
         // auto は magic header のみで判定する。PE の探索にも上限を置く。
         var prefix = Data()
         if options.sevenZipFilter == .auto {
-            let count = Int(min(size, 64 << 10))
-            while prefix.count < count {
-                try Task.checkCancellation()
-                let bytes = try read(count - prefix.count)
-                guard !bytes.isEmpty, bytes.count <= count - prefix.count else { throw WriterError.sourceChanged(name) }
-                prefix.append(bytes)
-            }
+            try SourceRead.collect(Int(min(size, 64 << 10)), into: &prefix, label: name, read: read)
         }
         let filter = SevenZipWriteFilter.select(options.sevenZipFilter, prefix: prefix)
         let method: SevenZipCompressionMethod = options.storesSevenZipContent(name: name, mode: mode, size: size)
@@ -221,15 +215,8 @@ final class SevenZipBlockWriter {
             try assembly!.append(bytes)
         }
         try append(prefix)
-        var remaining = size - UInt64(prefix.count)
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let count = Int(min(UInt64(IOChunk.size), remaining))
-            let bytes = try read(count)
-            guard !bytes.isEmpty, bytes.count <= count else { throw WriterError.sourceChanged(name) }
-            try append(bytes); remaining -= UInt64(bytes.count)
-        }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+        try SourceRead.exactly(size - UInt64(prefix.count), label: name, read: read) { try append($0) }
+        try SourceRead.expectEnd(label: name, read: read)
         indices.append(records.count); records.append(record)
         // BZip2 solidは次の入力まで確定folderを保持する。単一folderならflushで全coreを使う。
         if options.sevenZipSolid == .off || (currentMethod != .bzip2 && (assembly!.length >= limit || indices.count >= filesLimit)) {
