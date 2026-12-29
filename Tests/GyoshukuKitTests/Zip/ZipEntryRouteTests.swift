@@ -503,42 +503,37 @@ final class ZipEntryRouteTests: XCTestCase {
 
     func testEveryJobKindIsReachedAndKeepsItsBytes() throws {
         // ZIP の DOS timestamp を固定ハッシュ取得時の JST に揃える。
-        let originalZone = getenv("TZ").map { String(cString: $0) }
-        setenv("TZ", "Asia/Tokyo", 1)
-        NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let originalZone { setenv("TZ", originalZone, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
-        let root = try TestSupport.directory("zip-entry-route-jobs")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let pattern = TestCorpus.random(8192) + Data(repeating: 0x61, count: 8192)
-        for c in Self.cases {
-            let directory = try TestSupport.work(in: root)
-            let items = try c.files.enumerated().map { index, file in
-                var data = Data([UInt8(index)])
-                while data.count < file.1 { data.append(pattern) }
-                let source = directory.appendingPathComponent("source-\(index)")
-                try data.prefix(file.1).write(to: source)
-                XCTAssertEqual(chmod(source.path, 0o644), 0)
-                return ArchiveAddition(path: file.0, source: .contents(of: source))
-            }
-            for encryption in [nil, .aes256, .zipCrypto] as [ZipEncryption?] {
-                let key = "\(c.name) \(encryption.map { "\($0)" } ?? "none")"
-                var options = c.options
-                options.password = encryption == nil ? nil : "secret"
-                options.zipEncryption = encryption ?? .aes256
-                try EntryCompressionConfiguration.$testingInputLimit.withValue(c.inputLimit) {
-                    try LZMAWriterConfiguration.$testingPieceSize.withValue(64 << 10) {
-                        var sequential = options
-                        sequential.compressionThreads = 1
-                        let expected = try write(items, options: sequential, batch: false, in: directory).bytes
-                        let actual = try write(items, options: options, batch: c.batch, in: directory)
-                        XCTAssertEqual(actual.bytes, expected, key)
-                        // ZipCrypto は一括追加も項目別の経路へ戻る。
-                        if encryption != .zipCrypto { XCTAssertEqual(actual.observation, c.expected, key) }
-                        let digest = SHA256.hash(data: actual.bytes).map { String(format: "%02x", $0) }.joined()
-                        XCTAssertEqual(digest, Self.digests[key], "DIGEST \"\(key)\": \"\(digest)\"")
+        try TestSupport.withTimeZone("Asia/Tokyo") {
+            let root = try TestSupport.directory("zip-entry-route-jobs")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let pattern = TestCorpus.random(8192) + Data(repeating: 0x61, count: 8192)
+            for c in Self.cases {
+                let directory = try TestSupport.work(in: root)
+                let items = try c.files.enumerated().map { index, file in
+                    var data = Data([UInt8(index)])
+                    while data.count < file.1 { data.append(pattern) }
+                    let source = directory.appendingPathComponent("source-\(index)")
+                    try data.prefix(file.1).write(to: source)
+                    XCTAssertEqual(chmod(source.path, 0o644), 0)
+                    return ArchiveAddition(path: file.0, source: .contents(of: source))
+                }
+                for encryption in [nil, .aes256, .zipCrypto] as [ZipEncryption?] {
+                    let key = "\(c.name) \(encryption.map { "\($0)" } ?? "none")"
+                    var options = c.options
+                    options.password = encryption == nil ? nil : "secret"
+                    options.zipEncryption = encryption ?? .aes256
+                    try EntryCompressionConfiguration.$testingInputLimit.withValue(c.inputLimit) {
+                        try LZMAWriterConfiguration.$testingPieceSize.withValue(64 << 10) {
+                            var sequential = options
+                            sequential.compressionThreads = 1
+                            let expected = try write(items, options: sequential, batch: false, in: directory).bytes
+                            let actual = try write(items, options: options, batch: c.batch, in: directory)
+                            XCTAssertEqual(actual.bytes, expected, key)
+                            // ZipCrypto は一括追加も項目別の経路へ戻る。
+                            if encryption != .zipCrypto { XCTAssertEqual(actual.observation, c.expected, key) }
+                            let digest = SHA256.hash(data: actual.bytes).map { String(format: "%02x", $0) }.joined()
+                            XCTAssertEqual(digest, Self.digests[key], "DIGEST \"\(key)\": \"\(digest)\"")
+                        }
                     }
                 }
             }

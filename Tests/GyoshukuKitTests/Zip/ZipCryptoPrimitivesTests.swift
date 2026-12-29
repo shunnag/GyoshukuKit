@@ -8,22 +8,8 @@ import XCTest
 /// ZIP の暗号の部品（鍵導出・AES-CTR・ZipCrypto・暗号ヘッダー）を、製品の実装を使わない参照と、
 /// 最適化前の出力の hash で固定する。
 final class ZipCryptoPrimitivesTests: XCTestCase {
-    private var originalTimeZone: String?
-
-    override func setUp() {
-        super.setUp()
-        // ZIP の DOS timestamp はローカル時刻なので、固定 hash を生成した JST に揃える。
-        originalTimeZone = getenv("TZ").map { String(cString: $0) }
-        XCTAssertEqual(setenv("TZ", "Asia/Tokyo", 1), 0)
-        NSTimeZone.resetSystemTimeZone()
-    }
-
-    override func tearDown() {
-        if let originalTimeZone { XCTAssertEqual(setenv("TZ", originalTimeZone, 1), 0) }
-        else { XCTAssertEqual(unsetenv("TZ"), 0) }
-        NSTimeZone.resetSystemTimeZone()
-        super.tearDown()
-    }
+    // ZIP の DOS timestamp はローカル時刻なので、固定 hash を生成した JST に揃える。
+    override func invokeTest() { TestSupport.withTimeZone("Asia/Tokyo") { super.invokeTest() } }
 
     // MARK: 鍵導出
 

@@ -7,22 +7,9 @@ import XCTest
 
 final class ZipAESWriterTests: XCTestCase {
     private let sizes = [0, 1, 15, 16, 17, 4095, 65537]
-    private var originalTimeZone: String?
 
-    override func setUp() {
-        super.setUp()
-        // ZIP の DOS timestamp はローカル時刻なので、固定 hash を生成した JST に揃える。
-        originalTimeZone = getenv("TZ").map { String(cString: $0) }
-        XCTAssertEqual(setenv("TZ", "Asia/Tokyo", 1), 0)
-        NSTimeZone.resetSystemTimeZone()
-    }
-
-    override func tearDown() {
-        if let originalTimeZone { XCTAssertEqual(setenv("TZ", originalTimeZone, 1), 0) }
-        else { XCTAssertEqual(unsetenv("TZ"), 0) }
-        NSTimeZone.resetSystemTimeZone()
-        super.tearDown()
-    }
+    // ZIP の DOS timestamp はローカル時刻なので、固定 hash を生成した JST に揃える。
+    override func invokeTest() { TestSupport.withTimeZone("Asia/Tokyo") { super.invokeTest() } }
 
     func testMixedEntriesMatchSerialBytesWithOrderedTaskLocalSalts() throws {
         XCTAssertEqual(TimeZone.current.identifier, "Asia/Tokyo")

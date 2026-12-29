@@ -360,37 +360,32 @@ final class SourceReadTests: XCTestCase {
 
     func testEveryLoopKeepsRequestsErrorsAndOutput() async throws {
         // ZIP の DOS timestamp を digest を採った時の JST に揃える。
-        let originalZone = getenv("TZ").map { String(cString: $0) }
-        setenv("TZ", "Asia/Tokyo", 1)
-        NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let originalZone { setenv("TZ", originalZone, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
-        let root = try TestSupport.directory("source-read")
-        defer { try? FileManager.default.removeItem(at: root) }
-        var changed: [String] = []
-        for route in Self.zipRoutes + Self.tarRoutes + Self.lhaRoutes + Self.sevenZipRoutes + Self.sevenZipFolderRoutes {
-            var record: [String] = []
-            for size in route.sizes {
-                let first = min(Self.chunk, route.pieces(size).first ?? 0)
-                for fault in Fault.allCases where fault.applies(to: size, first: first) {
-                    record.append(try await EntryCompressionConfiguration.$testingInputLimit.withValue(route.inputLimit) {
-                        try await EncryptionPrimitives.$testingRandomBytes.withValue({ Data(repeating: 0x17, count: $0) }) {
-                            try await Self.run(route, size: size, fault: fault, in: root)
-                        }
-                    })
+        try await TestSupport.withTimeZone("Asia/Tokyo") {
+            let root = try TestSupport.directory("source-read")
+            defer { try? FileManager.default.removeItem(at: root) }
+            var changed: [String] = []
+            for route in Self.zipRoutes + Self.tarRoutes + Self.lhaRoutes + Self.sevenZipRoutes + Self.sevenZipFolderRoutes {
+                var record: [String] = []
+                for size in route.sizes {
+                    let first = min(Self.chunk, route.pieces(size).first ?? 0)
+                    for fault in Fault.allCases where fault.applies(to: size, first: first) {
+                        record.append(try await EntryCompressionConfiguration.$testingInputLimit.withValue(route.inputLimit) {
+                            try await EncryptionPrimitives.$testingRandomBytes.withValue({ Data(repeating: 0x17, count: $0) }) {
+                                try await Self.run(route, size: size, fault: fault, in: root)
+                            }
+                        })
+                    }
+                }
+                let digest = Self.hash(Data(record.joined(separator: "\n").utf8))
+                TestSupport.report("SOURCE-READ \"\(route.name)\": \"\(digest)\"")
+                if digest != Self.digests[route.name] {
+                    TestSupport.report(record.map { "SOURCE-READ-CASE \(route.name): \($0)" }.joined(separator: "\n"))
+                    changed.append(route.name)
                 }
             }
-            let digest = Self.hash(Data(record.joined(separator: "\n").utf8))
-            TestSupport.report("SOURCE-READ \"\(route.name)\": \"\(digest)\"")
-            if digest != Self.digests[route.name] {
-                TestSupport.report(record.map { "SOURCE-READ-CASE \(route.name): \($0)" }.joined(separator: "\n"))
-                changed.append(route.name)
-            }
+            // main thread の外で続けて起こした失敗は、XCTest が一部を記録しないことがあるので、一度にまとめて報告する。
+            XCTAssertEqual(changed, [], "記録が変わった形式がある")
         }
-        // main thread の外で続けて起こした失敗は、XCTest が一部を記録しないことがあるので、一度にまとめて報告する。
-        XCTAssertEqual(changed, [], "記録が変わった形式がある")
     }
 
     /// 一つの項目を読ませ、要求と結果を写しの loop と比べて、記録の一行を返す。

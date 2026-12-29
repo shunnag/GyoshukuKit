@@ -347,16 +347,12 @@ final class ZipRecordLengthTests: XCTestCase {
 
     /// process の時間帯を順に切り替えて `body` を呼び、終わりに元へ戻す。
     private func withProcessTimeZones(_ names: [String], _ body: (String) throws -> Void) rethrows {
-        let previous = getenv("TZ").map { String(cString: $0) }
-        defer {
-            if let previous { setenv("TZ", previous, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
-        for name in names {
-            setenv("TZ", name, 1)
-            NSTimeZone.resetSystemTimeZone()
-            XCTAssertEqual(TimeZone.current.identifier, name)
-            try body(name)
+        try TestSupport.withTimeZone(names[0]) {
+            for name in names {
+                TestSupport.setTimeZone(name)
+                XCTAssertEqual(TimeZone.current.identifier, name)
+                try body(name)
+            }
         }
     }
 

@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import CryptoKit
 import XCTest
@@ -27,13 +26,10 @@ final class SpeedPriorityDefaultOutputTests: XCTestCase {
     static let medium = Data(repeating: 0x41, count: 10 << 20)
     static let large = Data(repeating: 0x5A, count: (17 << 20) + 17)
 
+    // ZIP の DOS timestamp はローカル時刻なので、出力を固定したときの JST に揃える。
+    override func invokeTest() { TestSupport.withTimeZone("Asia/Tokyo") { super.invokeTest() } }
+
     func testDefaultMatchesBaseCommit() throws {
-        let previous = ProcessInfo.processInfo.environment["TZ"]
-        setenv("TZ", "Asia/Tokyo", 1); NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let previous { setenv("TZ", previous, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
         let directory = try TestSupport.directory("speed-priority-default")
         let frozen = TestPaths.fixtures.appendingPathComponent("speed-priority")
         let recording = OptInGate.value("GYOSHUKU_SPEED_RECORD_BASELINE").map { URL(fileURLWithPath: $0) }
@@ -69,12 +65,6 @@ final class SpeedPriorityDefaultOutputTests: XCTestCase {
 
     // 2026-10-29: .avif の既定出力を意図的に変更。従来のgoldenは上で保持し、opt-outも別に固定する。
     func testCompressedContentDefaultAndOptOutGoldenBytes() throws {
-        let previous = ProcessInfo.processInfo.environment["TZ"]
-        setenv("TZ", "Asia/Tokyo", 1); NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let previous { setenv("TZ", previous, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
         let root = try TestSupport.directory("r2-default-goldens")
         let goldens = [
             "false-zip": "0c6856217abd9eeb2bc666a83266a048889a5a6179952b5ebc8a837c71124abc",
