@@ -152,16 +152,14 @@ final class SevenZipFolderEncoder {
             let count = Int(min(UInt64(pipeline.chunkSize), remaining))
             var data = Data()
             data.reserveCapacity(count)
-            while data.count < count {
-                let requested = min(IOChunk.size, count - data.count)
-                let chunk = try filtered.map { try $0.read(requested, source: read) } ?? read(requested)
-                guard !chunk.isEmpty, chunk.count <= count - data.count else { throw WriterError.sourceChanged("7z folder") }
-                data.append(chunk)
+            // 取消しは片ごとに上で見る。片に収まる限り、要求より長い chunk も受け取る。
+            try SourceRead.collect(count, into: &data, label: "7z folder", bound: .remaining, checksCancellation: false) { requested in
+                try filtered.map { try $0.read(requested, source: read) } ?? read(requested)
             }
             remaining -= UInt64(data.count)
             try pipeline.submit(data, tag: (), isLast: remaining == 0, emit: emit)
         }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged("7z folder") }
+        try SourceRead.expectEnd(label: "7z folder", read: read)
         try pipeline.finish(emit: emit)
         try encoder.finish(write: write)
         return encoder
