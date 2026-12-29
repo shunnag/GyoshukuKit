@@ -84,14 +84,8 @@ final class LHAWriter {
             try entryPipeline.waitForCapacity(emit: emitMember)
             var input = Data()
             input.reserveCapacity(Int(size))
-            while input.count < Int(size) {
-                try Task.checkCancellation()
-                let count = min(IOChunk.size, Int(size) - input.count)
-                let bytes = try read(count)
-                guard !bytes.isEmpty, bytes.count <= count else { throw WriterError.sourceChanged(name) }
-                input.append(bytes)
-            }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.collect(Int(size), into: &input, label: name, read: read)
+            try SourceRead.expectEnd(label: name, read: read)
             // 次の member が分かるまで一つだけ保留し、単独なら全ての並列数を片に使う。
             if size > Self.compressionChunkSize, entryPipeline.pendingCount == 0 {
                 waitingMember = (entry, input)
@@ -109,18 +103,12 @@ final class LHAWriter {
         // member 単位で保持し、圧縮で増える場合は原本を -lh0- として保存する。
         // ヘッダーには確定サイズと CRC が必要なので、失敗し得る読み取りも先に済ませる。
         var input = Data()
-        var remaining = size
         var crc: UInt16 = 0
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let requested = Int(min(UInt64(IOChunk.size), remaining))
-            let chunk = try read(requested)
-            guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+        try SourceRead.exactly(size, label: name, read: read) { chunk in
             input.append(chunk)
             crc = LHACRC16.update(crc, chunk)
-            remaining -= UInt64(chunk.count)
         }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+        try SourceRead.expectEnd(label: name, read: read)
         if let pipeline {
             let directory = mode.isDirectoryMode
             try pipeline.submit(directory ? nil : input,
@@ -193,18 +181,12 @@ final class LHAWriter {
         let method = entry.mode.isDirectoryMode ? Method.lhd : Method.lh0
         let placeholder = try entry.header(method: method, packedSize: entry.size, crc: 0)
         try write(placeholder)
-        var remaining = size
         var crc: UInt16 = 0
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let requested = Int(min(UInt64(IOChunk.size), remaining))
-            let chunk = try read(requested)
-            guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+        try SourceRead.exactly(size, label: name, read: read) { chunk in
             try write(chunk)
             crc = LHACRC16.update(crc, chunk)
-            remaining -= UInt64(chunk.count)
         }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+        try SourceRead.expectEnd(label: name, read: read)
         let end = try output.offset()
         try output.seek(toOffset: offset)
         try write(entry.header(method: method, packedSize: entry.size, crc: crc))
@@ -260,20 +242,16 @@ final class LHAWriter {
         mutating func nextPiece(read: (Int) throws -> Data) throws -> LHAPieceEncoder.Piece? {
             guard remaining > 0 else {
                 if !reachedEnd {
-                    guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+                    try SourceRead.expectEnd(label: name, read: read)
                     reachedEnd = true
                 }
                 return nil
             }
             let prefix = history.count
             var input = history
-            let target = prefix + Int(min(UInt64(LHAWriter.compressionChunkSize), remaining))
-            input.reserveCapacity(target)
-            while input.count < target {
-                try Task.checkCancellation()
-                let requested = min(IOChunk.size, target - input.count)
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+            let count = min(UInt64(LHAWriter.compressionChunkSize), remaining)
+            input.reserveCapacity(prefix + Int(count))
+            try SourceRead.exactly(count, label: name, read: read) { chunk in
                 try writer.write(chunk)
                 crc = LHACRC16.update(crc, chunk)
                 input.append(chunk)

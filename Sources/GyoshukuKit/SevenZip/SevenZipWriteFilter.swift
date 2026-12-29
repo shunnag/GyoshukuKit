@@ -257,11 +257,9 @@ final class SevenZipFilteredInput {
     init(filter: SevenZipWriteFilter, size: UInt64) { encoder = .init(filter); remaining = size }
 
     func read(_ count: Int, source: (Int) throws -> Data) throws -> Data {
+        // 出力が出た所で止まるので、chunk を一つずつ読む。入力の終わりは folder の encoder が確かめる。
         while cursor == ready.count, remaining > 0 {
-            try Task.checkCancellation()
-            let requested = Int(min(UInt64(IOChunk.size), remaining))
-            let bytes = try source(requested)
-            guard !bytes.isEmpty, bytes.count <= requested else { throw WriterError.sourceChanged("7z filter") }
+            let bytes = try SourceRead.chunk(of: remaining, label: "7z filter", read: source)
             remaining -= UInt64(bytes.count)
             ready = encoder.push(bytes, final: remaining == 0); cursor = 0
         }

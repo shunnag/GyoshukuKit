@@ -169,19 +169,13 @@ final class SevenZipWriter {
             try entryPipeline.waitForCapacity(reserved: streamed, emit: emitEntry)
             var input = Data()
             let scratch = streamed ? try ScratchFile(directory: url.deletingLastPathComponent(), tag: "7z-input", pathExtension: "spool") : nil
-            var remaining = size
             if !streamed { input.reserveCapacity(Int(size)) }
-            while remaining > 0 {
-                try Task.checkCancellation()
-                let requested = Int(min(UInt64(IOChunk.size), remaining))
-                let bytes = try read(requested)
-                guard !bytes.isEmpty, bytes.count <= requested else { throw WriterError.sourceChanged(name) }
+            try SourceRead.exactly(size, label: name, read: read) { bytes in
                 record.crc = updateCRC(record.crc, bytes)
                 if let scratch { try scratch.append(bytes) }
                 else { input.append(bytes) }
-                remaining -= UInt64(bytes.count)
             }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.expectEnd(label: name, read: read)
             record.method = options.sevenZipMethod
             try submitEntry(record, input: scratch.map { .scratch($0) } ?? .data(input), streamed: streamed)
             return
@@ -196,23 +190,17 @@ final class SevenZipWriter {
             var input = Data()
             input.reserveCapacity(inputSize)
             // 短い read でも圧縮境界を変えず、I/O だけを 256 KiB に保つ。
-            while input.count < inputSize {
-                try Task.checkCancellation()
-                let requested = min(IOChunk.size, inputSize - input.count)
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+            try SourceRead.exactly(UInt64(inputSize), label: name, read: read) { chunk in
                 entry.record.crc = updateCRC(entry.record.crc, chunk)
                 remaining -= UInt64(chunk.count)
                 input.append(chunk)
             }
-            if remaining == 0 {
-                guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
-            }
+            if remaining == 0 { try SourceRead.expectEnd(label: name, read: read) }
             try pipeline.submit(input, tag: ChunkTag(entry: entry, isLast: remaining == 0), isLast: remaining == 0,
                                 weight: UInt64(input.count), entrySize: size, emit: emit)
         }
         if size == 0 {
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.expectEnd(label: name, read: read)
             try pipeline.submit(nil, tag: ChunkTag(entry: entry, isLast: true), isLast: true, emit: emit)
         }
         try Task.checkCancellation()
@@ -231,16 +219,11 @@ final class SevenZipWriter {
         storedOptions.sevenZipMethod = .copy
         let entry = try PendingEntry(record: record, aes: try encryptors.make(), options: storedOptions)
         var remaining = record.size
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let count = Int(min(UInt64(IOChunk.size), remaining))
-            let bytes = try read(count)
-            guard !bytes.isEmpty, bytes.count <= count else { throw WriterError.sourceChanged(record.name) }
+        try SourceRead.exactly(record.size, label: record.name, read: read) { bytes in
             entry.record.crc = updateCRC(entry.record.crc, bytes)
             remaining -= UInt64(bytes.count)
-            if remaining == 0 {
-                guard try read(1).isEmpty else { throw WriterError.sourceChanged(record.name) }
-            }
+            // 最後の chunk は、入力の終わりを確かめてから書く。
+            if remaining == 0 { try SourceRead.expectEnd(label: record.name, read: read) }
             try emit(ChunkTag(entry: entry, isLast: remaining == 0), .input(bytes))
         }
     }
