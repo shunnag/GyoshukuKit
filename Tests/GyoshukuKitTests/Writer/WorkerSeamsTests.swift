@@ -331,6 +331,170 @@ final class WorkerSeamsTests: XCTestCase {
         XCTAssertEqual(try results.withLock { try $0[0]?.get() }, Array(repeating: .caller(3, false), count: 3))
         XCTAssertEqual(try results.withLock { try $0[1]?.get() }, Array(repeating: .caller(2, true), count: 2))
     }
+
+    // MARK: worker へ渡す差替え
+
+    private struct Seams: OptionSet, Sendable {
+        let rawValue: Int
+        static let reserve = Self(rawValue: 1), created = Self(rawValue: 2), bzip2 = Self(rawValue: 4)
+        static let read = Self(rawValue: 8), random = Self(rawValue: 16), assistance = Self(rawValue: 32)
+        static let all: Self = [.reserve, .created, .bzip2, .read, .random, .assistance]
+
+        /// 今の thread から見える差替え。
+        static var visible: Self {
+            var seams: Self = []
+            if ScratchFile.testingFreeSpaceReserve != nil { seams.insert(.reserve) }
+            if ScratchFile.testingCreated != nil { seams.insert(.created) }
+            if ParallelBzip2StreamEncoder.testingEncoder != nil { seams.insert(.bzip2) }
+            if SevenZipWriter.testingWorkerRead != nil { seams.insert(.read) }
+            if EncryptionPrimitives.testingRandomBytes != nil { seams.insert(.random) }
+            if LZMAWriterConfiguration.testingAssistance != nil { seams.insert(.assistance) }
+            return seams
+        }
+    }
+
+    /// 差替えが呼ばれた thread と、そこから見えた差替え。
+    private final class Sightings: Sendable {
+        struct Sighting: Equatable { let onCaller: Bool; let seams: Seams }
+        private let caller = WorkerSeamsTests.thread
+        private let values = Mutex<[Sighting]>([])
+        let changed = DispatchSemaphore(value: 0)
+        var all: [Sighting] { values.withLock { $0 } }
+        func record() {
+            values.withLock { $0.append(.init(onCaller: WorkerSeamsTests.thread == caller, seams: .visible)) }
+            changed.signal()
+        }
+    }
+
+    /// 六つの差替えを全て束縛する。渡さなかったものは何もしない。
+    private static func bindingAll<T>(created: @escaping @Sendable () -> Void = {}, read: @escaping @Sendable () -> Void = {},
+                                      random: @escaping @Sendable () -> Void = {}, _ body: () throws -> T) rethrows -> T {
+        try ScratchFile.$testingFreeSpaceReserve.withValue(1) {
+            try ScratchFile.$testingCreated.withValue({ _ in created() }) {
+                try ParallelBzip2StreamEncoder.$testingEncoder.withValue({ bytes, _ in bytes }) {
+                    try SevenZipWriter.$testingWorkerRead.withValue({ _, _ in read() }) {
+                        try EncryptionPrimitives.$testingRandomBytes.withValue({ random(); return Data(repeating: 7, count: $0) }) {
+                            try LZMAWriterConfiguration.$testingAssistance.withValue({ _, _ in }, operation: body)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// GCD の thread で body を走らせ、戻った後もその thread に残る差替えを返す。
+    private static func onWorker(_ body: @escaping @Sendable () throws -> Void) throws -> Seams {
+        let done = DispatchSemaphore(value: 0), result = Mutex<Result<Seams, any Error>?>(nil)
+        DispatchQueue(label: "GyoshukuKit.WorkerSeamsTests").async {
+            let value = Result<Seams, any Error> {
+                XCTAssertEqual(Seams.visible, [], "GCD の thread は投入側の TaskLocal を継承しない")
+                try body()
+                return .visible
+            }
+            result.withLock { $0 = value }
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 30), .success)
+        return try XCTUnwrap(result.withLock { $0 }).get()
+    }
+
+    func testBoundSeamsAreExactlyTheCapturedOnes() throws {
+        let captured = Self.bindingAll { WorkerSeams() }, empty = WorkerSeams()
+        XCTAssertEqual(try Self.onWorker { captured.bind { XCTAssertEqual(Seams.visible, .all) } }, [])
+        // 呼出側が未着手の job を引き受けた時も、取り込んだ値だけを見せる。
+        Self.bindingAll {
+            empty.bind { XCTAssertEqual(Seams.visible, []) }
+            XCTAssertEqual(Seams.visible, .all)
+        }
+        // throw で抜けても残さない。
+        XCTAssertThrowsError(try Self.onWorker { try captured.bind { throw EventFailure() } }) { XCTAssertTrue($0 is EventFailure) }
+        XCTAssertThrowsError(try captured.bind { throw EventFailure() })
+        XCTAssertEqual(Seams.visible, [])
+    }
+
+    func testSpoolWorkerSeesTheSeamsOfItsCreation() throws {
+        let root = try Self.root("spool"), sightings = Sightings()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let spool = try Self.bindingAll(created: sightings.record) { try OrderedEntrySpool(directory: root, tag: "seams") }
+        let left = try Self.onWorker { try spool.append(Data(count: OrderedEntrySpool.memoryLimit + 1)) }
+        XCTAssertEqual(left, [])
+        XCTAssertEqual(sightings.all, [.init(onCaller: false, seams: .all)])
+        spool.close()
+    }
+
+    func testLHAWorkerSeesTheSeamsOfItsJob() throws {
+        let sightings = Sightings(), data = Data(repeating: 65, count: 4096)
+        let entry = try LHARecords.Entry(name: "item", mode: FileMode.regular | 0o644, size: UInt64(data.count), date: TestSupport.date)
+        let job = Self.bindingAll {
+            LHAEntryCompressionJob(entry: entry, data: data, spool: nil, threads: 1, encoder: { sightings.record(); return $0 })
+        }
+        let left = try Self.onWorker {
+            _ = try LHAEntryCompressor.encode(job, configuration: .init(method: .lh5, level: 6), cancellation: .init())
+        }
+        XCTAssertEqual(left, [])
+        XCTAssertEqual(sightings.all, [.init(onCaller: false, seams: .all)])
+    }
+
+    // 項目窓（solid なし）と folder 窓（solid）の worker は、writer を作った時点の差替えを見る。
+    func testSevenZipWorkersSeeTheSeamsOfTheirWriter() throws {
+        let root = try Self.root("seven-zip")
+        defer { try? FileManager.default.removeItem(at: root) }
+        for solid: SevenZipSolidMode in [.off, .on(blockSize: 4096)] {
+            let sightings = Sightings()
+            let options = WriterOptions(sevenZipMethod: .ppmd, sevenZipSolid: solid, ppmdMemoryMiB: 1, compressionThreads: 4)
+            func write(_ writer: ArchiveWriter, waits: Bool) throws {
+                try writer.add(data: Data(repeating: 65, count: 4096), as: "item", modificationDate: TestSupport.date)
+                // 呼出側が未着手の job を引き受けないよう、worker の開始を待つ。
+                if waits { XCTAssertEqual(sightings.changed.wait(timeout: .now() + 10), .success) }
+                try writer.finish()
+            }
+            try write(Self.bindingAll(read: sightings.record) { try Self.writer(root, .sevenZip, options: options) }, waits: true)
+            let seen = sightings.all
+            XCTAssertFalse(seen.isEmpty, "\(solid)")
+            XCTAssertTrue(seen.allSatisfy { $0 == .init(onCaller: false, seams: .all) }, "\(solid): \(seen)")
+            // 束縛の外で作った writer の worker には届かない。
+            try write(Self.writer(root, .sevenZip, options: options), waits: false)
+            XCTAssertEqual(sightings.all, seen, "\(solid)")
+        }
+    }
+
+    func testSevenZipFolderWorkerLeavesNoSeamsOnItsThread() throws {
+        let root = try Self.root("folder-worker"), sightings = Sightings(), data = Data(repeating: 65, count: 4096)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let worker = Self.bindingAll(read: sightings.record) { SevenZipFolderWorker(chunkSize: nil, cancellation: .init()) }
+        let spool = try OrderedEntrySpool(directory: root, tag: "seams")
+        let left = try Self.onWorker {
+            var rest = data
+            _ = try worker.encode(name: "item", size: UInt64(data.count), options: .init(sevenZipMethod: .copy), threads: 1, aes: nil, to: spool) { count in
+                defer { rest = rest.dropFirst(count) }
+                return rest.prefix(count)
+            }
+        }
+        XCTAssertEqual(left, [])
+        XCTAssertFalse(sightings.all.isEmpty)
+        XCTAssertTrue(sightings.all.allSatisfy { $0 == .init(onCaller: false, seams: .all) })
+        XCTAssertEqual(spool.length, UInt64(data.count))
+        spool.close()
+    }
+
+    // updater は最初の追加で writer を作る。待たせた項目の salt を束縛の外の commit が引いても、その時点の差替えを使う。
+    func testUpdaterSaltSeesTheSeamsOfItsFirstAddition() throws {
+        let root = try Self.root("updater"), sightings = Sightings(), url = root.appendingPathComponent("archive.zip")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try ArchiveWriter.create(url: url)
+        try original.add(data: Data([1]), as: "original", modificationDate: TestSupport.date)
+        try original.finish()
+        let updater = try ArchiveUpdater.open(url: url, options: .init(compressionMethod: .zstd, password: "secret", compressionThreads: 4))
+        try Self.bindingAll(random: sightings.record) {
+            try updater.add(data: LZMAEncoderCorpus.text(size: 100 << 10), as: "item", modificationDate: TestSupport.date)
+        }
+        XCTAssertEqual(sightings.all, [])
+        try updater.commit()
+        XCTAssertEqual(sightings.all, [.init(onCaller: true, seams: .all)])
+        XCTAssertEqual(Seams.visible, [])
+        let bytes = try Data(contentsOf: url)
+        XCTAssertNotNil(bytes.range(of: Data(repeating: 7, count: 16)))
+    }
 }
 
 private extension Thread {
