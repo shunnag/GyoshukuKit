@@ -5,7 +5,6 @@ final class SevenZipWriter {
     @TaskLocal static var testingOldDrain = false
     @TaskLocal static var testingWillSubmit: (@Sendable (String, Int, Bool, Int) -> Void)?
     @TaskLocal static var testingWorkerRead: (@Sendable (String, UInt64) throws -> Void)?
-    @TaskLocal static var additionAttribution: AdditionAttribution?
     private let output: FileHandle
     private let url: URL
     private let options: WriterOptions
@@ -26,6 +25,8 @@ final class SevenZipWriter {
     private let blocks: SevenZipBlockWriter?
     private let entryPipeline: OrderedChunkPipeline<EntryJob, EncodedEntry, EntryTag>?
     private let entryConfiguration: EntryCompressionConfiguration
+    /// 一括追加が受け取っている項目。後で起きる圧縮と書込みの失敗を、投入時のこの項目へ帰属させる。
+    var additionAttribution: AdditionAttribution? { didSet { blocks?.additionAttribution = additionAttribution } }
     private var assignedEntryThreads = 0
     private var waitingBzip2: (job: EntryJob, tag: EntryTag)?
     private let entryCancellation = CompressionCancellation()
@@ -287,7 +288,7 @@ final class SevenZipWriter {
         if let earlyEntry, earlyEntry.index == file.index {
             Self.testingWillSubmit?(name, entryPipeline!.pendingCount, true, earlyEntry.encoderThreads)
             try entryPipeline!.submitEarly(earlyEntry.ticket, tag: EntryTag(record: record, threads: earlyEntry.threads,
-                attribution: Self.additionAttribution, verification: file), reserved: true, emit: emitEntry)
+                attribution: additionAttribution, verification: file), reserved: true, emit: emitEntry)
             self.earlyEntry = nil
             return
         }
@@ -311,7 +312,7 @@ final class SevenZipWriter {
         let minimum = streamed ? max(share.finderThreads, entryConfiguration.minimumLongPoleCodecs(pieces: pieces)) : 1
         while share.mustWait(assigned: assignedEntryThreads, minimum: minimum) { try entryPipeline.emitNext(emitEntry) }
         let threads = share.threads(pieces: pieces, assigned: assignedEntryThreads, pending: entryPipeline.pendingCount)
-        let attribution = Self.additionAttribution
+        let attribution = additionAttribution
         let spool = record.size == 0 ? nil : try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "7z-entry",
             diskBacked: streamed, maximumLength: OrderedEntrySpool.sevenZipMaximumLength(size: record.size))
         let job = try spool.map { EntryJob(input: input, size: record.size, name: record.name, threads: threads,

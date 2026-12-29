@@ -193,6 +193,87 @@ final class WorkerSeamsTests: XCTestCase {
         }
     }
 
+    // 通知の中で別の writer が失敗しても、外側の一括追加の項目へ帰属させない。
+    func testNestedWriterFailureIsNotAttributedToTheOuterBatch() throws {
+        let root = try Self.root("nested-attribution")
+        defer { try? FileManager.default.removeItem(at: root) }
+        for format: ArchiveFormat in [.zip, .tar, .sevenZip] {
+            let items = try Self.folders(root, "\(format)", count: 1, size: 1)
+            let outer = try Self.writer(root, format, options: Self.options())
+            var nested = false
+            try outer.add(items) { event in
+                guard case .progress = event, !nested else { return }
+                nested = true
+                let seven = try SevenZipWriter.$testingWorkerRead.withValue({ _, _ in throw WriterError.compression(-94) }) {
+                    try Self.writer(root, .sevenZip, options: .init(sevenZipMethod: .ppmd, ppmdMemoryMiB: 1, compressionThreads: 4))
+                }
+                XCTAssertThrowsError(try {
+                    try seven.add(data: Data(repeating: 1, count: 4096), as: "inner", modificationDate: TestSupport.date)
+                    try seven.finish()
+                }(), "\(format)") { XCTAssertEqual($0 as? WriterError, .compression(-94), "\(format): \($0)") }
+
+                let url = root.appendingPathComponent("\(format)-read-only.tar")
+                try Data().write(to: url)
+                let handle = try FileHandle(forReadingFrom: url)
+                let tar = ArchiveWriter(output: handle, url: url, format: .tar, options: .init(),
+                                        tarWriter: TarWriter(output: handle, url: url, compressor: nil))
+                try tar.add(data: Data([1]), as: "inner", modificationDate: TestSupport.date)
+                XCTAssertThrowsError(try tar.finish(), "\(format)") {
+                    XCTAssertFalse($0 is ArchiveAdditionError, "\(format): \($0)")
+                }
+            }
+            XCTAssertTrue(nested)
+            try outer.finish()
+        }
+    }
+
+    // 一括追加の状態は項目を受け取る間だけ持ち、成功・失敗・通知の throw・取消しのどれで抜けても残さない。
+    func testBatchStateIsClearedOnEveryExit() async throws {
+        let root = try Self.root("cleared")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try Self.folders(root, "folder", count: 1, size: 1) + Self.files(root, "file", count: 2, size: 1024)
+        for sevenZip in [false, true] {
+            for exit in Exit.allCases {
+                // 取消しは task に残るので、組ごとに別の task で行う。
+                try await Task.detached { try Self.checkBatchStateIsCleared(root, items: items, sevenZip: sevenZip, exit: exit) }.value
+            }
+        }
+    }
+
+    private enum Exit: CaseIterable { case success, sourceFailure, eventFailure, cancellation }
+    private struct EventFailure: Error {}
+
+    private static func checkBatchStateIsCleared(_ root: URL, items: [ArchiveAddition], sevenZip: Bool, exit: Exit) throws {
+        let context = "sevenZip=\(sevenZip), \(exit)", url = root.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: url)
+        let handle = try FileHandle(forUpdating: url), options = Self.options(.on())
+        let tar = sevenZip ? nil : TarWriter(output: handle, url: url, compressor: nil)
+        let seven = sevenZip ? try SevenZipWriter(output: handle, url: url, options: options) : nil
+        let writer = ArchiveWriter(output: handle, url: url, format: sevenZip ? .sevenZip : .tar, options: options,
+                                   tarWriter: tar, sevenZipWriter: seven)
+        func attributed() -> Int? { (tar?.additionAttribution ?? seven?.additionAttribution)?.index }
+        let missing = ArchiveAddition(path: "missing", source: .contents(of: root.appendingPathComponent("missing")))
+        var seen: [Int?] = []
+        let result = Result {
+            try writer.add(exit == .sourceFailure ? items + [missing] : items) { event in
+                // 項目別の追加へ戻した folder の通知は、帰属先を持つ間に届く。
+                guard case .progress(index: 0, let progress) = event, progress.completedBytes == 0 else { return }
+                seen.append(attributed())
+                if exit == .eventFailure { throw EventFailure() }
+                if exit == .cancellation { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        XCTAssertEqual(seen, [0], context)
+        XCTAssertNil(attributed(), context)
+        switch (exit, result) {
+        case (.success, .success): try writer.finish()
+        case (.sourceFailure, .failure(let error)): XCTAssertEqual((error as? ArchiveAdditionError)?.index, 3, context)
+        case (.eventFailure, .failure(let error)): XCTAssertTrue(error is EventFailure, "\(context): \(error)")
+        case (.cancellation, .failure(let error)): XCTAssertTrue(error is CancellationError, "\(context): \(error)")
+        default: XCTFail("\(context): \(result)")
+        }
+    }
+
     func testConcurrentWritersKeepTheirOwnBatchCount() throws {
         let root = try Self.root("concurrent")
         defer { try? FileManager.default.removeItem(at: root) }
