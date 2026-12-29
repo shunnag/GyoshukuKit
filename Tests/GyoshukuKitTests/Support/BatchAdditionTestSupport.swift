@@ -14,9 +14,7 @@ enum BatchAdditionTestSupport {
         let seed = LHATestSupport.random(8192) + Data(repeating: 0x61, count: 8192)
         for (index, size) in sizes.enumerated() {
             let url = disk.appendingPathComponent("f\(index)")
-            var data = Data(); data.reserveCapacity(size)
-            while data.count < size { data.append(seed.prefix(min(seed.count, size - data.count))) }
-            try data.write(to: url)
+            try TestCorpus.repeating(pattern: seed, size: size).write(to: url)
             items.append(.init(path: "f\(index)", source: .contents(of: url)))
         }
         for index in 0..<2 {

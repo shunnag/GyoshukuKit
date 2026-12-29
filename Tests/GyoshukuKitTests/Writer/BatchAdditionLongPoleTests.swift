@@ -71,10 +71,8 @@ final class BatchAdditionLongPoleTests: XCTestCase {
         let pattern = LHATestSupport.random(8192) + Data(repeating: 0x61, count: 8192)
         return try (0..<count).map { index in
             let size = index == largeIndex ? (512 << 10) + 7 : multiple && index == 1 ? (256 << 10) : Self.limit / 2
-            var data = Data()
-            while data.count < size { data.append(pattern.prefix(min(pattern.count, size - data.count))) }
             let file = root.appendingPathComponent("source-\(index)")
-            try data.write(to: file)
+            try TestCorpus.repeating(pattern: pattern, size: size).write(to: file)
             XCTAssertEqual(chmod(file.path, 0o644), 0)
             try AdditionProgressTestSupport.timestamp(file)
             return .init(path: "file-\(index)", source: .contents(of: file))

@@ -27,11 +27,7 @@ enum TestCorpus {
     static func pseudoSource(mebibytes: Int) -> Data {
         let phaseStart = EncoderTestTiming.start()
         defer { EncoderTestTiming.end("corpus.source", phaseStart, input: mebibytes << 20) }
-        var state: UInt64 = 0x4D59_5DF4_D0F3_3173
-        func next() -> UInt64 {
-            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return state
-        }
+        var random = LCG(state: 0x4D59_5DF4_D0F3_3173)
         let halfSize = 512 * 1024
         var result = Data()
         result.reserveCapacity(mebibytes * 1024 * 1024)
@@ -39,7 +35,7 @@ enum TestCorpus {
             var block = Data()
             block.reserveCapacity(halfSize)
             while block.count < halfSize {
-                let line = Data("let item_\(String(next(), radix: 16)) = lookup(0x\(String(next(), radix: 16)));\n".utf8)
+                let line = Data("let item_\(String(random.next(), radix: 16)) = lookup(0x\(String(random.next(), radix: 16)));\n".utf8)
                 block.append(line.prefix(halfSize - block.count))
             }
             result.append(block)

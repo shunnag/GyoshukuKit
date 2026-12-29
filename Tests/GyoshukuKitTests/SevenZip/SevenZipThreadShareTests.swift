@@ -132,11 +132,7 @@ final class SevenZipThreadShareTests: XCTestCase {
     func testWriterReservationsStayFrozen() throws {
         let root = try TestSupport.directory("7z-thread-share")
         let pattern = Data((0..<1024).map { UInt8(truncatingIfNeeded: ($0 * 31) ^ ($0 >> 3)) })
-        func payload(_ size: Int) -> Data {
-            var data = Data(capacity: size)
-            while data.count < size { data.append(pattern.prefix(size - data.count)) }
-            return data
-        }
+        func payload(_ size: Int) -> Data { TestCorpus.repeating(pattern: pattern, size: size) }
         var actual: [String] = []
         for scenario in Self.scenarios {
             let medium = payload(scenario.medium), long = payload(scenario.long)

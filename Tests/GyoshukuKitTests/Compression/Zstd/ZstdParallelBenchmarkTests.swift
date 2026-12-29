@@ -11,8 +11,7 @@ final class ZstdParallelBenchmarkTests: XCTestCase {
         #else
         let directory = try TestSupport.directory("zstd-parallel-benchmark")
         let seed = LZMAEncoderCorpus.text(size: 4 << 20) + (try ZstdEncoderBenchmarkTests.binaryCorpus())
-        var input = Data(); input.reserveCapacity(256 << 20)
-        while input.count < 256 << 20 { input.append(seed.prefix((256 << 20) - input.count)) }
+        let input = TestCorpus.repeating(pattern: seed, size: 256 << 20)
         let source = directory.appendingPathComponent("input.bin")
         try input.write(to: source)
         for tar in [false, true] {

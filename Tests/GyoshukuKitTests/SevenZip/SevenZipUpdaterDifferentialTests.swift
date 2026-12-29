@@ -13,8 +13,8 @@ final class SevenZipUpdaterDifferentialTests: XCTestCase {
             if item.kind == .directory && !result.name.hasSuffix("/") { result.name += "/" }
             return result
         }
-        var seed: UInt64 = 0x5A24BEEF
-        func random(_ limit: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int((seed >> 32) % UInt64(limit)) }
+        var generator = TestCorpus.LCG(state: 0x5A24BEEF)
+        func random(_ limit: Int) -> Int { generator.next(below: limit) }
         for iteration in 0..<iterations {
             try autoreleasepool {
                 let work = try TestSupport.work(in: root)

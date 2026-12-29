@@ -304,11 +304,8 @@ final class ZipRecordLengthTests: XCTestCase {
         check(Self.field(0x9901, Data(count: 3), length: 4) + wide, "overrun into the next field")
         check(wide + Self.field(0x9901, length: 30), "match before a malformed tail")
 
-        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
-        func random(_ bound: Int) -> Int {
-            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return Int(state >> 33) % bound
-        }
+        var generator = TestCorpus.LCG(state: 0x9E37_79B9_7F4A_7C15)
+        func random(_ bound: Int) -> Int { Int(generator.next() >> 33) % bound }
         for round in 0..<5_000 {
             var extra = Data()
             for _ in 0..<random(5) {

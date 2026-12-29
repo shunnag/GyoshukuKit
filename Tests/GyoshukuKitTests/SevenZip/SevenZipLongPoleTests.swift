@@ -18,9 +18,7 @@ final class SevenZipLongPoleTests: XCTestCase {
 
     private static func payload(_ size: Int) -> Data {
         let pattern = Data((0..<1024).map { UInt8(truncatingIfNeeded: ($0 * 31) ^ ($0 >> 3)) })
-        var data = Data()
-        while data.count < size { data.append(pattern.prefix(min(pattern.count, size - data.count))) }
-        return data
+        return TestCorpus.repeating(pattern: pattern, size: size)
     }
 
     func testNonSolidBatchBzip2LongPoleRunsSpliceChunksConcurrentlyAfterFullMediumWindow() async throws {

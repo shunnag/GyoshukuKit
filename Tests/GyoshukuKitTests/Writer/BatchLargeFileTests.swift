@@ -192,9 +192,7 @@ final class BatchLargeFileTests: XCTestCase {
         try sizes.enumerated().map { index, size in
             let file = root.appendingPathComponent("input-\(index)")
             let seed = Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 * 13 + index) })
-            var data = Data(); data.reserveCapacity(size)
-            while data.count < size { data.append(seed.prefix(min(seed.count, size - data.count))) }
-            try data.write(to: file)
+            try TestCorpus.repeating(pattern: seed, size: size).write(to: file)
             try S.timestamp(file)
             return .init(path: "file-\(index)", source: .contents(of: file))
         }
