@@ -27,6 +27,8 @@ final class SevenZipWriter {
     private let entryConfiguration: EntryCompressionConfiguration
     /// 一括追加が受け取っている項目。後で起きる圧縮と書込みの失敗を、投入時のこの項目へ帰属させる。
     var additionAttribution: AdditionAttribution? { didSet { blocks?.additionAttribution = additionAttribution } }
+    /// 一括追加の項目数。項目別の追加では 1。
+    var batchCount = 1 { didSet { blocks?.batchCount = batchCount } }
     private var assignedEntryThreads = 0
     private var waitingBzip2: (job: EntryJob, tag: EntryTag)?
     private let entryCancellation = CompressionCancellation()
@@ -198,11 +200,11 @@ final class SevenZipWriter {
             }
             if remaining == 0 { try SourceRead.expectEnd(label: name, read: read) }
             try pipeline.submit(input, tag: ChunkTag(entry: entry, isLast: remaining == 0), isLast: remaining == 0,
-                                weight: UInt64(input.count), entrySize: size, emit: emit)
+                                weight: UInt64(input.count), entrySize: size, batchCount: batchCount, emit: emit)
         }
         if size == 0 {
             try SourceRead.expectEnd(label: name, read: read)
-            try pipeline.submit(nil, tag: ChunkTag(entry: entry, isLast: true), isLast: true, emit: emit)
+            try pipeline.submit(nil, tag: ChunkTag(entry: entry, isLast: true), isLast: true, batchCount: batchCount, emit: emit)
         }
         try Task.checkCancellation()
     }
@@ -382,7 +384,7 @@ final class SevenZipWriter {
         try reserveSignature()
         let entry = try PendingEntry(record: record, aes: data.isEmpty ? nil : try encryptors.make(), options: options)
         try pipeline.submit(data.isEmpty ? nil : data, tag: ChunkTag(entry: entry, isLast: true),
-                            isLast: true, weight: UInt64(data.count), emit: emit)
+                            isLast: true, weight: UInt64(data.count), batchCount: batchCount, emit: emit)
         try Task.checkCancellation()
     }
 

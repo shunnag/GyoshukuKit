@@ -193,6 +193,28 @@ final class WorkerSeamsTests: XCTestCase {
         }
     }
 
+    // 通知の中で作った別の 7z の writer は、外側の一括追加の項目数を見ない。
+    func testNestedSevenZipWriterUsesItsOwnBatchCount() throws {
+        let root = try Self.root("nested-count")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try Self.folders(root, "outer", count: 3, size: 1)
+        let choices = Choices()
+        try choices.observe {
+            let outer = try Self.writer(root, .sevenZip, options: Self.options())
+            var nested: [Choice] = []
+            try outer.add(items) { event in
+                guard case .progress(index: 0, _) = event, nested.isEmpty else { return }
+                _ = choices.take()
+                let inner = try Self.writer(root, .sevenZip, options: Self.options())
+                try inner.add(data: LZMAEncoderCorpus.text(size: 200 << 10), as: "inner", modificationDate: TestSupport.date)
+                try inner.finish()
+                nested = choices.take()
+            }
+            try outer.finish()
+            XCTAssertEqual(nested, [.caller(1, true)])
+        }
+    }
+
     // 通知の中で別の writer が失敗しても、外側の一括追加の項目へ帰属させない。
     func testNestedWriterFailureIsNotAttributedToTheOuterBatch() throws {
         let root = try Self.root("nested-attribution")
@@ -252,19 +274,23 @@ final class WorkerSeamsTests: XCTestCase {
         let writer = ArchiveWriter(output: handle, url: url, format: sevenZip ? .sevenZip : .tar, options: options,
                                    tarWriter: tar, sevenZipWriter: seven)
         func attributed() -> Int? { (tar?.additionAttribution ?? seven?.additionAttribution)?.index }
+        func count() -> Int { seven?.batchCount ?? LZMAWriterConfiguration.batchCount }
         let missing = ArchiveAddition(path: "missing", source: .contents(of: root.appendingPathComponent("missing")))
+        let additions = exit == .sourceFailure ? items + [missing] : items
         var seen: [Int?] = []
         let result = Result {
-            try writer.add(exit == .sourceFailure ? items + [missing] : items) { event in
+            try writer.add(additions) { event in
                 // 項目別の追加へ戻した folder の通知は、帰属先を持つ間に届く。
                 guard case .progress(index: 0, let progress) = event, progress.completedBytes == 0 else { return }
                 seen.append(attributed())
+                XCTAssertEqual(count(), additions.count, context)
                 if exit == .eventFailure { throw EventFailure() }
                 if exit == .cancellation { withUnsafeCurrentTask { $0?.cancel() } }
             }
         }
         XCTAssertEqual(seen, [0], context)
         XCTAssertNil(attributed(), context)
+        XCTAssertEqual(count(), 1, context)
         switch (exit, result) {
         case (.success, .success): try writer.finish()
         case (.sourceFailure, .failure(let error)): XCTAssertEqual((error as? ArchiveAdditionError)?.index, 3, context)

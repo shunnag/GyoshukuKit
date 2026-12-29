@@ -135,7 +135,7 @@ final class SevenZipFolderEncoder {
     }
 
     static func encode(size: UInt64, options: WriterOptions, chunkSize: Int? = nil, inlineSingleThread: Bool = false,
-                       aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
+                       batchCount: Int = LZMAWriterConfiguration.batchCount, aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
                        workerActivity: (@Sendable (Bool) -> Void)? = nil, cancellation: CompressionCancellation? = nil, read: (Int) throws -> Data,
                        write: (Data) throws -> Void) throws -> SevenZipFolderEncoder {
         let encoder = try SevenZipFolderEncoder(size: size, options: options, aes: aes, filter: filter,
@@ -157,7 +157,7 @@ final class SevenZipFolderEncoder {
                 try filtered.map { try $0.read(requested, source: read) } ?? read(requested)
             }
             remaining -= UInt64(data.count)
-            try pipeline.submit(data, tag: (), isLast: remaining == 0, emit: emit)
+            try pipeline.submit(data, tag: (), isLast: remaining == 0, batchCount: batchCount, emit: emit)
         }
         try SourceRead.expectEnd(label: "7z folder", read: read)
         try pipeline.finish(emit: emit)

@@ -829,6 +829,10 @@ extension ArchiveWriter {
         guard !additions.isEmpty else { return }
         guard !additionsClosed else { throw WriterError.invalidState }
         precondition(expected == nil || expected!.count == additions.count)
+        let outer = sevenZipWriter?.batchCount ?? 1
+        sevenZipWriter?.batchCount = additions.count
+        defer { sevenZipWriter?.batchCount = outer }
+        // 7z 以外の圧縮器は項目数を引数で受け取らないので、同じ値を TaskLocal でも渡す。
         try LZMAWriterConfiguration.$batchCount.withValue(additions.count) {
             try addBatch(additions, expected: expected, meter: meter, events: events)
         }

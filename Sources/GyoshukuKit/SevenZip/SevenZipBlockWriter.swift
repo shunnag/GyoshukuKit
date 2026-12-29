@@ -133,6 +133,8 @@ final class SevenZipBlockWriter {
     var pendingInputBytes: UInt64 { min(assembly?.length ?? 0, parallelLimit) + (pipeline?.pendingInputBytes ?? 0) }
     /// SevenZipWriter が写す、受け取っている項目。
     var additionAttribution: AdditionAttribution?
+    /// SevenZipWriter が写す、一括追加の項目数。窓を使わず呼出側で符号化する folder だけに渡す。
+    var batchCount = 1
     // 組立中の folder の最初の項目。folder の失敗はここへ帰属する。
     private var attribution: AdditionAttribution?
 
@@ -309,7 +311,7 @@ final class SevenZipBlockWriter {
         var blockOptions = options
         blockOptions.sevenZipMethod = currentMethod
         let encoder = try SevenZipFolderEncoder.encode(size: size, options: blockOptions, chunkSize: chunkSize,
-            aes: makeEncryptor(), filter: currentFilter,
+            batchCount: batchCount, aes: makeEncryptor(), filter: currentFilter,
             read: { count in
                 let bytes = try read(count)
                 // 巨大folderの待ち入力は一窓分の予約として報告する。
