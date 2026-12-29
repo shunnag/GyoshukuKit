@@ -101,8 +101,7 @@ final class ZipAdditionalCompressionWriterTests: XCTestCase {
             try writer.add(data: payload, as: "payload.bin")
             try writer.finish()
             let bytes = ZipBytes(data: try Data(contentsOf: archive))
-            let start = 30 + Int(bytes.u16(26)) + Int(bytes.u16(28))
-            let compressed = bytes.data.subdata(in: start..<(start + Int(bytes.u32(18))))
+            let compressed = bytes.firstPayload
             XCTAssertEqual(compressed.prefix(4), Data([0x42, 0x5a, 0x68, UInt8(48 + level)]))
             let stream = directory.appendingPathComponent("payload.bz2")
             try compressed.write(to: stream)
@@ -124,8 +123,7 @@ final class ZipAdditionalCompressionWriterTests: XCTestCase {
             let bytes = ZipBytes(data: try Data(contentsOf: archive))
             if let previous { XCTAssertEqual(bytes.data, previous) }
             previous = bytes.data
-            let start = 30 + Int(bytes.u16(26)) + Int(bytes.u16(28))
-            let compressed = bytes.data.subdata(in: start..<(start + Int(bytes.u32(18))))
+            let compressed = bytes.firstPayload
             XCTAssertEqual(compressed.prefix(6), Data([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0]))
             XCTAssertEqual(compressed.suffix(2), Data([0x59, 0x5a]))
             let indexSize = (Int(ZipBytes(data: compressed).u32(compressed.count - 8)) + 1) * 4

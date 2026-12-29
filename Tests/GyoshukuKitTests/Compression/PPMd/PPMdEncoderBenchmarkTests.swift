@@ -61,11 +61,8 @@ final class PPMdEncoderBenchmarkTests: XCTestCase {
                     let referenceSize = try XCTUnwrap(sizes.last)
                     let referenceMemory: Int
                     if variantI {
-                        let bytes = try Data(contentsOf: reference)
-                        let nameCount = Int(bytes[26]) | Int(bytes[27]) << 8
-                        let extraCount = Int(bytes[28]) | Int(bytes[29]) << 8
-                        let offset = 30 + nameCount + extraCount
-                        let word = UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
+                        let bytes = ZipBytes(data: try Data(contentsOf: reference))
+                        let word = bytes.u16(bytes.payloadRange(at: 0).lowerBound)
                         XCTAssertEqual(Int(word & 15) + 1, order)
                         XCTAssertEqual(word >> 12, i.restoration.rawValue)
                         referenceMemory = (Int((word >> 4) & 255) + 1) << 20

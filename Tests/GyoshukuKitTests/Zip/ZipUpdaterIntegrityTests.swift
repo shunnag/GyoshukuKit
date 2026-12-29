@@ -102,7 +102,7 @@ final class ZipUpdaterIntegrityTests: XCTestCase {
         let url = try fixture("planted-central")
         var bytes = try Data(contentsOf: url)
         let original = ZipBytes(data: bytes)
-        let planted = 30 + Int(original.u16(26)) + Int(original.u16(28)) + 8
+        let planted = original.payloadRange(at: 0).lowerBound + 8
         let firstSize = 46 + Int(original.u16(original.central + 28)) + Int(original.u16(original.central + 30))
         bytes.replaceSubrange(planted..<(planted + firstSize),
                               with: bytes.subdata(in: original.central..<(original.central + firstSize)))

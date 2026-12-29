@@ -59,9 +59,7 @@ enum LZMAWriterTestSupport {
         return listing
     }
     static func zipPayload(_ url: URL) throws -> Data {
-        let bytes = ZipBytes(data: try Data(contentsOf: url))
-        let start = 30 + Int(bytes.u16(26)) + Int(bytes.u16(28))
-        return bytes.data.subdata(in: start..<(start + Int(bytes.u32(18))))
+        ZipBytes(data: try Data(contentsOf: url)).firstPayload
     }
     static func assertXZProperty(_ bytes: Data, property: UInt8) throws {
         // 公開 block header の VLI 2個を読み、filter ID・properties size・辞書 property を直接検査する。

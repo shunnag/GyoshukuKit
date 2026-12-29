@@ -118,9 +118,7 @@ final class SpeedPriorityTests: XCTestCase {
     }
 
     private func verifyZipPayload(_ url: URL, method: CompressionMethod, size: Int, directory: URL) throws {
-        let zip = ZipBytes(data: try Data(contentsOf: url))
-        let start = 30 + Int(zip.u16(26)) + Int(zip.u16(28))
-        let payload = zip.data.subdata(in: start..<(start + Int(zip.u32(18))))
+        let payload = ZipBytes(data: try Data(contentsOf: url)).firstPayload
         let stream = directory.appendingPathComponent(url.lastPathComponent + (method == .zstd ? ".zst" : ".xz"))
         try payload.write(to: stream)
         try ReferenceTool.run(method == .zstd ? ReferenceTool.zstd : ReferenceTool.xz, ["-t", stream.path], in: directory, log: stream.lastPathComponent + "-test")
@@ -220,8 +218,7 @@ final class SpeedPriorityTests: XCTestCase {
                             try TestSupport.assertKaitoKitRoundTrip(url, expected: [.init(name: "large", data: input)], password: options.password)
                             try ReferenceTool.run(ReferenceTool.sevenZip, ["t", url.path] + (options.password.map { ["-p\($0)"] } ?? []), in: directory, log: url.lastPathComponent + "-test")
                             if encryption == nil, method == .zstd {
-                                let zip = ZipBytes(data: bytes), start = 30 + Int(ZipBytes(data: bytes).u16(26)) + Int(ZipBytes(data: bytes).u16(28))
-                                let frames = try ZstdWriterTestSupport.frames(bytes.subdata(in: start..<(start + Int(zip.u32(18)))))
+                                let frames = try ZstdWriterTestSupport.frames(ZipBytes(data: bytes).firstPayload)
                                 XCTAssertEqual(frames.map(\.contentSize), frameSizes(input.count))
                             }
                         }

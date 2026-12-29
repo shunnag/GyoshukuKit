@@ -278,7 +278,7 @@ final class ReviewFixZstdBudgetTests: XCTestCase {
                     if let expected { XCTAssertEqual(bytes, expected) } else { expected = bytes }
                     let zip = ZipBytes(data: bytes)
                     let cd = ZipBytes(data: try XCTUnwrap(ZipAdditionalCompressionSupport.centralRecords(output).first))
-                    let start = 30 + Int(zip.u16(26)) + Int(zip.u16(28))
+                    let start = zip.payloadRange(at: 0).lowerBound
                     let frame = bytes.subdata(in: start..<(start + Int(cd.u32(20))))
                     XCTAssertEqual(try ZstdWriterTestSupport.frames(frame).map(\.contentSize), [UInt64(payload.count)])
                     try TestSupport.assertKaitoKitRoundTrip(output, expected: [.init(name: "large", data: payload)])

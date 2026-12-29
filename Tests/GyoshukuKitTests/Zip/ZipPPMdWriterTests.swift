@@ -33,7 +33,7 @@ final class ZipPPMdWriterTests: XCTestCase {
                         let aes = ZipBytes(data: try XCTUnwrap(extra[0x9901]))
                         XCTAssertEqual(aes.u16(5), empty ? 0 : 98)
                     } else if encryption == nil && !empty {
-                        let payload = local + 30 + Int(bytes.u16(local + 26)) + Int(bytes.u16(local + 28))
+                        let payload = bytes.payloadRange(at: local).lowerBound
                         XCTAssertEqual(bytes.u16(payload), UInt16(preset.zipOrder - 1 | (preset.memoryMiB - 1) << 4))
                     }
                 }

@@ -123,6 +123,14 @@ struct ZipBytes {
         }
         return Int(u32(end + 16))
     }
+    /// `offset` にある local header の後の本文の範囲。大きさは local header の値なので、
+    /// descriptor や ZIP64 を使う項目では `lowerBound` だけを使い、大きさは central directory から取る。
+    func payloadRange(at offset: Int) -> Range<Int> {
+        let start = offset + 30 + Int(u16(offset + 26)) + Int(u16(offset + 28))
+        return start..<(start + Int(u32(offset + 18)))
+    }
+    /// 先頭の項目の本文。
+    var firstPayload: Data { data.subdata(in: payloadRange(at: 0)) }
     func extras(_ offset: Int, local: Bool) -> [UInt16: Data] {
         let fixed = local ? 30 : 46
         let nameLength = Int(u16(offset + (local ? 26 : 28)))
