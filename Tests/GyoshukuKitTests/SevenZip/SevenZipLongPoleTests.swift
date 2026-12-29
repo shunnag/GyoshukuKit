@@ -70,8 +70,8 @@ final class SevenZipLongPoleTests: XCTestCase {
             }
         }
         defer { for _ in 0..<64 { release.signal() } }
-        try await LZMA2ChunkPipelineTests.wait(started)
-        try await LZMA2ChunkPipelineTests.wait(started)
+        try await TestSupport.wait(started)
+        try await TestSupport.wait(started)
         let observed = try XCTUnwrap(reservation.withLock { $0 })
         XCTAssertEqual(normalWindow.withLock { $0 }, 4)
         XCTAssertEqual(observed.0, 1)
@@ -158,7 +158,7 @@ final class SevenZipLongPoleTests: XCTestCase {
                 }
             }
             defer { for _ in 0..<count * 16 { release.signal() } }
-            try await LZMA2ChunkPipelineTests.wait(longStarted)
+            try await TestSupport.wait(longStarted)
             let observed = try XCTUnwrap(seen.withLock { $0 })
             XCTAssertEqual(observed.0, count)
             if single { XCTAssertEqual(observed.1, method == .lzma ? 2 : 1) }
@@ -264,7 +264,7 @@ final class SevenZipLongPoleTests: XCTestCase {
                 }
             }
             defer { for _ in 0..<32 { release.signal() } }
-            try await LZMA2ChunkPipelineTests.wait(started)
+            try await TestSupport.wait(started)
             XCTAssertEqual(pending.withLock { $0 }, method == .lzma ? 2 : 4)
             for _ in 0..<32 { release.signal() }
             try await task.value
@@ -402,7 +402,7 @@ final class SevenZipLongPoleTests: XCTestCase {
                     }
                 }
             }
-            try await LZMA2ChunkPipelineTests.wait(started)
+            try await TestSupport.wait(started)
             let cancelTime = Date()
             task.cancel()
             do { try await task.value; XCTFail("取消しが成功として返った") }

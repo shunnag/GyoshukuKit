@@ -84,7 +84,7 @@ final class OrderedChunkPipelineWindowTests: XCTestCase {
                 return (emitted, maximumPending)
             }
             defer { for _ in 0..<initialCount { release.signal() } }
-            for _ in 0..<initialCount { try await LZMA2ChunkPipelineTests.wait(started) }
+            for _ in 0..<initialCount { try await TestSupport.wait(started) }
             XCTAssertEqual(activity.withLock { $0.heavy }, limit == 0 ? 2 : 4)
             for _ in 0..<initialCount { release.signal() }
             let (emitted, pending) = try await task.value
@@ -118,8 +118,8 @@ final class OrderedChunkPipelineWindowTests: XCTestCase {
                 return emitted
             }
             defer { for _ in 0..<capacity { release.signal() } }
-            for _ in 0..<capacity { try await LZMA2ChunkPipelineTests.wait(started) }
-            try await LZMA2ChunkPipelineTests.wait(atCapacity)
+            for _ in 0..<capacity { try await TestSupport.wait(started) }
+            try await TestSupport.wait(atCapacity)
             try await Task.sleep(for: .milliseconds(75))
             XCTAssertEqual(returned.wait(timeout: .now()), .timedOut)
             XCTAssertEqual(started.wait(timeout: .now()), .timedOut)
@@ -164,11 +164,11 @@ final class OrderedChunkPipelineWindowTests: XCTestCase {
                 pipeline.abandon()
             }
             defer { fail.signal(); for _ in 0..<5 { release.signal() } }
-            for _ in 0..<5 { try await LZMA2ChunkPipelineTests.wait(windowStarted) }
+            for _ in 0..<5 { try await TestSupport.wait(windowStarted) }
             if cancel { task.cancel() } else { fail.signal() }
             try await task.value
             for _ in 0..<5 { release.signal() }
-            for _ in 0..<5 { try await LZMA2ChunkPipelineTests.wait(completed) }
+            for _ in 0..<5 { try await TestSupport.wait(completed) }
         }
     }
 }

@@ -240,7 +240,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
                         }
                     }
                 }
-                try await LZMA2ChunkPipelineTests.wait(started)
+                try await TestSupport.wait(started)
                 task.cancel()
                 do { try await task.value; XCTFail("取消しが成功として返った: \(context)") }
                 catch { XCTAssertTrue(error is CancellationError, "\(context): \(error)") }

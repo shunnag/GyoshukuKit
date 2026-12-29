@@ -72,7 +72,7 @@ final class ParallelLZMA2WriterTests: XCTestCase {
             try writer.finish()
         }
         defer { for _ in 0..<4 { release.signal() } }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<4 { try await TestSupport.wait(started) }
         for _ in 0..<4 { release.signal() }
         try await task.value
         try verify(url, items: (0..<4).map { .init(name: "file-\($0)", data: data) })
@@ -238,7 +238,7 @@ final class ParallelLZMA2WriterTests: XCTestCase {
             try writer.finish()
         }
         defer { release.signal() }
-        try await LZMA2ChunkPipelineTests.wait(started)
+        try await TestSupport.wait(started)
         let start = ContinuousClock.now
         task.cancel()
         do { try await task.value; XCTFail("cancelled writer succeeded") }
@@ -251,7 +251,7 @@ final class ParallelLZMA2WriterTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         XCTAssertEqual(try Data(contentsOf: alias).count, 0)
         release.signal()
-        try await LZMA2ChunkPipelineTests.wait(completed)
+        try await TestSupport.wait(completed)
         XCTAssertEqual(try Data(contentsOf: alias).count, 0)
     }
 

@@ -69,6 +69,22 @@ enum TestSupport {
         NSTimeZone.resetSystemTimeZone()
     }
 
+    /// worker が `semaphore` を signal するまで、Swift の実行 thread を塞がずに待つ。5 秒で届かなければ失敗にして throw する。
+    static func wait(_ semaphore: DispatchSemaphore, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !hasSignal(semaphore) {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("worker did not reach the expected stage", file: file, line: line)
+                throw CocoaError(.executableRuntimeMismatch)
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    private static func hasSignal(_ semaphore: DispatchSemaphore) -> Bool {
+        semaphore.wait(timeout: .now()) == .success
+    }
+
     /// `allowed` 以外の終了値を失敗にし、出力を UTF-8 として返す。
     @discardableResult
     static func run(_ tool: String, _ arguments: [String], in directory: URL, log: String,

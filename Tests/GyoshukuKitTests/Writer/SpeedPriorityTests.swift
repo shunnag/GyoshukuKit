@@ -279,7 +279,7 @@ final class SpeedPriorityTests: XCTestCase {
             }
         }
         defer { for _ in 0..<5 { release.signal() } }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<4 { try await TestSupport.wait(started) }
         for _ in 0..<5 { release.signal() }
         try await task.value
     }

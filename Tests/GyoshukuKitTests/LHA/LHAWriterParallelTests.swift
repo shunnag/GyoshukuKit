@@ -124,8 +124,8 @@ final class LHAWriterParallelTests: XCTestCase {
             try writer.finish()
         }
         defer { release.signal(); release.signal(); task.cancel() }
-        for _ in 0..<2 { try await LZMA2ChunkPipelineTests.wait(started) }
-        try await LZMA2ChunkPipelineTests.wait(submitting)
+        for _ in 0..<2 { try await TestSupport.wait(started) }
+        try await TestSupport.wait(submitting)
         try await Task.sleep(for: .milliseconds(75))
         XCTAssertEqual(read.wait(timeout: .now()), .timedOut)
         task.cancel()
@@ -163,7 +163,7 @@ final class LHAWriterParallelTests: XCTestCase {
         }
         XCTAssertEqual(consumed, input.count)
         XCTAssertTrue(sawEOF)
-        try await LZMA2ChunkPipelineTests.wait(started)
+        try await TestSupport.wait(started)
         try FileManager.default.removeItem(at: source)
         release.signal()
         try writer.finish()

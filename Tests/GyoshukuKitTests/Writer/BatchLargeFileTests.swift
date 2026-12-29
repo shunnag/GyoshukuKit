@@ -44,8 +44,8 @@ final class BatchLargeFileTests: XCTestCase {
                 }
             }
             defer { for _ in 0..<32 { release.signal() } }
-            try await LZMA2ChunkPipelineTests.wait(started)
-            try await LZMA2ChunkPipelineTests.wait(started)
+            try await TestSupport.wait(started)
+            try await TestSupport.wait(started)
             XCTAssertEqual(pending.withLock { $0 }, 2)
             XCTAssertGreaterThanOrEqual(activity.withLock { $0.peak }, 2)
             for _ in 0..<32 { release.signal() }
