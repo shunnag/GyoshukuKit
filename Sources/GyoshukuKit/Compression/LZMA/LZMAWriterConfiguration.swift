@@ -5,6 +5,8 @@ struct LZMAWriterConfiguration: Sendable {
     // XZの実際の片境界を縮め、巨大項目の構造試験を小入力で行う。
     @TaskLocal static var testingPieceSize: Int?
     @TaskLocal static var batchCount = 1
+    /// 片ごとの判断を、見えた項目数と一緒に知らせる。判断した thread で同期的に呼ぶ。
+    @TaskLocal static var testingAssistance: (@Sendable (_ batchCount: Int, _ assists: Bool) -> Void)?
     let properties: LZMAEncoderProperties?
     let pieceSize: Int
     let threads: Int
@@ -58,6 +60,12 @@ struct LZMAWriterConfiguration: Sendable {
     }
 
     static func worthAssisting(_ input: Data?, threads: Int) -> Bool {
+        let assists = hasWorkForAssistant(input, threads: threads)
+        testingAssistance?(batchCount, assists)
+        return assists
+    }
+
+    private static func hasWorkForAssistant(_ input: Data?, threads: Int) -> Bool {
         guard let input, input.count >= 128 << 10, batchCount <= threads / 2 else { return false }
         return input.withUnsafeBytes { bytes in
             let pattern = UInt64(bytes[bytes.count / 2]) &* 0x0101_0101_0101_0101
