@@ -7,10 +7,7 @@ import XCTest
 final class PPMdEncoderBenchmarkTests: XCTestCase {
     func testSingleThreadBenchmark() throws {
         try OptInGate.flag("GYOSHUKU_PPMD_BENCHMARK")
-        #if DEBUG
-        XCTFail("Run PPMdEncoderBenchmarkTests with -c release")
-        return
-        #else
+        guard CodecBenchmark.requireRelease() else { return }
         let directory = try TestSupport.directory("ppmd-encoder-benchmark")
         let text = TestCorpus.englishLike(size: 8 << 20)
         let binary = try binaryCorpus()
@@ -29,13 +26,13 @@ final class PPMdEncoderBenchmarkTests: XCTestCase {
                     let order = variantI ? i.order : h.order, memory = (variantI ? i.memorySize : h.memorySize) >> 20
                     let label = "\(name)-\(variant)-\(level)"
                     let memoryTag = h.memorySize.nonzeroBitCount == 1 ? String(h.memorySize.trailingZeroBitCount) : "\(memory)m"
-                    var encoded = Data(), fastest = Double.infinity
-                    for _ in 0..<5 {
-                        let start = ProcessInfo.processInfo.systemUptime
-                        encoded = variantI ? try PPMd8StreamEncoder.encode(input, properties: i)
-                                           : try PPMd7StreamEncoder.encode(input, properties: h)
-                        fastest = min(fastest, ProcessInfo.processInfo.systemUptime - start)
-                    }
+                    var encoded = Data()
+                    let fastest = try CodecBenchmark.measure(repeats: 5) { _ in
+                        try CodecBenchmark.timed {
+                            encoded = variantI ? try PPMd8StreamEncoder.encode(input, properties: i)
+                                               : try PPMd7StreamEncoder.encode(input, properties: h)
+                        }.seconds
+                    }.best
                     report(name, variant, level, "swift", encoded.count, fastest, input.count)
                     let archive = variantI ? PPMdTestArchives.zip(encoded, input: input)
                                            : PPMdTestArchives.sevenZip(encoded, input: input, properties: h)
@@ -48,11 +45,10 @@ final class PPMdEncoderBenchmarkTests: XCTestCase {
                     let reference = directory.appendingPathComponent(label + "-reference." + ext)
                     let arguments = ["a"] + method + ["-mmt=1", reference.path, plain.path]
                     TestSupport.report("PPMD-BENCH-PARAMETERS\t\(variant)\t\(level)\t" + arguments.joined(separator: " "))
-                    var referenceFastest = Double.infinity
-                    for run in 0..<5 {
+                    let referenceFastest = try CodecBenchmark.measure(repeats: 5) { run in
                         if FileManager.default.fileExists(atPath: reference.path) { try FileManager.default.removeItem(at: reference) }
-                        referenceFastest = min(referenceFastest, try timedReference(arguments, directory: directory, label: label, run: run))
-                    }
+                        return try timedReference(arguments, directory: directory, label: label, run: run)
+                    }.best
                     let list = try ReferenceTool.run(ReferenceTool.sevenZip, ["l", "-slt", reference.path], in: directory, log: label + "-reference-list")
                     let prefix = "Packed Size = "
                     let sizes = list.utf8Text.split(separator: "\n").compactMap { line -> Int? in
@@ -84,13 +80,11 @@ final class PPMdEncoderBenchmarkTests: XCTestCase {
                 }
             }
         }
-        #endif
     }
 
     private func report(_ name: String, _ variant: String, _ level: Int, _ encoder: String,
                         _ bytes: Int, _ seconds: Double, _ count: Int) {
-        TestSupport.report(String(format: "PPMD-BENCH\t%@\t%@\t%d\t%@\t%d\t%.3f\t%.6f", name, variant, level,
-                                  encoder, bytes, Double(count) / 1_000_000 / seconds, seconds))
+        CodecBenchmark.row(tag: "PPMD-BENCH", columns: [name, variant, "\(level)", encoder, "\(bytes)"], bytes: count, seconds: seconds)
     }
 
     private func timedReference(_ arguments: [String], directory: URL, label: String, run: Int) throws -> Double {
@@ -104,10 +98,10 @@ final class PPMdEncoderBenchmarkTests: XCTestCase {
         process.standardOutput = handle; process.standardError = handle
         process.environment = ProcessInfo.processInfo.environment.merging(ReferenceTool.englishUTF8) { $1 }
         process.terminationHandler = { _ in completion.signal() }
-        let start = ProcessInfo.processInfo.systemUptime
-        try process.run()
-        completion.wait()
-        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        let elapsed = try CodecBenchmark.timed {
+            try process.run()
+            completion.wait()
+        }.seconds
         let diagnostic = String(decoding: try Data(contentsOf: log), as: UTF8.self)
         XCTAssertEqual(process.terminationStatus, 0, diagnostic)
         return elapsed
@@ -117,9 +111,7 @@ final class PPMdEncoderBenchmarkTests: XCTestCase {
         let paths = ["/usr/lib/dyld", "/usr/bin/swift", "/bin/bash"]
         for path in paths where FileManager.default.isReadableFile(atPath: path) {
             let bytes = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
-            let magic = Array(bytes.prefix(4))
-            guard magic == [0xCF, 0xFA, 0xED, 0xFE] || magic == [0xCA, 0xFE, 0xBA, 0xBE]
-                    || magic == [0xFE, 0xED, 0xFA, 0xCF] else { continue }
+            guard CodecBenchmark.isMachO(bytes) else { continue }
             let result = Data(bytes.prefix(16 << 20))
             TestSupport.report("PPMD-BENCH-SOURCE\t\(path)\t\(result.count)")
             return result
