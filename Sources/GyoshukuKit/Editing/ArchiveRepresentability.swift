@@ -76,9 +76,11 @@ enum ArchiveRepresentability {
                 // writer と同じ CP932 往復・header 長・サイズの検査を、出力作成前に行う。
                 let size = dataTargets[entry.index].map { entries[$0].uncompressedSize }
                     ?? entry.uncompressedSize
-                do {
-                    _ = try LHARecords.Entry(name: path.name, mode: mode(for: entry), size: size ?? 0, date: date)
-                } catch { throw refuse("LHA の CP932 名・header 長・32 bit サイズで表現できません") }
+                if !path.isShortASCII || size ?? 0 > UInt64(UInt32.max) {
+                    do {
+                        _ = try LHARecords.Entry(name: path.name, mode: mode(for: entry), size: size ?? 0, date: date)
+                    } catch { throw refuse("LHA の CP932 名・header 長・32 bit サイズで表現できません") }
+                }
             }
             do { try carriedPaths.reserve(path, at: position) }
             catch { throw refuse("正規化した出力名が他の entry と衝突しています: \(path.name)") }
@@ -180,6 +182,9 @@ private struct CarriedPaths {
         /// 値だけでは衝突しないと言えず、木で調べる。
         fileprivate let needsReservation: Bool
 
+        /// ASCII だけの短い普通の名前。CP932 で往復し、LHA の header の 16 bit 長にも必ず収まる。
+        fileprivate(set) var isShortASCII = false
+
         /// 出力名。directory は / で終わり、書庫の root は空文字列。
         var name: String { normalized ?? components.joined(separator: "/") + (directory ? "/" : "") }
     }
@@ -248,7 +253,7 @@ private struct CarriedPaths {
     private mutating func ordinaryPath(_ components: ArraySlice<String>, directory: Bool) -> Path? {
         guard let last = components.indices.last, components.count <= Self.maximumComponentCount else { return nil }
         let refusesWindowsBytes = !(format.isTar || format == .appleArchive)
-        var hash = Self.emptyHash, length = directory ? 1 : 0, collides = false, depth = 0
+        var hash = Self.emptyHash, length = directory ? 1 : 0, collides = false, depth = 0, isASCII = true
         for index in components.indices {
             var component = components[index]
             let bytes = component.withUTF8 { Self.append($0, to: &hash, refusesWindowsBytes: refusesWindowsBytes) }
@@ -258,6 +263,7 @@ private struct CarriedPaths {
                 ancestors.removeAll(keepingCapacity: true)
                 return nil
             }
+            if bytes != .ascii { isASCII = false }
             length += component.utf8.count
             if index == last { break }
             if depth == ancestors.count || ancestors[depth] != hash {
@@ -273,7 +279,8 @@ private struct CarriedPaths {
         // 明示した directory は、先に現れた子の祖先と同じ path でよい。
         collides = mark(hash, directory ? Mark.entry : Mark.entry | Mark.file,
                         conflicting: directory ? Mark.entry : Mark.entry | Mark.ancestor) || collides
-        return Path(components: components, normalized: nil, directory: directory, needsReservation: collides)
+        return Path(components: components, normalized: nil, directory: directory, needsReservation: collides,
+                    isShortASCII: isASCII && length <= 0x8000)
     }
 
     /// 印を加え、既に付いていた印が conflicting と重なるかを返す。
