@@ -82,7 +82,8 @@ tar.xz は 4 MiB 以下の member を最大 4 MiB の block に詰め、4 MiB �
 mode 間の受入計測）。
 
 
-round 1のwriter全経路比較は`MulticoreBenchmarkTests`のrelease XCTest bundleを使いました。
+round 1のwriter全経路比較は、0.21.0 まであった試験 class `MulticoreBenchmarkTests`のrelease XCTest bundleを使いました。
+集計に使った`multicore-report.py`とともに、現在のtreeにはありません。
 当時の計測手順・参照CLI・全53経路の結果は
 [2026-10-07 writer multicore](../Documentation/verification/2026-10-07-writer-multicore.md)のround 1節に保存しています。
 現在の`multicore.py measure`は下の独立executableを使います。`references`は同じ256 MiB本文での従来のCLI比較です。
@@ -99,7 +100,7 @@ round 1のwriter全経路比較は`MulticoreBenchmarkTests`のrelease XCTest bun
 ```sh
 mkdir -p .build-base/source
 git archive f273d34 | tar -x -C .build-base/source
-ln -s /Users/nagash/Github/KaitoKit .build-base/KaitoKit
+ln -s "$(cd ../KaitoKit && pwd)" .build-base/KaitoKit
 cp Benchmarks/Package.swift .build-base/source/Benchmarks/Package.swift
 mkdir -p .build-base/source/Benchmarks/Sources/GyoshukuMulticore
 cp Benchmarks/Sources/GyoshukuMulticore/main.swift .build-base/source/Benchmarks/Sources/GyoshukuMulticore/main.swift
