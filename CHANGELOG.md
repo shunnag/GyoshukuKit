@@ -5,6 +5,33 @@
 
 ## [Unreleased]
 
+書庫の作成と更新を高速化し、LHA の名前と、一括追加の失敗の帰属を直す。出力の byte は、下の LHA の名前を除いて変わらない。公開 API と、`WriterOptions` の項目・既定値・意味も変わらない。時間と memory は Mac mini M4 での計測で、条件・揺れ・効果の無かった場合は[検証記録](Documentation/verification/2026-12-30-refactoring.md)にある。
+
+### 変更
+
+- ZIP の暗号化を高速化した。小さい AES 項目が多い書庫は約 1/4 の時間（64 byte × 2,000 個で 0.20 → 0.05 秒）、512 MiB の無圧縮 ZipCrypto は 2.80 → 1.24 秒、512 MiB の無圧縮 AES は約 5% 短い。
+- 運べる chunk の無い tar.gz / tar.bz2 / tar.xz の更新は、全体を二度ではなく一度だけ符号化する。1 GiB で 1 件を改名する保存は、tar.gz で 6.07 → 3.22 秒、単一 stream の tar.bz2 で 23.6 → 14.9 秒。**動作変更**: 出力の file を先に作って符号化しながら書くので、作成と、圧縮結果の書込みの失敗（容量不足など）は最初の進捗の通知より前に返るようになった。失敗すれば書きかけの出力は消す。最初の通知が来るのは以前と同じく符号化の後で、commit 全体から見ると 9 割強（bzip2 は 7 割強）が過ぎた所になる。
+- 追加と削除・改名を組み合わせた tar / LHA / 7z の更新で、位置の変わる追加分を一時 file へ退避せず、出力の中で動かす（同じ volume の clone を使える場合）。2 GiB を追加した tar / 7z の保存は 0.47〜0.60 倍の時間になり、追加分と同じ大きさの空き容量が要らなくなった（LHA は未計測）。途中の進捗の刻みは以前と異なる。動かした byte は読み戻して照合し、一致しなければ `outputVerificationFailed(reason: "relocated bytes")` を返す。
+- tar の更新で、多数の改名と追加を組み合わせた保存を高速化した。100,000 member を全て改名して追加する保存は 0.47〜0.76 倍の時間。改名だけなら 3〜6% 短い。100,000 件の改名の予約（`rename`）は約 10 ms（5%）遅くなった。**memory**: 改名などで作り直す header を、計画ごとに合計 8 MiB まで保持する。改名を予約してから追加した updater は、commit の後も解放されるまで持ち続ける。8 MiB は実装の上限で、増分は測っていない。
+- ZIP の更新で、100,000 項目を追加する保存は 0.24 → 0.21 秒、同数の項目を持つ書庫の `open` は約 9% 短い。
+- 小さい file 50,000 個の一括追加のうち、無圧縮の ZIP が約 13%、速さ優先の Zstandard の ZIP が約 4% 短い。既定の Deflate の ZIP は約 1%。
+- 進捗つきの directory の再帰追加で、先に総量を数える走査を軽くした。50,000 file の directory で ZIP / tar とも約 7% 短く、peak RSS は約 29 MiB 少ない。進捗なしでは変わらない。
+- LHA の圧縮を高速化した。小さい member の圧縮（codec だけ、2 KiB）は約 1.2 倍の速さ、256 MiB の text は 0.66 → 0.56 秒。50,000 個の小さい file では CPU 時間だけが減り、時間は変わらない。
+- **動作変更**: LHA の 1 MiB を超え 16 MiB までの member は、後続が無くても、圧縮が終わってから header と本文を書く（並列数が 2 以上の時）。以前、後続の無い member は無圧縮の内容を先に書いていた。2 MiB の member が多い書庫の作成は 4〜6%、単独の 10 MiB は lh5 で約 4% 短く（lh7 は揺れの範囲）、peak footprint と disk への書込みも減る。**縮まない単独の 16 MiB は 3〜6%（1〜4 ms）遅くなり**、後続の無い member の最初の byte が出力に現れるのは、計測した入力で最大約 64 ms 後になる。作業用の spool の失敗も、member を渡した時ではなく後で返る場合がある。
+- Zstandard の圧縮を高速化した。1〜4 KiB の frame は level 3 で 0.82 倍、level 9 で 0.54 倍、level 19 で 0.15 倍の時間。level 13〜19 の大きい入力は 6〜10% 短い。level 1 と 3 の大きい入力は、圧縮できない内容（8〜15% 短い）のほかはほぼ変わらない。
+- **memory**: LHA と Zstandard の encoder は、作業領域を thread ごとに一つ残して次の圧縮で使い回す。thread が終わるまで保持する量の上限は、LHA が 1.125 / 1.5 / 2 MiB（lh5 / lh6 / lh7）、Zstandard が level により約 3.6〜23.4 MB（既定の level 3 で約 4.2 MB）。表の寸法から計算した値で、実測ではない。`memoryLimit` と `maximumPendingInputBytes(for:)` はこの分を数えない。
+- filter を使う非 solid の 7z は、folder の入力を 16 MiB（並列に圧縮しない時は 1 MiB）までメモリに置き、disk の spool を作らない。1〜4 KiB の 5,000 file は、1 thread で 0.24〜0.74 倍、10 thread で 0.30〜0.92 倍の時間。**並列に圧縮する時は memory が増える**。16 MiB × 16 file・10 thread の LZMA2 は peak footprint が 1,256 → 1,416 MiB になり、時間は変わらない。小さい file の LZMA2 は 10 thread で CPU 時間が 14〜17% 増える。`maximumPendingInputBytes(for:)` の値は変わらない。
+- **動作変更**: solid の 7z も、folder の入力を 1 MiB までメモリに置く（LZMA2 の計測で時間は変わらない）。filter を使う非 solid と同じく、メモリに収まる folder では入力用の作業 file の作成と書込みの失敗が起きない。複数の file で 1 MiB を超える solid の folder は、上限を越える file を受け取った時に作業 file を作る。その失敗は、一括追加の `ArchiveAdditionError` では 0.21.0 より後の項目の `index` で返る場合がある。
+- 編集できるかの判定を高速化した。180,000 項目の `ArchiveRewriter.probe`（7z は `SevenZipUpdater.assess` を合わせた時間）は、7z が 0.34 → 0.05 秒、tar が 0.29 → 0.02 秒、日本語名の LHA が 2.33 → 0.49 秒。`ArchiveRewriter` と ZIP 以外の updater の `open` が行う同じ検査は、更新に使う名前も作るので短縮が小さく、7z と tar が 0.29 → 0.06 秒、日本語名の LHA が 2.33 → 0.58 秒（`open` 全体は未計測）。正規化で変わらないと言い切れない文字を含む名前が一つでもあると、`probe` の短縮は 4〜28% に留まる（tar と 7z で計測）。
+- `ArchiveRewriter` は、hard link の参照先と大きさの分からない項目を、名前を残さない一時 file に置く。異常終了した時に展開した内容の file が作業 directory に残らない。
+- **わずかに遅くなった場合**: 読取の共通化の前後で、1 thread の作成のうち二つが長くなった。メモリから追加する 64 byte の項目 270,000 個を solid の 7z（Copy）に入れる作成が約 2%（実際の file 50,000 個では揺れの範囲）、256 MiB の text を LHA で圧縮する作成が 0.4〜0.7%。原因は特定できていない。LHA は、上の高速化を両方に含む版どうしの比較で、0.21.0 との差ではない。1 thread の LHA の peak footprint は 0.1〜0.5 MiB 増える。
+
+### 修正
+
+- LHA で、U+FF9E / U+FF9F（半角の濁点・半濁点）で始まる名前を directory と file 名に分けていなかった。`資料/ﾞ濁点.txt` が `/` を含む一つの file 名として書かれ、Lhasa は `/` を `_` に置き換えて別の名前に展開していた（KaitoKit・7-Zip・LHa for UNIX は正しく読む）。書出し済みの書庫の member は、updater が運ぶ限り以前の byte のままで、改名か再構築で直る。名前を CP932 で表せない時の `invalidPath` が示す要素も、`/` の byte で分けた名前になる。
+- 新規作成の tar の一括追加で、大きさが 256 KiB の倍数の file を書き終えた後の書込み失敗が、次の項目ではなく、書き終えた項目の `index` と `path` で返ることがあった。
+- 一括追加の `events` の中で別の tar / 7z の writer に書いた時、その writer の失敗が外側の一括追加の項目に帰属することがあった。
+
 ## [0.21.0] - 2026-12-15
 
 - 7z・tar の bzip2 圧縮で中規模の入力も並列化し、XZ・lzip などで使う LZMA の一致探索を改善した。LZW、LHA、PPMd、Zstandard の圧縮処理も見直した。

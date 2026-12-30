@@ -156,7 +156,7 @@ try SingleStreamCompressor.compress(file: sourceURL, to: compressedURL, format: 
 
 ## 一括追加と進捗
 
-`ArchiveAddition` の配列を `add(_:events:)` に渡すと一括追加できます。ディスク読取の byte 進捗と追加イベントを受け取り、未出力の圧縮予約は `finishAdditions(progress:)` で待てます。updater / rewriter は commit の進捗も通知します。読取が完了しても圧縮・出力が残る場合があります。
+`ArchiveAddition` の配列を `add(_:events:)` に渡すと一括追加できます。ディスク読取の byte 進捗と追加イベントを受け取り、未出力の圧縮予約は `finishAdditions(progress:)` で待てます。updater / rewriter は commit の進捗も通知します。読取が完了しても圧縮・出力が残る場合があります。運べる区間の無い圧縮 tar の更新では、全体の符号化が終わるまで commit の最初の通知が来ません。
 
 詳しいイベントと進捗の意味は [ArchiveAddition](../Sources/GyoshukuKit/API/ArchiveEditing.swift)、[writer](../Sources/GyoshukuKit/Writer/ArchiveWriter.swift)、[進捗の検証記録](verification/2026-09-27-p6g-progress.md)、[一括追加の検証記録](verification/2026-09-27-p7g-batch.md)を参照してください。
 

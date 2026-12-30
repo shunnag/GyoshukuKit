@@ -694,6 +694,8 @@ PPMd/Zstd/LZMAのSources配下は無変更。public API追加なし。コミッ�
 [全sample JSONL](2026-10-07-writer-multicore.samples.jsonl)、[参照JSONL](2026-10-07-writer-multicore.references.jsonl)、[集計TSV](2026-10-07-writer-multicore.tsv)、[test名・構成・結果](2026-10-07-writer-multicore.tests.jsonl)。
 `Benchmarks/multicore.py measure` / `references`と`Benchmarks/multicore-report.py`で再実行・集計できる。
 
+2026-12-30 追記: round 1 の計測に使った`MulticoreBenchmarkTests`と`Benchmarks/multicore-report.py`は、その後の整理で除いた。どちらも 0.21.0 の tree にある。
+
 ## round 3b: LHAの合計上限撤回とZipCrypto項目窓の復帰
 
 2026-10-08、HEAD `3349862`（round 3）への未commit修正。base `f273d34`、round 1 `f9d5178`。
