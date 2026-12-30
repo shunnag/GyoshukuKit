@@ -23,13 +23,14 @@ enum LHARecords {
             self.mode = mode
             self.size = UInt32(size)
             self.mtime = try LHARecords.timestamp(date)
-            // Unicode の区切りで分けてから符号化する。CP932 の後続 byte 0x5C は名前の一部。
-            let components = name.split(separator: "/")
+            // 符号化の前に、/ の byte で分ける。Character では、次の要素の先頭の U+FF9E・U+FF9F が / と一つになる。
+            // CP932 の後続 byte 0x5C は名前の一部。
+            let components = ArchiveWriter.pathComponents(name)
             let directories = mode.isDirectoryMode ? components[...] : components.dropLast()
-            self.filename = mode.isDirectoryMode ? Data() : try LHARecords.encodeName(String(components.last ?? ""))
+            self.filename = mode.isDirectoryMode ? Data() : try LHARecords.encodeName(components.last ?? "")
             var directory = Data()
             for component in directories {
-                directory.append(try LHARecords.encodeName(String(component)))
+                directory.append(try LHARecords.encodeName(component))
                 directory.append(0xFF)
             }
             self.directory = directory
