@@ -49,14 +49,7 @@ struct SevenZipEditModel: Sendable, Equatable {
         var substreamIndices: Range<Int>
         var isEncrypted: Bool { coders.contains(where: \.isAES) }
         var size: UInt64 { unpackSizes[finalOutput] }
-        var canReencrypt: Bool {
-            guard packedInputs.count == 1 else { return false }
-            let aes = coders.indices.filter { coders[$0].isAES }
-            guard !aes.isEmpty else { return true }
-            guard aes.count == 1, let index = aes.first,
-                  coders[index].inputCount == 1, coders[index].outputCount == 1 else { return false }
-            return coders[..<index].reduce(0) { $0 + $1.inputCount } == packedInputs[0]
-        }
+        var canReencrypt: Bool { SevenZipLayoutCheck.canReencrypt(self) }
     }
     struct Pack: Sendable, Equatable {
         var range: Range<UInt64>
@@ -137,37 +130,133 @@ struct SevenZipEditModel: Sendable, Equatable {
             modificationTime: $0.modificationTime, attributes: $0.attributes, startPosition: $0.startPosition) }
         model.mainPackEnd = snapshot.mainPackEnd
         model.filePropertyOrder = snapshot.filePropertyOrder
-        switch snapshot.unrepresentedReason {
-        case .archiveProperties: model.unrepresentedReason = "header: archiveProperties"
-        case .additionalStreams: model.unrepresentedReason = "header: additionalStreams"
-        case .externalData: model.unrepresentedReason = "header: externalData"
-        case .unknownFileProperty(let id): model.unrepresentedReason = String(format: "header: unknownFileProperty(0x%02X)", id)
-        case nil: break
-        }
+        model.unrepresentedReason = snapshot.unrepresentedHeader
         return model
     }
 
-    func rewriteReason(entries: [ArchiveEntry]) -> String? {
-        if baseOffset != 0 { return "sfx prefix" }
-        if let unrepresentedReason { return unrepresentedReason }
-        if packPosition != 0 { return "pack position gap" }
-        guard validLayout(), files.count == entries.count else { return "layout mismatch" }
-        for (file, entry) in zip(files, entries) {
-            guard file.rawName == entry.rawName.bytes else { return "layout mismatch" }
-            if let stream = file.substreamIndex, substreams[stream].size != entry.uncompressedSize { return "layout mismatch" }
+    func rewriteReason(entries: [ArchiveEntry]) -> String? { SevenZipLayoutCheck.rewriteReason(self, entries: entries) }
+
+    func validLayout() -> Bool { SevenZipLayoutCheck.validLayout(self) }
+
+    var filesByFolder: [[Int]] {
+        var result = Array(repeating: [Int](), count: folders.count)
+        for (index, file) in files.enumerated() {
+            if let stream = file.substreamIndex { result[substreams[stream].folderIndex].append(index) }
+        }
+        return result
+    }
+
+    static func nameBytes(_ name: String) -> [UInt8] {
+        name.utf16.flatMap { [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)] }
+    }
+}
+
+// MARK: - 更新できるかの検査
+
+/// 更新できるかの検査が読む値。更新に使う model と KaitoKit の snapshot が同じ検査を使い、
+/// 判定だけの `SevenZipUpdater.assess` は snapshot を model に写さずに調べる。
+protocol SevenZipLayout {
+    associatedtype Pack: SevenZipLayoutPack
+    associatedtype Folder: SevenZipLayoutFolder
+    associatedtype Substream: SevenZipLayoutSubstream
+    associatedtype File: SevenZipLayoutFile
+    var baseOffset: UInt64 { get }
+    var packPosition: UInt64 { get }
+    var packs: [Pack] { get }
+    var folders: [Folder] { get }
+    var substreams: [Substream] { get }
+    var files: [File] { get }
+    var mainPackEnd: UInt64 { get }
+    /// 値だけでは再構成できない header 要素。無ければ nil。
+    var unrepresentedHeader: String? { get }
+}
+protocol SevenZipLayoutPack { var range: Range<UInt64> { get } }
+protocol SevenZipLayoutCoder {
+    var inputCount: Int { get }
+    var outputCount: Int { get }
+    var isAES: Bool { get }
+}
+protocol SevenZipLayoutFolder {
+    associatedtype Coder: SevenZipLayoutCoder
+    var coders: [Coder] { get }
+    var packedInputs: [Int] { get }
+    var unpackSizes: [UInt64] { get }
+    var finalOutput: Int { get }
+    var packIndices: Range<Int> { get }
+    var substreamIndices: Range<Int> { get }
+}
+protocol SevenZipLayoutSubstream {
+    var folderIndex: Int { get }
+    var offset: UInt64 { get }
+    var size: UInt64 { get }
+}
+protocol SevenZipLayoutFile {
+    var rawName: [UInt8] { get }
+    var substreamIndex: Int? { get }
+}
+
+extension SevenZipEditModel: SevenZipLayout { var unrepresentedHeader: String? { unrepresentedReason } }
+extension SevenZipEditModel.Pack: SevenZipLayoutPack {}
+extension SevenZipEditModel.Coder: SevenZipLayoutCoder {}
+extension SevenZipEditModel.Folder: SevenZipLayoutFolder {}
+extension SevenZipEditModel.Substream: SevenZipLayoutSubstream {}
+extension SevenZipEditModel.File: SevenZipLayoutFile {}
+
+extension SevenZipEditingSnapshot: SevenZipLayout {
+    var unrepresentedHeader: String? {
+        switch unrepresentedReason {
+        case .archiveProperties: "header: archiveProperties"
+        case .additionalStreams: "header: additionalStreams"
+        case .externalData: "header: externalData"
+        case .unknownFileProperty(let id): String(format: "header: unknownFileProperty(0x%02X)", id)
+        case nil: nil
+        }
+    }
+}
+extension SevenZipEditPack: SevenZipLayoutPack {}
+extension SevenZipEditCoder: SevenZipLayoutCoder {}
+extension SevenZipEditFolder: SevenZipLayoutFolder {}
+extension SevenZipEditSubstream: SevenZipLayoutSubstream {}
+extension SevenZipEditFile: SevenZipLayoutFile {}
+
+/// 更新に使う model と、判定だけに使う snapshot の、同じ検査。
+enum SevenZipLayoutCheck {
+    static func canReencrypt<Folder: SevenZipLayoutFolder>(_ folder: Folder) -> Bool {
+        let coders = folder.coders
+        guard folder.packedInputs.count == 1 else { return false }
+        let aes = coders.indices.filter { coders[$0].isAES }
+        guard !aes.isEmpty else { return true }
+        guard aes.count == 1, let index = aes.first,
+              coders[index].inputCount == 1, coders[index].outputCount == 1 else { return false }
+        return coders[..<index].reduce(0) { $0 + $1.inputCount } == folder.packedInputs[0]
+    }
+
+    /// 書き直せない理由。無ければ nil。entries は同じ reader の一覧。
+    static func rewriteReason<Layout: SevenZipLayout>(_ layout: Layout, entries: [ArchiveEntry]) -> String? {
+        if layout.baseOffset != 0 { return "sfx prefix" }
+        if let reason = layout.unrepresentedHeader { return reason }
+        if layout.packPosition != 0 { return "pack position gap" }
+        let files = layout.files, substreams = layout.substreams
+        guard validLayout(layout), files.count == entries.count else { return "layout mismatch" }
+        // 要素を取り出さずに比べる。entry を写すと、比べない欄の参照も数える。
+        for index in files.indices {
+            guard files[index].rawName == entries[index].rawName.bytes else { return "layout mismatch" }
+            if let stream = files[index].substreamIndex, substreams[stream].size != entries[index].uncompressedSize { return "layout mismatch" }
         }
         return nil
     }
 
-    func validLayout() -> Bool {
-        let start = UInt64(32).addingReportingOverflow(packPosition)
+    /// pack・folder・substream・file の番号と範囲が、書いた順に隙間なく並ぶか。
+    static func validLayout<Layout: SevenZipLayout>(_ layout: Layout) -> Bool {
+        let packs = layout.packs, folders = layout.folders, substreams = layout.substreams
+        let start = UInt64(32).addingReportingOverflow(layout.packPosition)
         guard !start.overflow else { return false }
         var position = start.partialValue
         for pack in packs {
             guard pack.range.lowerBound == position else { return false }
             position = pack.range.upperBound
         }
-        guard position == mainPackEnd else { return false }
+        guard position == layout.mainPackEnd else { return false }
         var packIndex = 0, substreamIndex = 0
         for (index, folder) in folders.enumerated() {
             guard folder.packIndices.lowerBound == packIndex, folder.packIndices.upperBound <= packs.count,
@@ -182,29 +271,17 @@ struct SevenZipEditModel: Sendable, Equatable {
                 guard !sum.overflow else { return false }
                 offset = sum.partialValue
             }
-            guard folder.substreamIndices.isEmpty || offset == folder.size else { return false }
+            guard folder.substreamIndices.isEmpty || offset == folder.unpackSizes[folder.finalOutput] else { return false }
             packIndex = folder.packIndices.upperBound; substreamIndex = folder.substreamIndices.upperBound
         }
         guard packIndex == packs.count, substreamIndex == substreams.count else { return false }
         var next = 0
-        for file in files {
+        for file in layout.files {
             if let index = file.substreamIndex {
                 guard index == next, index < substreams.count else { return false }
                 next += 1
             }
         }
         return next == substreams.count
-    }
-
-    var filesByFolder: [[Int]] {
-        var result = Array(repeating: [Int](), count: folders.count)
-        for (index, file) in files.enumerated() {
-            if let stream = file.substreamIndex { result[substreams[stream].folderIndex].append(index) }
-        }
-        return result
-    }
-
-    static func nameBytes(_ name: String) -> [UInt8] {
-        name.utf16.flatMap { [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)] }
     }
 }
