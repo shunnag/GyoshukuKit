@@ -37,6 +37,7 @@ enum ArchiveRepresentability {
         var carriedPaths = CarriedPaths(entries: entries, format: format)
         var hardLinkTargets: [Int: Int] = [:]
         var dataTargets: [Int: Int] = [:]
+        var lhaNames = LHANames()
         for (position, entry) in entries.enumerated() {
             func refuse(_ reason: String) -> RewriterError {
                 .unrepresentable(entry: entry.name, reason: reason)
@@ -76,7 +77,7 @@ enum ArchiveRepresentability {
                 // writer と同じ CP932 往復・header 長・サイズの検査を、出力作成前に行う。
                 let size = dataTargets[entry.index].map { entries[$0].uncompressedSize }
                     ?? entry.uncompressedSize
-                if !path.isShortASCII || size ?? 0 > UInt64(UInt32.max) {
+                if size ?? 0 > UInt64(UInt32.max) || !path.isShortASCII && !lhaNames.accept(path, date: date) {
                     do {
                         _ = try LHARecords.Entry(name: path.name, mode: mode(for: entry), size: size ?? 0, date: date)
                     } catch { throw refuse("LHA の CP932 名・header 長・32 bit サイズで表現できません") }
@@ -182,8 +183,11 @@ private struct CarriedPaths {
         /// 値だけでは衝突しないと言えず、木で調べる。
         fileprivate let needsReservation: Bool
 
-        /// ASCII だけの短い普通の名前。CP932 で往復し、LHA の header の 16 bit 長にも必ず収まる。
-        fileprivate(set) var isShortASCII = false
+        /// 短い普通の名前。要素が全て CP932 で往復すれば、LHA の header の 16 bit 長にも必ず収まる。
+        fileprivate(set) var isShort = false
+        fileprivate(set) var isASCII = false
+        /// ASCII だけの要素は必ず CP932 で往復する。
+        var isShortASCII: Bool { isShort && isASCII }
 
         /// 出力名。directory は / で終わり、書庫の root は空文字列。
         var name: String { normalized ?? components.joined(separator: "/") + (directory ? "/" : "") }
@@ -280,7 +284,7 @@ private struct CarriedPaths {
         collides = mark(hash, directory ? Mark.entry : Mark.entry | Mark.file,
                         conflicting: directory ? Mark.entry : Mark.entry | Mark.ancestor) || collides
         return Path(components: components, normalized: nil, directory: directory, needsReservation: collides,
-                    isShortASCII: isASCII && length <= 0x8000)
+                    isShort: length <= 0x8000, isASCII: isASCII)
     }
 
     /// 印を加え、既に付いていた印が conflicting と重なるかを返す。
@@ -314,5 +318,21 @@ private struct CarriedPaths {
             hash = append(byte, to: hash)
         }
         return !isOrdinary ? .refused : highest < 0x80 ? .ascii : .other
+    }
+}
+
+/// 短い普通の名前を、LHA の header を作らずに要素ごとに調べる。直前の名前と共通する directory は調べ直さない。
+private struct LHANames {
+    private var accepted: ArraySlice<String> = []
+
+    /// 表現できると言い切れなければ false。その名前は header を作って調べ、拒否もそこで決める。
+    mutating func accept(_ path: CarriedPaths.Path, date: Date) -> Bool {
+        guard path.isShort else { return false }
+        let known = zip(accepted, path.components).prefix { $0 == $1 }.count
+        for component in path.components.dropFirst(known) {
+            guard (try? LHARecords.Entry(name: component, mode: FileMode.regular, size: 0, date: date)) != nil else { return false }
+        }
+        accepted = path.components
+        return true
     }
 }
