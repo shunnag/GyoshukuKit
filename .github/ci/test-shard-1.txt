@@ -11,3 +11,8 @@ LZMARawWindowSlackTests
 SevenZipCompressionUpdaterTests
 ReviewFixSourceLifetimeTests
 SevenZipUpdaterHeaderTests
+LZMAEncoderTests
+EncryptionTests
+SevenZipFolderMemoryInputTests
+LHAEntryDirectEncodeTests
+ParallelZIP64BoundaryTests
