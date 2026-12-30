@@ -140,7 +140,7 @@ public final class ArchiveRewriter: ArchiveEditing {
     /// 復号可否（password）、`WriterOptions`、原本の同一性は検査しない。暗号化の有無は
     /// `entries.contains(\.isEncrypted)` で呼出側が判断する。
     public static func probe(entries: [ArchiveEntry], format: ArchiveFormat) throws {
-        _ = try ArchiveRepresentability.validateRepresentability(entries: entries, format: format)
+        try ArchiveRepresentability.checkRepresentability(entries: entries, format: format)
     }
 
     /// `open` と同じ検査。reader は appleDoublePolicy .expose で開くこと。
@@ -149,7 +149,7 @@ public final class ArchiveRewriter: ArchiveEditing {
     /// Apple Archive 出力では本文にある symlink の参照先を最大 PATH_MAX + 1 byte 読んで検査する。
     /// 全本文の復号・CRC、password、WriterOptions、原本の同一性は検査しない。
     public static func probe(reader: ArchiveReader, format: ArchiveFormat) throws {
-        _ = try ArchiveRepresentability.validateRepresentability(entries: reader.entries, format: format, reader: reader)
+        try ArchiveRepresentability.checkRepresentability(entries: reader.entries, format: format, reader: reader)
     }
 
     public func add(_ additions: [ArchiveAddition], events: ((ArchiveAdditionEvent) throws -> Void)?) throws {

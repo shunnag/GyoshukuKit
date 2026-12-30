@@ -19,9 +19,21 @@ enum ArchiveRepresentability {
     static func validateRepresentability(entries: [ArchiveEntry], format: ArchiveFormat,
                                          reader: ArchiveReader? = nil) throws
         -> (names: [String], hardLinkTargets: [Int: Int], dataTargets: [Int: Int]) {
-        try validateRewriteFormat(source: reader?.format)
         var names: [String] = []
         names.reserveCapacity(entries.count)
+        let links = try inspect(entries, format: format, reader: reader) { names.append($0.name) }
+        return (names, links.hardLinkTargets, links.dataTargets)
+    }
+
+    /// validateRepresentability と同じ検査。結果を使わない probe のために、出力名を作らない。
+    static func checkRepresentability(entries: [ArchiveEntry], format: ArchiveFormat, reader: ArchiveReader? = nil) throws {
+        _ = try inspect(entries, format: format, reader: reader) { _ in }
+    }
+
+    /// 一覧の順に検査し、受理した名前を一つずつ渡す。
+    private static func inspect(_ entries: [ArchiveEntry], format: ArchiveFormat, reader: ArchiveReader?,
+                                accepted: (CarriedPaths.Path) -> Void) throws -> (hardLinkTargets: [Int: Int], dataTargets: [Int: Int]) {
+        try validateRewriteFormat(source: reader?.format)
         var carriedPaths = CarriedPaths(entries: entries, format: format)
         var hardLinkTargets: [Int: Int] = [:]
         var dataTargets: [Int: Int] = [:]
@@ -70,9 +82,9 @@ enum ArchiveRepresentability {
             }
             do { try carriedPaths.reserve(path, at: position) }
             catch { throw refuse("正規化した出力名が他の entry と衝突しています: \(path.name)") }
-            names.append(path.name)
+            accepted(path)
         }
-        return (names, hardLinkTargets, dataTargets)
+        return (hardLinkTargets, dataTargets)
     }
 
     private static func validateAppleArchiveSymlink(_ entry: ArchiveEntry, reader: ArchiveReader?) throws {
