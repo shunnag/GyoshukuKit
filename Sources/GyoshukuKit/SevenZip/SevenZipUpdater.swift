@@ -1,5 +1,5 @@
 import Foundation
-public import KaitoKit
+@_spi(SevenZipEditLayout) public import KaitoKit
 
 /// 7z の更新。原本を変更せず、運ぶ folder の圧縮 byte と file の生値を保つ。
 /// thread-safe ではない。失敗後は再利用できず、自分の作業ファイルだけを削除する。
@@ -46,11 +46,12 @@ public final class SevenZipUpdater: ArchiveReencrypting {
     deinit { if state != .committed { cleanup() } }
 
     public static func assess(reader: ArchiveReader) -> SevenZipAssessment? {
-        guard let model = SevenZipEditModel.read(reader) else { return nil }
-        let reason = model.rewriteReason(entries: reader.entries) ?? (testingLayoutMismatch ? "layout mismatch" : nil)
+        // 判定には snapshot で足りる。更新に使う SevenZipEditModel は作らない。
+        guard let layout = reader.sevenZipEditingSnapshot() else { return nil }
+        let reason = SevenZipLayoutCheck.rewriteReason(layout, entries: reader.entries) ?? (testingLayoutMismatch ? "layout mismatch" : nil)
         return SevenZipAssessment(updatable: reason == nil, reason: reason,
-            hasSolidFolders: model.folders.contains { $0.substreamIndices.count > 1 },
-            canReencrypt: reason == nil && model.folders.allSatisfy(\.canReencrypt))
+            hasSolidFolders: layout.folders.contains { $0.substreamIndices.count > 1 },
+            canReencrypt: reason == nil && layout.folders.allSatisfy { SevenZipLayoutCheck.canReencrypt($0) })
     }
 
     public static func open(url: URL, password: String? = nil, output: URL,
