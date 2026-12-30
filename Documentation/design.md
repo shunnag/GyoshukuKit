@@ -45,7 +45,7 @@ Swift 6.3.3 の `-O` は Optional な関数型の `TaskLocal.withValue` を誤�
 Swift 6.4 で build した release binary は macOS 26 で動くため、Xcode 26 / Swift 6.3 での
 コンパイル差の検査は廃止し、古い compiler に合わせた source の回避策は加えない。
 
-CI の `build-and-test` は Xcode 27 で debug 全 suite と release FullSize 16件（BZip2追加後）を実行する。
+CI の `build-and-test` は Xcode 27 で debug 全 suite と、名前に `FullSize` を含む release の大入力試験を実行する。
 その2 shard は push・同一 repo の PR・定時・手動では自前の `[self-hosted, shunnag-arm64]`、fork PR では hosted の `xcode-27` を使う（[CI の運用](testing.md#toolchain-と-ci)）。
 並行する `build-for-macos-26` は全 event で hosted の `xcode-27` を使い、debug / release test を build し、test bundle と
 隣接 resource bundle、`otool` で調べた非 system の依存 dylib / framework、Xcode 27 の xctest を tar で運ぶ。
@@ -66,20 +66,32 @@ file 名は中の主な型の名前に合わせ、`Records` / `Layout` / `EditPl
 | directory | 内容 |
 | --- | --- |
 | `API/` | 公開の形式・設定・error(`ArchiveEditing`、`ArchiveFormat`、`SingleStreamFormat`、`SingleStreamCompressor`、`WriterOptions`、`WriterError`、`UpdaterError`、`UpdaterRouteError`) |
-| `Writer/` | 新規作成の facade `ArchiveWriter`(形式ごとの writer への振り分け)、`SingleStreamWriter`の原子的公開と、ディスク側の先読み・署名 |
-| `Editing/` | 全 updater と rewriter が共有する層(`ArchiveRewriter`、`ArchiveRepresentability`、`EntryEditLedger`、`EditPathReservations`、`ArchiveFileSource`、`CommitProgressMeter`、`EntryStream` の読取) |
+| `Writer/` | 新規作成の facade `ArchiveWriter`(形式ごとの writer への振り分け)、形式の writer に共通の操作 `FormatWriter`、`SingleStreamWriter`の原子的公開と、ディスク側の先読み(`SourcePrefetchLimiter`)・署名(`DiskSignature`) |
+| `Editing/` | 全 updater と rewriter が共有する層(`ArchiveRewriter`、`ArchiveRepresentability`、`UpdaterSession`、`EntryEditLedger`、`EditPathReservations`、`EditingReaderOptions`、`ArchiveFileSource`、`CommitProgressMeter`、`EntryStream` の読取) |
 | `SegmentedOutput/` | 形式中立の出力 engine(`SegmentedArchiveOutput`、`SegmentCommitPlan` / `OutputSegment`、`ScratchFile`、`OwnedOutputFile`、`ArchiveSourceSnapshot`、`ArchiveOwnedFile` / `FileIdentity`)。圧縮 tar の splice(`CompressedTarSpliceOutput`)は別の engine なので語を分ける |
 | `Zip/`、`Zip/Update/` | ZIP の record 表・`ZipWriter`・暗号化と、`ArchiveUpdater` の編集経路(layout の門番、中央 directory、rebuild、再暗号化、copy engine、自己照合) |
 | `Tar/`、`CompressedTar/`、`SevenZip/`、`LHA/` | 形式ごとの Records / Layout / EditPlan / Updater / Writer / SelfCheck |
-| `Compression/` | byte を圧縮 byte にする codec と framing(`DeflateBlock`、`OrderedChunkPipeline`、`GzipFraming`、`XZFraming`、`LH5Encoder`、…)。hot path。命名・comment・定数以外は触らない |
-| `Support/` | 書庫を知らない補助(`checkedAdd`、`Range<UInt64>.byteLength`、`updateCRC`、little-endian の `Data` 拡張、`IOChunk.size`、`FileMode`、`FileRead`、`EncryptionPrimitives`) |
+| `AppleArchive/` | framework の stream に書く `AppleArchiveWriter` |
+| `Compression/` | byte を圧縮 byte にする codec と framing(`DeflateBlock`、`OrderedChunkPipeline`、`OrderedEntrySpool`、`AppleCompressionStreamEncoder`、`GzipFraming`、`XZFraming`、`LH5Encoder`、…)。hot path |
+| `Support/` | 書庫を知らない補助(`checkedAdd`、`Range<UInt64>.byteLength`、`updateCRC`、little-endian の `Data` 拡張、`IOChunk.size`、`FileMode`、`FileRead`、`SourceRead`、`CompressedContent`、`EncryptionPrimitives`、`CallerQoS`、`WorkerSeams`) |
+
+`FormatWriter` は待ち入力の量・`finishAdditions`・`finish`・`abort`・`flushOutput` だけを持つ。項目の追加は受け取る情報が形式ごとに
+違うので含めず、`ArchiveWriter` が型で振り分ける。待ち入力の上界は、公開 API の計算を形式ごとの `*+PendingBound.swift` に置く。
+tar・圧縮 tar・LHA・7z の updater は、状態の遷移・予約の台帳・末尾追加の writer を `UpdaterSession` で共有する。
+ZIP の `ArchiveUpdater` と `ArchiveRewriter` は、それぞれ自分で持つ。
 
 圧縮 tar の経路(`TarEditPlan → TarImageSource(+ScratchFile)→ CompressedTarSplicePlan →
 CompressedTarSpliceOutput.commit → CompressedTarSelfCheck.verify`)は `SegmentedArchiveOutput` を使わず、
 出力 inode の所有だけを `OwnedOutputFile` で共有する。
 
 試験の継ぎ目は `@TaskLocal static var testing*`(試験だけが設定する)と `*Observer`(本番も設定しうる観測点)で
-名前を分ける。`CommitStrategy` と `lastCommitStrategy` は四つの updater で同じ `@_spi(Testing)` の形にする。
+名前を分ける。GCD の worker は TaskLocal を継承しないので、worker の本体が読む差替えは `WorkerSeams` が窓・job・spool を作る時に
+取り込み、`bind` で束縛し直す。対象は同じ file に並べた六つ(scratch の空き容量と作成、bzip2 の encoder、7z の worker の読取、乱数、
+LZMA の補助 finder)だけで、並べていない差替えは worker から見えない。読取の `FileJob` は自分の差替えを自分で取り込む。
+一括追加の状態は継ぎ目ではないので、TaskLocal ではなく writer の instance に置く。失敗を帰属させる項目(`additionAttribution`)は
+`TarWriter` / `SevenZipWriter`、項目数(`batchCount`)は 7z の writer が持ち、`events` の中で別の writer を使っても混ざらない。
+7z 以外の自前 LZMA は項目数を引数で受け取らないので、`LZMAWriterConfiguration.batchCount` だけを TaskLocal で渡す。
+`CommitStrategy` と `lastCommitStrategy` は四つの updater で同じ `@_spi(Testing)` の形にする。
 
 ## 3. API の形
 
@@ -303,7 +315,7 @@ level6の候補順・同長一致の選び方・block境界・bit列は従来と
 探索は 1 起点の絶対位置を `SIMD4<UInt32>` に新しい順で保持し、辞書内の 4 件を調べてから
 最後の候補の slot に進む。0 は終端。探索上限は全 level で 4 の倍数。距離 1 の連続一致は
 4 件登録後、同一の 3 byte が続く区間だけ位置をまとめて進め、末尾 2 byte は再計算する。
-転送単位は 1 MiB + 履歴以内。作業領域は head 1 MiB、辞書 128/512/1024 KiB、
+転送単位は 1 MiB + 履歴以内。作業領域は head 1 MiB、辞書 128/512/1024 KiB（どちらも[thread ごとに残す](#thread-ごとに残す作業領域2026-12-30)）、
 command 最大 128 KiB（別途入力・出力と符号表）。辞書一周後の一致も旧版の hash で検証する。
 `lhaLevel` は他のlevelと同じく出力作成前に1...9を検証する。storedでも不正なlevelは拒否する。
 `.stored` はspool・encoder・parallel pipelineを作らず、I/O chunkで本文とCRCを進めてheaderを確定する。
@@ -311,14 +323,16 @@ command 最大 128 KiB（別途入力・出力と符号表）。辞書一周後�
 
 rewriter もこの経路を使う。1 は従来の同期処理、2 以上では 1 MiB 以下の member を
 `OrderedChunkPipeline` に渡し、CRC と入力の読み切りは呼出側で行う。directory も投入順を保つ。
-1 MiB超〜16 MiBのmemberも別の有界項目窓へ渡し、worker内の既存writerで一つの完成recordをdisk spoolへ作る。
-worker内は1 threadにし、既存の1 MiB区切り・履歴・bit列・raw fallbackを保つ。完成header/bodyとmember記録は投入順に運ぶ。
+1 MiB超〜16 MiBのmemberは、入力全体をメモリに読んで別の有界項目窓へ渡す。`LHAEntryCompressor` は履歴を含む片を入力の slice で
+`LHAPieceEncoder` に渡し、圧縮 byte を unlink 済みの spool 一つへ書く。縮めば spool を、縮まなければメモリの入力を本文とし、
+呼出側が確定した header と本文を投入順に出力する。raw の先書きと header の書き直しは無く、member は圧縮が終わるまで出力に現れない。
 入力を確保する前に容量を待ち、同時に保持する入力を並列数までに抑える。
 
 大きい member は 1 MiB と方式ごとの直前8 / 32 / 64 KiBの履歴に分ける。各 worker が返す完全な byte と
 端数 bit を投入順に padding なしで継ぐ。各方式の辞書・Huffman block の区切りは一定で、
-どの並列数でも直列時の byte と一致する。raw を先に出力し、縮めば spool から置き換える。
-完成 byte の累計が原本サイズ以上になった区切りで残りの符号化を破棄し、raw の保存を続ける。
+どの並列数でも直列時の byte と一致する。完成 byte の累計が原本サイズ以上になった区切りで残りの符号化を破棄する。
+並列数が 1 の時の 1 MiB 超、16 MiB 超、項目窓を作れない時の member は `StreamedMember` が書く。仮 header と raw を先に出力し、
+縮めば spool から置き換えて切り詰め、最後に header を確定する。符号化を破棄した後も raw の保存を続ける。
 
 `add` の後に符号化が残る場合、失敗・取消しは後続の add / finish / internal の endMembers で通知し、
 従来の abort で出力を削除する。小項目窓と中項目窓の切替、16 MiB超のmemberの前にpendingをdrainする。
@@ -326,6 +340,9 @@ worker内は1 threadにし、既存の1 MiB区切り・履歴・bit列・raw fal
 internal の `endAppendedMembers()`（tar と共通）は終端・fsync・close なしで追加の終わりを返す。
 init の `recordsMembers` を有効にしたとき（updater が使う `ArchiveWriter.lhaAppend` は常に有効）だけ、実際の出力時点の header 絶対位置・header/data 長・method と
 canonical な名前の byte（directory の 0xFF を `/` に変換し filename を連結）を保存する。
+名前は CP932 にする前に、`ArchiveWriter.pathComponents` で UTF-8 の `/` の byte ごとに分け、directory の区切りを 0xFF にする。
+`/` に U+FF9E / U+FF9F（半角の濁点・半濁点）が続くと Swift の `Character` では一つになるので、文字で分けると `/` が file 名の中に残る。
+LHAUpdater が運ぶ以前の member は、名前も含めて byte のまま保つ。
 LHAUpdater はこの追加 writer を既存の `SegmentedArchiveOutput` と組み合わせる。
 新規追加には選んだmethod・levelを適用し、運ぶmemberの圧縮byteとmethodは変えない。
 LHAへのrewriterでは既存memberも再符号化するので、追加と同じmethod・levelを使う。
@@ -334,9 +351,9 @@ LHAへのrewriterでは既存memberも再符号化するので、追加と同じ
 
 | 方式 | 入力 + 履歴 | hash表 | chain表 | command表 | 圧縮出力の目安 | 合計の目安 |
 |---|---|---|---|---|---|---|
-| LH5 | 1 MiB + 8 KiB | 512 KiB | 64 KiB | 512 KiB | 約1.1 MiB | 約3.2 MiB |
-| LH6 | 1 MiB + 32 KiB | 512 KiB | 256 KiB | 512 KiB | 約1.1 MiB | 約3.4 MiB |
-| LH7 | 1 MiB + 64 KiB | 512 KiB | 512 KiB | 512 KiB | 約1.1 MiB | 約3.7 MiB |
+| LH5 | 1 MiB + 8 KiB | 1 MiB | 128 KiB | 128 KiB | 約1.1 MiB | 約3.4 MiB |
+| LH6 | 1 MiB + 32 KiB | 1 MiB | 512 KiB | 128 KiB | 約1.1 MiB | 約3.8 MiB |
+| LH7 | 1 MiB + 64 KiB | 1 MiB | 1 MiB | 128 KiB | 約1.1 MiB | 約4.3 MiB |
 
 storedはI/O bufferだけを使う。levelは探索時間を変え、これらの表の大きさは変えない。
 この合計はpeak RSSの保証ではなく、圧縮出力のbyte配列とDataが一時的に同時に存在する場合もある。
@@ -393,14 +410,14 @@ permission は OS `U` の値、その他は 0644/0755。method・payload・data 
 変更時は生存 member、追加 block、0 の 1 byte の順に並べ、後続の 0 も落とす。全削除は `[0]`。
 KaitoKit がこの空書庫を識別するには、読取 URL の拡張子を `.lha` / `.lzh` にする。
 無変更 commit は後続の 0 も含め全 byte を保つ。位置が同じ source segment は clone のままにし、
-移動範囲だけ copy する。追加後の予約で位置が変われば共有部品の scratch へ退避して再配置する。
+移動範囲だけ copy する。追加後の予約で位置が変われば、共有部品が追加した範囲を[再配置する](#非圧縮-tar-の最小書き換えp2-g)。
 出力、spool、dup descriptor の所有と削除は既存の FAT/exFAT の fresh fstat/lstat 規則を使う。
 
 commit の照合は V1（改名 header の byte・CRC・解釈）、V2（source segment 境界の header）、
 V3（追加 block の独立 walk と記録、dup descriptor 上の KaitoKit 全復号/CRC16）、V4（長さと終端）、
 V5（共有部品による、書いた source 範囲の 4 MiB ごとの memcmp）。追加だけでは既存 prefix を読み戻さない。
 運んだ payload は復号しない。呼出側の公開前の全 header 解析・projection 照合は別に残す。
-進捗 total は書込み（再配置の往復を含む）+ V2/V5 読取 + 追加 block 長で、計画後は固定する。
+進捗 total は書込み（再配置は追加した長さの 2 倍と数える）+ V2/V5 読取 + 追加 block 長で、計画後は固定する。
 V2/V5 は `SegmentedArchiveOutput.verificationReadObserver` 一つに報告する。V1/V4 と V3 の実読取量は足さない。
 callback の throw・取消し・再入は失敗とし、自分の出力だけを削除する。
 
@@ -464,10 +481,12 @@ bzip2 は運ぶ stream の元の level を維持する。CRC64 の xz、地図�
 運べる chunk の無い計画は fullEncode になる。
 
 進捗の total は橋の image byte、運ぶ圧縮 byte、自己照合の圧縮/framing 読取 byte の合計。
-圧縮長を先に求めて total を固定し、その後に出力を作る。並列数 × piece × 2 の
-cache に符号化結果を残し、収まらない fullEncode の chunk は書出し時に再符号化する。
+運ぶ chunk がある計画では、圧縮長を先に求めて total を固定し、その後に出力を作る。並列数 × piece × 2 の
+cache に符号化結果を残し、収まらない橋の chunk は書出し時に再符号化する。
 xz の cache 上限は片が16 MiBなら8 threadsで256 MiB、明示16 threadsなら512 MiB（自動値に固定上限はない）。事前符号化と書出しの両方に下記の軽い block の枠を使う。
-追加の圧縮 spool は作らない。この事前符号化中も Task の取消しを確認するが、
+運ぶ chunk が一つも無い計画では、片の位置が前の片までの圧縮長だけで決まる。出力を先に作り、一度だけ符号化して順に書き、cache は使わない。
+出力の作成と書込みの失敗は最初の進捗通知より前に返り、符号化の間に変わった原本は書き終えた後の検査で見つける。
+追加の圧縮 spool は作らない。どちらの経路も符号化中に Task の取消しを確認し、
 最初の進捗通知は total が確定した後になる。callback の throw・再入も失敗として扱う。
 
 自己照合は V0（区間・座標・gzip 窓）、V1（橋だけを並列に復号して新 image と比較）、
@@ -529,17 +548,23 @@ hdrcharset・不安定な名前 encoding・sparse hard link などは open で `
 大域 pax はそのまま、改名では必要な name / prefix / link / checksum と pax record だけを変える。
 削除された hard link の参照先は生存 holder へ付け替え、holder が無ければ最初の link を実体化する。
 変更した commit は 1,024 B の EOF と 10,240 B record までの fill を新しく書く。変更 0 件は尾部も含め原本と一致する。
+計画で生成した header は合計 8 MiB まで保持し、書込みと prefix の比較で使い回す。収まらない member は要るたびに原本から生成する。
+追加を始めた後に予約が変わらなければ、commit は追加の開始時の計画に追加の長さだけを加える。
 
 形式共通の `SegmentedArchiveOutput` が clone、新規 output、4 MiB copy、追加 block の再配置、scratch、
 truncate、fsync、close、inode に限定した cleanup を所有する。TarUpdater は計画と終端・形式照合を渡す。
 同じ位置の source は clone 上で書かない。sequential の初回 add は先に prefix を埋め、予約の変更で
-追加位置や prefix が変わった場合だけ同じ directory の scratch（`ScratchFile`。名前は作成直後に unlink され、commit 中も名前では見えない）へ追加を退避する。
+追加位置や prefix が変わった場合だけ追加を再配置する。計画の比較は literal を生成し直すので、同じ計画では一度だけ行う。
+clone 出力では追加した範囲を出力の中で動かす。前へ動かす時は prefix を書いてから先頭側から、後ろへ動かす時は prefix より先に末尾側から運ぶ。
+重なる範囲の元の byte は後から比べられないので、最大 4 MiB の区切りごとに書いた先を読み戻し、違えば `outputVerificationFailed`（`relocated bytes`）にする。
+sequential と、追加が上書きした原本の byte を同じ位置の source として要る prefix では、同じ directory の scratch
+（`ScratchFile`。名前は作成直後に unlink され、commit 中も名前では見えない）へ追加を退避し、clone し直すか先頭から書き直す。
 generated 区間と最初の fsync 後の finalPatch も形式共通の契約として用意し、後続の updater が再利用する。
 
-V1 は変更 header、V2 は source 境界 header、V3 は追加群、V4 は終端と長さ、V5 は書いた source と
+V1 は変更 header（計画が保持した header を使わず、原本から生成し直して比べる）、V2 は source 境界 header、V3 は追加群、V4 は終端と長さ、V5 は書いた source と
 出力の全 byte を照合する。V5 は 4 MiB ごとの直接 pread 比較で、未移動の clone 範囲は読まない。
 V2/V5 の読取を一つの `SegmentedArchiveOutput.verificationReadObserver` に報告する。
-共通 `CommitProgress` の total は計画後に固定し、commit 中の書込み（再配置の往復を含む）と
+共通 `CommitProgress` の total は計画後に固定し、commit 中の書込み（再配置はどちらの方法でも追加した長さの 2 倍と数える）と
 V2/V5 の読取を数える。初回 add の書込みは含めない。単調に通知し、最後は 0 を含め completed == total。
 callback の throw・再入・取消しは失敗として、自分の inode の output / snapshot を削除し、scratch は fd を閉じて解放する。
 
@@ -690,6 +715,7 @@ worker は O_NOFOLLOW の open、dev/ino/mode/size/mtime の fstat 照合、厳�
 未着手の仕事を放棄し、着手済みの仕事が descriptor を閉じるまで合流してから戻る。
 ZIP は block と file を同じ順序付き pipeline に入れ、完成した単一 block の local header と
 payload を一度に書く。deflate の stream は pthread ごとに reset して使い、destructor で解放する。
+LH5 と Zstandard の表も[thread ごとに残す](#thread-ごとに残す作業領域2026-12-30)。
 
 名前の検査は `reserveEntryName` 一か所のまま、一括では open の前に予約する。
 同じ項目に名前と読取の二つの問題がある場合、項目別 API と原因の優先順が変わりうる。
@@ -708,27 +734,29 @@ total は開始時の組立中 buffer と pipeline の未出力重みの和。ta
 writer の addEntry も単一の `reserveEntryName` / `existingPathCheck` より前に閉鎖を検査する。
 削除・改名・commit は引き続き可能。既存 updater の commit の total・通知・strategy は変えない。
 
-検証済み options の `maximumPendingInputBytes(for:)` は、並列数 `t = resolvedCompressionThreads` と
-以下の形式別定数から決まる。tar.xz は P14 の配置を使う。
+検証済み options の `maximumPendingInputBytes(for:)` は、並列数 `t = resolvedCompressionThreads`（codec の予約がある方式では予算で減らした値）と
+以下の形式別定数から決まる。tar.xz は P14 の配置を使う。`n` は項目 / folder 窓の枠数、`s` は長い stream の先行枠（対象なら 1、他は 0）。
 
 | 形式 | 上界（byte） |
 |---|---|
-| ZIP stored | 0 |
-| ZIP LZMA / Zstandard / PPMd | `t > 1 ? t × 16 MiB : 0`（tは項目窓の予算で解決） |
-| ZIP / 非solid/filterなし7z BZip2 | `max(項目窓の上界, (t+1) × 8 MiB)` |
-| ZIP Deflate | `t × DeflateBlock.size`（ZipCrypto は 0） |
-| ZIP XZ | `max((t + 1) × 片, 項目窓の上界)`（大項目は終了時にblockを全て出力） |
-| tar | 0 |
+| ZIP stored / Deflate | `t × DeflateBlock.size`（ZipCrypto は 0） |
+| ZIP LZMA / Zstandard / PPMd | `n > 1 ? (n + s) × 16 MiB : 0`（ZIP の項目窓。速さ優先の Zstandard は `t × 片` との大きい方） |
+| ZIP BZip2 | `max(ZIP の項目窓, (t + 1) × 8 MiB)` |
+| ZIP XZ | `max((t + 1) × 片, ZIP の項目窓)`（大項目は終了時にblockを全て出力） |
+| tar / tar.lzma / tar.br / tar.Z / Apple Archive | 0 |
 | tar.gz | `(t + 1) × options.deflatePieceSize` |
 | tar.bz2 | `(t + 1) × (5 × bzip2Level × 100,000)` |
-| tar.zst | `t × ZstdWriterConfiguration.chunkSize`（t はメモリ予算で解決） |
-| tar.xz | `t × 16 MiB + 4 MiB + (t > 1 ? (t + 1) × 64 KiB : 0)` |
-| 7z LZMA2 | `t × 16 MiB` |
+| tar.zst | `t × ZstdWriterConfiguration.chunkSize` |
+| tar.xz | `t × 片 + 4 MiB`、Apple 経路で t が 2 以上なら `+ (t + 1) × 64 KiB` |
+| tar.lz / tar.lz4 | `t × member 上限` / `t × 4 MiB` |
+| tar.lzfse | 速さ優先だけ `t × 128 KiB`、既定は 0 |
+| 7z LZMA2 | `t × 片` |
 | 7z Deflate | `t × options.deflatePieceSize` |
-| 非solid/filterなし7z LZMA / PPMd | `t > 1 ? t × 16 MiB : 0` |
+| 非solid/filterなし7z LZMA / PPMd | `(n + 1 + s) × 16 MiB`（7z の項目窓。n が 1 で長い stream の専用枠も無ければ 0） |
+| 非solid/filterなし7z BZip2 | `max(7z の項目窓, (t + 1) × 8 MiB)` |
 | 非solid/filterなし7z Copy | 0 |
-| 7z solid / filter | `f × (solidならblockSize、非solidなら16 MiB)`（disk上の入力。fはfolder窓）BZip2はさらに`(t+1+f) × 8 MiB` |
-| LHA LH5 / LH6 / LH7 | `t > 1 ? max(項目窓の上界, t × (1 MiB + 8 / 32 / 64 KiB)) : 0` |
+| 7z solid / filter | `f × (solidならblockSize、非solidなら16 MiB)`（メモリか disk 上の入力。f は `n + 1 + s`、窓を作れなければ 1）。BZip2はさらに`(t + 1 + f) × 8 MiB` |
+| LHA LH5 / LH6 / LH7 | `t > 1 ? max(LHA の項目窓, t × (1 MiB + 8 / 32 / 64 KiB)) : 0` |
 | LHA stored | 0（同期処理） |
 
 tar.xz は通常 block が最大 t 個、軽量 block と合わせて最大 `2t + 1` 個。最大 byte は通常 t 個と
@@ -765,6 +793,21 @@ verification open / output probe / entry comparison、公開・再読込には�
   その状態で data descriptor を算術で探すと deflate stream の途中を指し、
   編集が静かに壊す。詳細は KaitoFinder の
   `Documentation/verification/2026-09-10-ditto-zip64.md`。
+
+### 編集できるかの判定（2026-12-30）
+
+rewriter の `open` / `probe` と、tar・圧縮 tar・7z・LHA の updater の `open` は、`ArchiveRepresentability` の同じ検査を一覧の順に行う。
+入力側の方式、出力名、種別、hard link の参照先、日時、LHA の CP932 名・header 長・サイズ、名前の衝突を調べ、最初の違反を
+`RewriterError.unrepresentable` にする。結果を使わない `probe` は出力名を作らない。
+
+衝突の検査は、普通の名前だけなら path を 64 bit の値（FNV-1a）で覚える。普通の名前とは、つないで正規化しても変わらず、
+byte 列が違えば正準等価でもない相対 path で、結合文字と、NFC で別の文字になる文字を除いた範囲（`isNormalizationStable`）で決める。
+祖先の directory にも印を付け、file と directory、file 同士の重なりを見つける。NFD の名前は NFC に直してからもう一度調べる。
+値が重なるか普通でない名前が現れると、それまでの名前から `EditPathReservations` の木を作り、以後は全てその木で調べる。
+値の重なりだけでは衝突と見なさないので、拒否する入力と理由は木だけで調べる場合と変わらない。
+
+LHA の名前は、短い ASCII なら header を作らずに受理する。ほかの短い普通の名前は、直前の名前と共通する directory を除いた要素だけを
+CP932 にして確かめる。言い切れない名前は header を作って調べる。
 
 ## 7. KaitoKit の raw record API と ZIP layout SPI
 
@@ -820,7 +863,7 @@ UTF-8 パスワード + 16 byte のランダム salt を PBKDF2-HMAC-SHA1（1000
 66 byte の結果を AES key 32 byte、HMAC key 32 byte、password verifier 2 byte に分割する。
 payload は salt / verifier / ciphertext / HMAC-SHA1 の先頭 10 byte の順。compressed size は全体
 （圧縮結果 + 28 byte）。CTR は 1 始まりの 128 bit little-endian counter を CommonCrypto の
-ECB で暗号化し、chunk 境界の鍵流の端数を次回へ持ち越す。HMAC の対象は ciphertext のみ。
+ECB で暗号化し、chunk 境界の鍵流の端数を次回へ持ち越す。counter と鍵流の buffer は encryptor が 256 KiB まで倍々に伸ばして使い回す。HMAC の対象は ciphertext のみ。
 ZIP64 予約長の計算にも暗号化 overhead を含め、local header は seek して patch する。
 
 ### ZIP ZipCrypto
@@ -828,10 +871,10 @@ ZIP64 予約長の計算にも暗号化 overhead を含め、local header は se
 PKWARE traditional encryption の 3 個の UInt32 鍵を UTF-8 パスワードで初期化する。
 bit 3 がない場合、12 byte の encryption header の末尾は CRC の最上位 byte なので、
 データを書き始める前に CRC が必要になる。圧縮 / store と CRC 計算を先に行い、圧縮結果だけを
-出力の隣の `mkstemp`（mode 0600）へ保存する。CRC と packed size の確定後に local header、
+出力の隣に排他的に作った一時ファイル（mode 0600。書く前に unlink）へ保存する。CRC と packed size の確定後に local header、
 11 byte の乱数 + CRC 上位 byte を暗号化した header、spool を暗号化した payload の順に出力する。
-compressed size は spool + 12 byte。deinit による失敗時の削除と、成功時の明示的な close / unlink
-を持ち、一時ファイルの I/O エラーは `WriterError.io` にする。
+compressed size は spool + 12 byte。失敗時は descriptor を閉じるだけで消え、
+一時ファイルの I/O エラーは `WriterError.io` にする。
 
 両 ZIP 方式とも **data descriptor は書かない**。既存の seek / patch と updater の layout 契約を
 維持するためで、ZipCrypto の spool はそのために必要になる。AES は spool を使わない。
@@ -925,20 +968,22 @@ nil レベルの LZMA2 の `SevenZipChunkPipeline.chunkSize` は **16 MiB**、I/
 encoder closure は片ごとに新しい encoder を作り、辞書 reset を残して連結する。
 並列数と memoryLimit は自前 encoder 節で解決し、`maximumPendingInputBytes` は t × 片。
 raw LZMA の単一streamは256 KiBずつ同期入力する。非solidの項目窓を使う場合はその保持入力を数え、
-solid/filterでは下記のfolder窓のdisk入力を数える。単一stream内のchunk並列化は行わない。
+solid/filterでは下記のfolder窓の入力を数える。単一stream内のchunk並列化は行わない。
 
 `sevenZipSolid: .off` と `sevenZipFilter: .none` は従来の writer 経路を保持する。
-それ以外は `SevenZipBlockWriter` が入力順に非空 file を集め、`ScratchFile` に256 KiBずつ流す。
+それ以外は `SevenZipBlockWriter` が入力順に非空 file を256 KiBずつ集める。folder の入力はメモリに置き、上限を超える時に一度だけ
+unlink 済みの `ScratchFile` へ移して続ける。上限は、並列に圧縮する non-solid では枠の予約が数える16 MiB、
+後から育つ solid と、枠の予約を持たない逐次では1 MiB。
 solid の上限は `blockSize` と `filesPerBlock`。nil のサイズは
 `min(4 GiB, max(64 MiB, dictionary × 2))`、件数は1,000,000とする。
 Apple LZMA2 と他の方式の基準辞書は8 MiB、自前 LZMA / LZMA2 は指定 level の辞書、PPMd は model memory。
 次の file が上限を越える前に folder を閉じ、file 自体は分割しない。上限超過 file は単独にする。
 空 file / directory は EmptyStream のままで、件数とサイズには数えない。拡張子による並べ替えは行わない。
 folder の全サイズ確定後に `SevenZipFolderEncoder` を使うので raw LZMA の expectedSize も既知となる。
-圧縮前と圧縮後のfolderをunlink済みspoolで保持し、投入順に出力する。
+圧縮前のfolderはメモリかunlink済みspool、圧縮後のfolderはspoolで保持し、投入順に出力する。
 未出力folderと組立中folderを合わせt枠以下（tは要求数・GCD poolの安全上限・メモリ予算で解決）。並列投入する各入力はsolidならblockSize、非solid/filterなら16 MiB以下。
 blockSizeが256 MiBを超える場合とfilterなしCopyはfolder間の並列化を使わず、従来の同期経路へ戻す。
-従って並列入力spoolの一時disk上界はt × blockSize（非solid/filterはt × 16 MiB）。tは要求数・GCD poolの安全上限・メモリ予算で解決する。
+従って入力spoolの一時disk上界は、全てのfolderがメモリの上限を超えてもt × blockSize（非solid/filterはt × 16 MiB）。tは要求数・GCD poolの安全上限・メモリ予算で解決する。
 圧縮出力は各folderの最初の1 MiBをメモリに保持し、超過時だけspoolへ移す。
 通常の作業disk合計はこの入力上界と、未出力folderの圧縮長の合計（AESのpaddingを含む）。
 fileを分割しないため、組立中の単一fileが入力上限Lを超える場合だけ、入力disk上界にmax(0, fileSize - L)を加える。
@@ -946,7 +991,7 @@ fileを分割しないため、組立中の単一fileが入力上限Lを超え�
 最終folderのflush時に他のfolderが無ければ同期経路で全threadsを使う。
 workerの内部並列数は実際の片数と未割当数でも制限し、未出力jobの割当合計を要求threadsと予算内codec数の小さい方以下に保つ。出力開始時に予約を返す。各枠のcodec状態はfolder上限に入る最大片数分だけ予約する（単一stream codecは一つ、BZip2は既存splice予約）。
 上限を超える単一fileは前のfolderを出力し、既存の有界stream経路を使う。
-`pendingInputBytes` / `maximumPendingInputBytes`はdisk spoolの未圧縮byteも数える。
+`pendingInputBytes` / `maximumPendingInputBytes`は、メモリとdisk spoolのどちらにある未圧縮byteも数える。
 `finishAdditions`は残るblockを閉じ、順に出力した入力byteを呼出側の進捗へ通知する。finishだけの場合と出力byteは同じ。
 
 folder 一つに pack 一つ、非空 file ごとに substream 一つを対応させる。
@@ -993,8 +1038,9 @@ PackPos は署名の 32 byte 後を起点にした暗号化 header の位置、f
 StartHeader と NextHeader の CRC / offset / size は最後に確定する。名前の UTF-16LE byte は平文では残らない。
 
 乱数は `SecRandomCopyBytes`、失敗は `WriterError.io(operation: "random", code: status)`。
-AES / PBKDF2 / HMAC は CommonCrypto、7z KDF の SHA-256 は CryptoKit。依存は追加しない。
-KaitoKit の内部暗号型を公開・共有せず、公開パラメータに従って GyoshukuKit 内で実装する。
+AES / HMAC は CommonCrypto、7z KDF の SHA-256 は CryptoKit。依存は追加しない。
+ZIP AES の鍵導出（PBKDF2-HMAC-SHA1）は、新規の書込みも再暗号化も KaitoKit の SPI `ZipAESKeyMaterial.derive` を使う。
+ほかは KaitoKit の内部暗号型を公開・共有せず、公開パラメータに従って GyoshukuKit 内で実装する。
 
 ### 編集と検証
 
@@ -1031,7 +1077,7 @@ password なら運ぶだけで、実際の password は検証しない。入力�
 変換でずれたときは stagedRebuild、一致すれば rebuildThenAppend、追加なしは rebuild になる。
 
 `OrderedChunkPipeline` は `WriterOptions.resolvedCompressionThreads` 件の窓で導出だけを並列化する。
-入力は KaitoKit の `ZipAESKeyMaterial.derive`、出力は GK の PBKDF2-HMAC-SHA1（1,000 回）。
+入力と出力の鍵は、どちらも KaitoKit の `ZipAESKeyMaterial.derive`（PBKDF2-HMAC-SHA1、1,000 回）で導出する。
 reader・出力・salt の乱数・TaskLocal observer は commit の thread だけで扱う。
 乱数の試験注入は P1-G と同じ `testingRandomBytes`（AES salt 16 byte、ZipCrypto header 11 byte）。
 出力の材料 66 byte / salt 16 byte は連続した Data に保存し、検証後に解放する。
@@ -1164,6 +1210,7 @@ open は P1-G の descriptor 起点の `ArchiveSourceSnapshot` を使い、Kaito
 追加位置 `.beginning`、分割巻名、SPI snapshot 不在、SFX、表現できない header property、
 非 0 の main packPosition、entry / file / folder / substream / pack の不一致を、変更前に
 `UpdaterRouteError.requiresRewrite` で返す。`assess(reader:)` は既存 reader の構造だけを判定する。
+構造の拒否理由は `SevenZipLayoutCheck` が KaitoKit の snapshot を直接調べて決め、`open` の model も同じ判定を使う。`assess` は model を作らない。
 KaitoKit 0.11.0 の P5-K SPI が必要。Package.swift の tag 依存は
 `.upToNextMinor(from: "0.12.0")` とし、リリース順は KaitoKit 0.12.x → GyoshukuKit 0.8.0 → KaitoFinder 0.6.0 とする。
 KaitoKit は既存の0.12.xを使う。製品ソースは v0.12.1 以降変わっていないため、今回再リリースしない。
@@ -1187,7 +1234,7 @@ folder ごとの作り直し・AES 変換・password 検証の状態と encrypto
 最初の add は共有部品の `beginAppend` の dup descriptor へ直接書く。追加専用 writer は
 `endEntries` で記録を返し、header を書いたり output を閉じたりしない。sequential の場合は先に prefix を
 書く。予約が変わらなければ同じ scratch object / range を再利用する。後から予約が変わった場合は、
-共有部品が追加済み pack を spool に退避して再配置する。output の作成、clone、copy、fsync、開始 header
+共有部品が追加済み pack を[再配置する](#非圧縮-tar-の最小書き換えp2-g)。output の作成、clone、copy、fsync、開始 header
 の finalPatch、切詰め、進捗、V5、cleanup は `SegmentedArchiveOutput` だけが行う。空 file の仮 inode は記録せず、
 FAT32 / exFAT でも現在の fd と path の同一性で自分のファイルだけを消す。
 
@@ -1259,7 +1306,7 @@ match / rep の各長さ、literal + rep0、match / rep + literal + rep0 の複�
 fast parser は GetOptimumFast の rep 優先と次位置の一致による遅延選択を使う。
 window、hash、tree / chain、確率、価格、parser node は unsafe buffer で確保し、入力全体を別途保持しない。
 window は辞書と先読み、入力 staging 分で、空きが足りなくなったときにだけ履歴を移す。
-raw の slack は実効辞書 D に対して `min(4 MiB, max(64 KiB, D / 2))`。
+raw の slack は実効辞書 D に対して `min(4 MiB, max(64 KiB, D / 2))`。この window が予算に入らない設定では64 KiBに抑える（`usesCompactRawWindow`）。
 旧64 KiBから増やし、8 MiB辞書では約8 MiBの履歴移動を数 MiBごとにまとめる。
 `push` の64 KiBごとの追加入力と `process(limit:)` の分割は維持するので、圧縮byteは変わらない。
 LZMA2 の slack は従来の2 MiBのまま。`memorySize` と writer の予約は実際の window 容量を共有する。
@@ -1496,7 +1543,7 @@ textが3.424 → 4.494 MB/s（1.312倍）、binaryが5.648 → 7.200 MB/s（1.27
 2026-10-09に二段pipelineを採用する方針へ変更した。現在の実装と試験はこのworktreeで新規作成したSwiftであり、
 新たな外部reference sourceの読取り・Cの取り込みはない。
 
-`LZMAMatchFinderPipeline`はcaller/parserと専用finder `Thread`の二段。callerの`qos_class_self()`に合わせたQoSを使う。
+`LZMAMatchFinderPipeline`はcaller/parserと専用finder `Thread`の二段。callerのQoS（`CallerQoS.current`）を使う。
 各blockは4096位置、候補を詰めた配列と位置ごとのoffsetを持ち、二つのblockを`NSCondition`で所有権移譲する。
 finderのhash/sonと位置stateは専用Threadだけが更新し、parserは候補を消費し、選択したmatch内の候補を読み飛ばす。
 BTでは全位置の木の走査結果と2/3 byte hash headの距離を保存する。短いhash候補の比較と
@@ -1663,7 +1710,7 @@ content size / block checksum の全組み合わせで試験し、KaitoKit と `
 
 ### Brotli stream encoder（2026-10-06）
 
-`BrotliStreamEncoder` は [RFC 7932](https://www.rfc-editor.org/rfc/rfc7932) の stream を、Apple の
+`AppleCompressionStreamEncoder(algorithm: .brotli)` は [RFC 7932](https://www.rfc-editor.org/rfc/rfc7932) の stream を、Apple の
 `compression_stream_init(..., COMPRESSION_STREAM_ENCODE, COMPRESSION_BROTLI)` と
 `compression_stream_process` / `COMPRESSION_STREAM_FINALIZE` で書く。圧縮本体・framing は OS が提供し、
 Swift は入力供給・出力排出・native state の寿命と失敗を管理する。stream は連結できないので、全 write を
@@ -2044,12 +2091,14 @@ block 末尾の短い key は木の子を引き継がず、未知の後続 byte 
 memory は `estimatedMemoryBytes` の保守的な見積り。二つ分の window、UInt32 hash head、chain または tree のリンク、
 block / entropy / parser scratch の予算を含み、呼出元が保持する入力・出力と allocator の管理領域は含めない。
 level 6...12の上表は、従来からコードが予約していた値に訂正した（以前の表は UInt32 link の byte 数を過少記載）。
-row table の実確保は従来の chain 予算以下。optimal の永続 node と長さ別価格表は既存16 MiB scratch 内に収める。
+row table の実確保は従来の chain 予算以下。optimal の node と長さ別価格表は既存16 MiB scratch 内に収める。
 round 3の level 1 / 2は4 byte補助 headを省き、1 byteのtag表（128 / 256 KiB）に置き換える。
 見積りは従来の256 KiB補助 head予算を残すため保守的な上界を保つ。window・pending input・worker予約は変わらない。
 連続 buffer は window ごとに compact し、入力全体を保存しない。未処理入力は 128 KiB 以下。
 長い stream の table position は 2 GiB ごとに番号を縮め、live window を保つ。
 比較・table 反転・符号化の hot loop は検証済み範囲の unsafe buffer を使い、unaligned load は初期化済み入力だけを読む。
+表と buffer は frame の終わりに thread へ戻し、次の frame が使い回す（[thread ごとに残す作業領域](#thread-ごとに残す作業領域2026-12-30)）。
+block の header と本文は、合計の長さで一度だけ確保した `Data` に組み立てる。
 
 出自は [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878) と
 [公開 xxHash specification の XXH64](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md) からの独立実装。
@@ -2379,8 +2428,9 @@ XCTestには `-Xswiftc -enable-testing` を指定し、上の非XCTest表との�
 短い辞書は入力順のまま。2位置目の根を書き込む先は、1位置目から窓幅−1の候補と重なるため、
 2本の子リンクを予備スロットに書き、両方の探索を終えてから反映する。ハッシュが同じ場合と末尾は単独で辿る。
 経路復元では長さ0をリテラル、他を一致とし、距離を遷移後の `reps.a` から得る。
-費用表は1ブロックの頻度・追加ビット数の上限と精度256に基づく `UInt16`、累積費用は `Int`。
-ブロック長や精度を変更するときは再評価する。1 worker あたり約3.5 MiB 削減。
+費用表は1ブロックの頻度・追加ビット数の上限と精度256に基づく `UInt16`、累積費用は `Int`。距離の費用も offset code ごとの表から引く。
+node は累積費用のほかの長さ・literal 数・三つの repeat を `UInt32` に詰め、1位置を32 byteにする（距離が window 以下であることに依る。optimal は `windowLog ≤ 23`）。
+ブロック長・window・精度を変更するときは再評価する。`UInt16` の費用表で 1 worker あたり約3.5 MiB 削減した。
 試行別の計測値は KaitoFinder の `Documentation/verification/codec-speed-20261214/` に記録した。
 
 ### Zstandard の writer 接続（2026-10-06）
@@ -2459,10 +2509,11 @@ frozen出力の `LHADefaultOutputTests` / `LZMAWriterDefaultOutputTests` は2件
 
 codec内部は変更しない。`EntryCompressionConfiguration`、`OrderedChunkPipeline`とunlink済みspoolで
 ZIP 12/14/95/93/98と非solid 7z LZMA/BZip2/PPMdの16 MiB以下の項目を並列圧縮する。
-LHAは1 MiB超〜16 MiBのmemberに同じ項目窓を使い、既存writerで完成recordをspoolへ作る。
+LHAは1 MiB超〜16 MiBのmemberに同じ項目窓を使い、圧縮byteをspoolへ書いてからheaderを確定する。
 読み取りの容量待ちは入力確保より前。ZIP/LHAのCRC計算はworker、7zの元入力CRCは呼出側。
 ZIP/7zのheader確定、ZIP暗号化、7z IVの生成とpackの順序は呼出側で保つ。
-LHAはworkerでheaderを含むrecordを完成させ、呼出側で投入順に出力する。
+LHAはworkerでheaderと圧縮本文を確定させ、呼出側で投入順に出力する。
+ZIPの項目が通る経路は準備の時に一度だけ `EntryRoute` で決め、窓の予約・投入・出力が同じ値を使う。
 ZIP/7zの圧縮結果は最初の1 MiBをメモリに保持し、超えたときだけunlink済みdisk spoolへ移す。
 空項目・directory・symlink・1 MiB以下のstored項目は同じZIP窓へinlineで投入し、圧縮spoolを作らない。
 これらの前で窓全体をdrainしない。1 MiB超のStoredとZipCryptoのStored・空の通常fileは従来のstream経路を使う。
@@ -2473,8 +2524,8 @@ ZIP Zstdの64 KiB未満は呼出側で符号化し、投入順に出力する。
 単独でfinish/finishAdditions/drainを迎えればcallerが従来のstream encoderで直接書く。
 保留入力も窓の一枠に数え、圧縮出力のdisk spoolと再読取を省く。
 一括追加APIの単独圧縮項目にはこの保留を使わず、worker一つとspoolを通る。Mac miniのreviewer計測ではnew/base=1.038で1.05以内。
-LHAのseekを使う中memberの完成recordはdiskへ保持し、小memberはheaderとpayloadをメモリspoolへ置く。中memberを窓の始点で一つ保留し、次のmemberが来れば投入する。
-単独のままfinish/endMembers/finishAdditionsに至るか16 MiB超のmemberが来れば、既存のaddStreamedParallelを全threadsで使う。
+LHAの1 MiB超のmemberの圧縮byteはdisk spoolへ、小memberの結果はメモリへ置く。1 MiB超のmemberを窓の始点で一つ保留し、次のmemberが来れば投入する。
+単独のままfinish/endMembers/finishAdditionsに至るか16 MiB超のmemberが来れば、同じ `LHAEntryCompressor` を全threadsの片並列で使う。
 項目窓が非空なら小memberも同じ窓へ投入し、小・中の切替でdrainしない。
 LHAの内部並列数は、1 MiBの実際の片数とmax(1, 要求threads / 投入後の未出力数)の最小値。
 未出力jobの合計を要求threadsで制限しない。round 3の合計上限はcorpus LH7/t=12をround 1比32.3%遅くしたため撤回する。
@@ -2484,7 +2535,7 @@ LHAの内部並列数は、1 MiBの実際の片数とmax(1, 要求threads / 投�
 こちらは未出力jobの合計を`min(要求threads, floor(予算 / codec状態))`以下に保つ。BZip2は既存spliceの解決した並列数を使う。
 先頭の出力開始時に予約を返し、予算待ちは先頭だけをemitする。出力失敗は窓をabandonし、二重返却しない。
 7z LZMA2/Deflateは既存chunk幅での片数まで、7zの単一stream codecは1とする。
-内部writerには項目窓を作らず再帰を防ぐ。ZIP一括追加も同じ項目窓を使い、
+ZIP一括追加も同じ項目窓を使い、
 source descriptorの最大4本、失敗の項目帰属、caller threadでの進捗・didFinish順を保持する。
 Stored batchの先読み上限は従来の1 MiBへ戻し、大きいStored項目はstreamで出力する。
 16 MiBを超えるZIP/非solid項目は従来のstream経路。ZIP XZと7z LZMA2/Deflateの内部blockは並列化を保つ。
@@ -2538,7 +2589,7 @@ folder上限はsolidのblockSize、filter付き非solidは16 MiB。既存の片�
 | BZip2 | `ParallelBzip2StreamEncoder.memoryReservation(level:threads: 1)`（level 9は41,501,063 byte） |
 | PPMd | 指定model memory + 2 MiB |
 | Deflate / Copyのfilter folder | 4 MiB |
-| LHA中member | 8 MiB（LH7の約3.7 MiB＋符号列の一時コピー・Huffman領域） |
+| LHA中member | 8 MiB（LH7の約4.3 MiB＋符号列の一時コピー・Huffman領域） |
 
 LZMA/XZ/Zstandardの新規項目/folder窓は`min(memoryLimit（nilは物理メモリ50%）, 物理メモリ50%)`を予算にする。
 Appleも窓の見積りに含めるが、既存のblock経路の内部並列数・予約は変更しない。
@@ -2580,6 +2631,24 @@ ZIP93の64 MiB memberを4 MiB frameへ分けるprobeは7zz26.04とKaitoKitが受
 0.3%上限を超えるため採用しない。7zz26.03そのものと候補全ZIPの速度は未検証。
 wall/CPU・参照tool・全sample・対象testの詳細は[実測記録](verification/2026-10-07-writer-multicore.md)を参照。
 
+### thread ごとに残す作業領域（2026-12-30）
+
+小さい入力では、探索の表の確保と消去が符号化そのものより重い。LH5 系と Zstandard の encoder は表を pthread key で
+thread ごとに一組残し、次の入力で使い回す。destructor が thread の終了時に解放する。出力の byte は表の来歴に依らない。
+
+- LH5 の `Workspace` は head の表（65,536 × 16 byte）と、辞書の長さ × 16 byte の表を持ち、辞書の長さが変われば作り直す。
+  後者は今の入力が登録した位置からだけ辿るので消さない。履歴を含めて 16,384 byte までの入力の後は、登録した bucket だけを空へ戻す。
+  それより大きい入力と失敗した入力の後は、次に使う時に全体を消す。
+- Zstandard の `ZstdWorkspace` は、使用中は thread の slot から外して frame が所有する。二つの frame を交互に進めても、途中で thread が
+  替わっても、同じ表は使わない。違う level の分は、二つを同時に持たないよう先に解放する。失敗した frame の表も戻し、次に使う時に消す。
+  一つの block で終わった frame は、64 byte × 入力長が表の大きさを超えなければ、書いた所だけを消す。
+- 長さに比例する表（木のリンク、parser の node と sequence、window）は 1 MiB までだけ残し、超えた分は frame の終わりに解放する。
+  level で決まる hash と行の表は大きさによらず残す。
+
+保持する量は LH5 / LH6 / LH7 が 1.125 / 1.5 / 2 MiB、Zstandard の上限は level により約 3.6〜23.4 MB
+（[level ごとの表](options.md#thread-ごとに残す作業領域)）。計算値で、実測していない。圧縮の後に残る分なので、codec の予約と
+`maximumPendingInputBytes` には入れない。計測は[検証記録](verification/2026-12-30-refactoring.md)にある。
+
 
 ## 自動並列数と電力方針
 
@@ -2598,7 +2667,7 @@ writer / updater / rewriter / 単独圧縮の入口で内部optionsコピーに�
 項目 / folder窓の安全上限は `floor(pool / 4)`（最低1）。poolは `kern.wq_max_constrained_threads` を読み、
 poolの安全上限はprocess内で共有し、失敗時はxnuの既定規則 `max(64, 5 × activeCPUs)` を使う。64はkernel fallbackの下限で、要求並列数の上限ではない。
 ZIP項目workerは内側を1にし、XZの逐次片はinline実行する。7z folderworkerはOrderedChunkPipeline / LZMA2ChunkPipeline / ParallelBzip2StreamEncoderの片を待つが、片workerはcodecを実行する葉であり、さらにGCD workerを待たない。
-ParallelXZCompressorも同じ葉に到達し、filterはそのfolder内で逐次。LHA memberworkerは内側LHAWriterの項目並列を無効にし、1 MiB片workerだけを待つため、外側の再帰はない。
+ParallelXZCompressorも同じ葉に到達し、filterはそのfolder内で逐次。LHA memberworkerは `LHAPieceEncoder` の1 MiB片workerだけを待つため、外側の再帰はない。
 外側の待機は一段だけなのでpoolの1/4以下にし、残り3/4を内側の葉、先読み、呼出側の待機と他の仕事の余地に残す。
 先読みは最大4 descriptorを扱い、取得したworker自身が読取を完了して解放するため、別の内側workerの開始を待つ循環は作らない。
 内側の窓が大きくても未着手の葉はthreadを占有せず、既に動く葉の完了で窓が進む。このジョブの入れ子によるpoolの枯渇を防ぐための上限であり、他ライブラリが同じprocessのpool全体を塞ぐ状況までは保証しない。
@@ -2616,7 +2685,7 @@ UInt64の商を先に取ることで最大サイズでも溢れず、CPU・threa
 
 ZIP XZはentryのSを `ZipEntryCompressor` と一括追加の葉worker経路の両方へ渡し、
 `compressedSizeBound` のblock数も同じ片幅で数える。7zの非solid共有pipelineは従来幅の
-メモリ予約を維持し、切断幅だけentryのSで決める。solid / filter folderはspool確定後のSを
+メモリ予約を維持し、切断幅だけentryのSで決める。solid / filter folderは入力が揃った後のSを
 `SevenZipFolderEncoder` と `SevenZipChunkPipeline` に渡す。folderのcodec割当数も同じ幅から数える。
 `EntryCompressionConfiguration` は小folderで増える片数を下限2 MiBから安全側に予約する。
 単独XZ / lzipはstatで固定したSを `StreamCompressor` 経由で渡す。
@@ -2648,7 +2717,7 @@ lzipだけは最小片で入り得るcodec数も従来幅との積で覆い、Zs
 
 ## LH5・LZW・bzip2 の CPU 最適化（2026-11-05）
 
-LH5 の `heads` / `previous` は `write` 全体で有効な raw pointer とする。一致の延長は scalar から始め、
+LH5 の `heads` / `previous` は thread ごとの `Workspace` が持つ raw pointer とする。一致の延長は scalar から始め、
 長さ8以上の一致が2回見つかった後だけ、未整列 UInt64 の XOR と trailing-zero count を使う。読み出しは
 入力 limit を越えず、hash・chain・lazy matching・候補の採用順は変えない。無条件の wide compare は
 短い一致の多い入力を遅くするため使わない。
@@ -2669,7 +2738,7 @@ scalar 経路を維持する。圧縮結果は逐次 libbz2 と全 byte を照�
 
 記録する欄は種別 TYP、POSIX パス PAT、symlink の LNK、権限 MOD、秒単位の更新日時 MTM、通常ファイルの DAT と、指定時の UID / GID。`aa archive` が付ける FLG・CTM・XAT・ACL・HLC を復元できないため、`ArchiveRewriter.open` は入力が Apple Archive なら reader の索引を作る前に拒否する。`probe(reader:format:)` も同じ入力形式の制限を適用する。新規作成や他形式からの変換では、`probe(entries:format: .appleArchive)` で出力する名前・種別を検査できる。空の一覧も受理する。
 
-単独 .lzfse と tar.lzfse は既定では `LZFSEStreamEncoder` が Apple Compression の `COMPRESSION_LZFSE` で逐次符号化する。tar.lzfse の編集は `ArchiveRewriter` が tar の member を運び、stream 全体を再圧縮する。
+単独 .lzfse と tar.lzfse は既定では `AppleCompressionStreamEncoder(algorithm: .lzfse)` が Apple Compression の `COMPRESSION_LZFSE` で逐次符号化する。tar.lzfse の編集は `ArchiveRewriter` が tar の member を運び、stream 全体を再圧縮する。
 
 速さ優先の `ParallelLZFSECompressor` は入力を128 KiB片に詰め直し、`OrderedChunkPipeline` で `compression_encode_buffer` を並列実行する。片の組立前に空き枠を待ち、未出力入力は組立中を含め `resolvedCompressionThreads × 128 KiB` 以下。1枠なら同じ境界を呼出元で処理する。`finishAdditions` で端数を含め順番に drain して進捗を通知し、tar 終端は次の片として処理する。
 
