@@ -38,6 +38,8 @@ enum ArchiveRepresentability {
         var hardLinkTargets: [Int: Int] = [:]
         var dataTargets: [Int: Int] = [:]
         var lhaNames = LHANames()
+        // 直前の項目と同じ方式は調べ直さない。
+        var acceptedMethod: String?
         for (position, entry) in entries.enumerated() {
             func refuse(_ reason: String) -> RewriterError {
                 .unrepresentable(entry: entry.name, reason: reason)
@@ -45,7 +47,7 @@ enum ArchiveRepresentability {
             guard entry.formatSpecific["fork"] != "resource" else {
                 throw refuse("resource fork の擬似 entry は書き込めません。reader を appleDoublePolicy .expose で開いてください")
             }
-            try validateSource(entry, reader: reader)
+            try validateSource(entry, reader: reader, acceptedMethod: &acceptedMethod)
             let path: CarriedPaths.Path
             do { path = try carriedPaths.path(of: entry) }
             catch { throw refuse("出力名に空の要素・禁止文字・不正な相対パスが含まれています") }
@@ -113,7 +115,7 @@ enum ArchiveRepresentability {
         }
     }
 
-    private static func validateSource(_ entry: ArchiveEntry, reader: ArchiveReader?) throws {
+    private static func validateSource(_ entry: ArchiveEntry, reader: ArchiveReader?, acceptedMethod: inout String?) throws {
         func refuse(_ reason: String) -> RewriterError {
             .unrepresentable(entry: entry.name, reason: reason)
         }
@@ -137,9 +139,11 @@ enum ArchiveRepresentability {
             }
         }
         // KaitoKit は未知の coder ID をこの表記で公開する。既知の coder の allowlist は持たない。
+        guard entry.methodDescription != acceptedMethod else { return }
         if let method = entry.methodDescription.split(separator: "+").first(where: { $0.hasPrefix("7z method 0x") }) {
             throw refuse("未対応の 7z 圧縮方式は再圧縮できません: \(method)")
         }
+        acceptedMethod = entry.methodDescription
     }
 
     /// NFC で変わらず、前後のどの文字とも合成されず、続く / と一つの書記素にもならない scalar。
