@@ -64,11 +64,24 @@ final class CapabilityScaleProbeTests: XCTestCase {
         let reader = try ArchiveReader.open(url: archive, options: SevenZipEditModel.readerOptions(password: nil, readLimits: limits))
         XCTAssertEqual(reader.entries.count, count, shape.name)
         let format = shape.format
+        let decomposed = shape.decomposes ? reader.entries.map(Self.decomposed) : []
+        let inspect: () throws -> Void = {
+            if shape.decomposes { return try ArchiveRewriter.probe(entries: decomposed, format: format) }
+            try ArchiveRewriter.probe(reader: reader, format: format)
+            if format == .sevenZip { XCTAssertEqual(SevenZipUpdater.assess(reader: reader)?.updatable, true) }
+        }
+        // peak は process の最大値なので、書庫を一つだけ選び、書庫を作り終えた後の process で読む。
+        // 工程の準備が作る 7z の model を含めないよう、先に測る。
+        if stages?.contains("inspect") ?? true {
+            let before = try Self.footprint()
+            try autoreleasepool { try inspect() }
+            let after = try Self.footprint()
+            ScaleProbe.report(tag: "CAPABILITY-SCALE-MEMORY", columns: [shape.name, "\(count)"]
+                + [before.current, before.peak, after.peak].map { String(format: "%.1f", Double($0) / 1048576) })
+        }
         var work: [(name: String, body: () throws -> Void)]
         if shape.decomposes {
-            let entries = reader.entries.map(Self.decomposed)
-            work = [("representability", { _ = try ArchiveRepresentability.validateRepresentability(entries: entries, format: format) }),
-                    ("inspect", { try ArchiveRewriter.probe(entries: entries, format: format) })]
+            work = [("representability", { _ = try ArchiveRepresentability.validateRepresentability(entries: decomposed, format: format) })]
         } else {
             work = [("representability", {
                 _ = try ArchiveRepresentability.validateRepresentability(entries: reader.entries, format: format, reader: reader)
@@ -82,20 +95,9 @@ final class CapabilityScaleProbeTests: XCTestCase {
                          ("reason", { XCTAssertNil(model.rewriteReason(entries: reader.entries)) }),
                          ("assess", { XCTAssertEqual(SevenZipUpdater.assess(reader: reader)?.updatable, true) })]
             }
-            work.append(("inspect", {
-                try ArchiveRewriter.probe(reader: reader, format: format)
-                if format == .sevenZip { XCTAssertEqual(SevenZipUpdater.assess(reader: reader)?.updatable, true) }
-            }))
         }
+        work.append(("inspect", inspect))
         if let stages { work.removeAll { !stages.contains($0.name) } }
-        // peak は process の最大値なので、書庫を一つだけ選び、書庫を作り終えた後の process で読む。
-        if let inspect = work.first(where: { $0.name == "inspect" }) {
-            let before = try Self.footprint()
-            try autoreleasepool { try inspect.body() }
-            let after = try Self.footprint()
-            ScaleProbe.report(tag: "CAPABILITY-SCALE-MEMORY", columns: [shape.name, "\(count)"]
-                + [before.current, before.peak, after.peak].map { String(format: "%.1f", Double($0) / 1048576) })
-        }
         var samples = [[Double]](repeating: [], count: work.count)
         // 一巡目は捨て、以後は工程を交互に測る。
         for round in 0...max(1, repeats) {
