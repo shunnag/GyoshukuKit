@@ -5,15 +5,12 @@ import XCTest
 final class Bzip2BlockScannerBenchmarkTests: XCTestCase {
     func testThroughput() throws {
         try OptInGate.flag("GYOSHUKU_BZIP2_BENCHMARK")
-        #if DEBUG
-        XCTFail("Run Bzip2BlockScannerBenchmarkTests with -c release")
-        #else
-        let environment = ProcessInfo.processInfo.environment
-        let repeats = max(1, Int(environment["GYOSHUKU_BZIP2_BENCHMARK_REPEATS"] ?? "20") ?? 20)
+        guard CodecBenchmark.requireRelease() else { return }
+        let repeats = CodecBenchmark.repeats("GYOSHUKU_BZIP2_BENCHMARK_REPEATS", default: 20)
         let inputs = [
             ("text", LZMAEncoderCorpus.text(size: 4 << 20)),
             ("alternating", Data((0..<(4 << 20)).map { UInt8($0 & 1) })),
-            ("runs127", Data((0..<(4 << 20)).map { UInt8(($0 / 127) & 0xFF) })),
+            ("runs127", CodecBenchmark.runs127(size: 4 << 20)),
             ("repeated", Data(repeating: 0x5A, count: 4 << 20)),
             ("random", TestCorpus.random(4 << 20)),
         ]
@@ -21,12 +18,9 @@ final class Bzip2BlockScannerBenchmarkTests: XCTestCase {
         for (name, input) in inputs {
             for level in [1, 9] {
                 var expectedBlocks: Int?
-                var durations: [Double] = []
-                for _ in 0..<repeats {
+                let result = CodecBenchmark.measure(repeats: repeats) { _ in
                     var scanner = Bzip2BlockScanner(level: level)
-                    let start = ProcessInfo.processInfo.systemUptime
-                    let cut = scanner.scan(input, target: Int.max)
-                    durations.append(ProcessInfo.processInfo.systemUptime - start)
+                    let (cut, seconds) = CodecBenchmark.timed { scanner.scan(input, target: Int.max) }
                     XCTAssertNil(cut)
                     XCTAssertEqual(scanner.position, input.count)
                     if let expectedBlocks {
@@ -34,14 +28,11 @@ final class Bzip2BlockScannerBenchmarkTests: XCTestCase {
                     } else {
                         expectedBlocks = scanner.finalBlockCount
                     }
+                    return seconds
                 }
-                let sorted = durations.sorted()
-                let best = sorted[0], median = sorted[sorted.count / 2]
-                TestSupport.report(String(format: "BZIP2-SCAN\t%@\t%d\t%d\t%.9f\t%.3f\t%.9f\t%.3f",
-                    name, level, expectedBlocks ?? 0, best, Double(input.count) / 1_000_000 / best,
-                    median, Double(input.count) / 1_000_000 / median))
+                CodecBenchmark.row(tag: "BZIP2-SCAN", columns: [name, "\(level)", "\(expectedBlocks ?? 0)"], bytes: input.count,
+                                   best: result.best, median: result.median, secondsDigits: 9)
             }
         }
-        #endif
     }
 }

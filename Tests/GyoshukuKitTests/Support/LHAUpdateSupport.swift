@@ -15,7 +15,7 @@ enum LHAUpdateSupport {
         let item = try XCTUnwrap(manifest.fixtures.first { $0.name == name })
         let data = try XCTUnwrap(Data(base64Encoded: Data(contentsOf: fixtureRoot.appendingPathComponent(item.file)), options: .ignoreUnknownCharacters))
         XCTAssertEqual(data.count, item.size)
-        XCTAssertEqual(SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(), item.sha256)
+        XCTAssertEqual(data.sha256Hex, item.sha256)
         let url = root.appendingPathComponent(name + ".lzh")
         try data.write(to: url)
         if item.storage == "sparse-prefix" {

@@ -5,13 +5,6 @@ import XCTest
 @testable import GyoshukuKit
 
 final class TarUpdaterDifferentialTests: XCTestCase {
-    private struct Random {
-        var state: UInt64 = 0x70a8e122
-        mutating func next(_ upper: Int) -> Int {
-            state = state &* 6364136223846793005 &+ 1442695040888963407
-            return Int(state >> 32) % upper
-        }
-    }
     private struct Member {
         var name: String
         var directory = false
@@ -23,19 +16,19 @@ final class TarUpdaterDifferentialTests: XCTestCase {
     func testSeededArchivesAndOperationOrdersAgainstIndependentModelAndRewriter() throws {
         let iterations = OptInGate.integer("GYOSHUKU_TAR_DIFF_ITERATIONS", default: 300)
         let root = try TestSupport.directory("p2-differential")
-        var random = Random()
+        var random = TestCorpus.LCG(state: 0x70a8e122)
         for iteration in 0..<iterations {
             let directory = try TestSupport.work(in: root)
             defer { try? FileManager.default.removeItem(at: directory) }
             var members: [Member] = []
             var targets: [Int] = []
-            for index in 0..<(10 + random.next(291)) {
+            for index in 0..<(10 + random.next(below: 291)) {
                 var member = Member(name: "file-\(index)")
                 if index % 29 == 0 { member.name += "-cafe\u{301}" }
                 if index % 31 == 0 { member.name += String(repeating: "x", count: 120) }
-                if random.next(12) == 0 { member.name += "/"; member.directory = true }
-                else if !targets.isEmpty, random.next(5) == 0 { member.target = targets[random.next(targets.count)] }
-                else { member.data = Data(repeating: UInt8(random.next(255)), count: random.next(2000)) }
+                if random.next(below: 12) == 0 { member.name += "/"; member.directory = true }
+                else if !targets.isEmpty, random.next(below: 5) == 0 { member.target = targets[random.next(below: targets.count)] }
+                else { member.data = Data(repeating: UInt8(random.next(below: 255)), count: random.next(below: 2000)) }
                 if !member.directory { targets.append(index) }
                 members.append(member)
             }
@@ -73,9 +66,9 @@ final class TarUpdaterDifferentialTests: XCTestCase {
             var removed: Set<Int> = []
             var renamed: [Int: String] = [:]
             var additions: [Member] = []
-            for step in 0..<(3 + random.next(30)) {
-                let index = random.next(members.count)
-                switch random.next(3) {
+            for step in 0..<(3 + random.next(below: 30)) {
+                let index = random.next(below: members.count)
+                switch random.next(below: 3) {
                 case 0:
                     edits.append(.remove(index)); removed.insert(index); renamed.removeValue(forKey: index)
                 case 1:
@@ -84,7 +77,7 @@ final class TarUpdaterDifferentialTests: XCTestCase {
                         edits.append(.rename(index, name)); renamed[index] = name
                     }
                 default:
-                    let item = Member(name: "add-\(step)", data: Data(repeating: UInt8(step), count: random.next(1600)))
+                    let item = Member(name: "add-\(step)", data: Data(repeating: UInt8(step), count: random.next(below: 1600)))
                     additions.append(item); edits.append(.add(item.name, item.data))
                 }
             }

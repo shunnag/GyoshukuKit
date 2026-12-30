@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 import KaitoKit
@@ -49,10 +48,6 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
         return try Data(contentsOf: url)
     }
 
-    private func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
     /// 1 MiB の片を一本の `Bits` で続けて圧縮した本文。縮まなくても最後まで圧縮する。
     private func stream(_ data: Data, _ configuration: LH5Encoder.Configuration) throws -> Data {
         var bits = LH5Encoder.Bits()
@@ -92,7 +87,7 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
             let entry = try LHARecords.Entry(name: item.name, mode: 0o100644, size: UInt64(size), date: TestSupport.date)
             let member = try entry.header(method: difference < 0 ? method.headerMethod : "-lh0-", packedSize: UInt32(payload.count),
                                           crc: LHACRC16.update(0, item.data)) + payload
-            XCTAssertEqual(self.digest(member), digest, label)
+            XCTAssertEqual(member.sha256Hex, digest, label)
             let options = WriterOptions(lhaMethod: method)
             for route in Route.allCases {
                 XCTAssertTrue(try write([item, after], options: options, route: route, in: root) == member + last, "\(label), \(route)")
@@ -127,7 +122,7 @@ final class LHAEntryDirectEncodeTests: XCTestCase {
         for (method, level, digest) in cases {
             let label = "\(method), level=\(level)", options = WriterOptions(lhaMethod: method, lhaLevel: level)
             let expected = try write(items, options: options, route: .serial, in: root)
-            XCTAssertEqual(self.digest(expected), digest, label)
+            XCTAssertEqual(expected.sha256Hex, digest, label)
             let members = try LHABytes(expected).members
             let compressed = method.headerMethod
             XCTAssertEqual(members.map(\.method), ["-lh0-", compressed, "-lh0-", "-lhd-", compressed, "-lh0-", compressed], label)

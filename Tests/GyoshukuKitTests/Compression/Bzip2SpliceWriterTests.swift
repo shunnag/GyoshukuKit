@@ -260,7 +260,7 @@ final class Bzip2SpliceWriterTests: XCTestCase {
             }
         }
         defer { for _ in 0..<8 { release.signal() } }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<4 { try await TestSupport.wait(started) }
         XCTAssertEqual(activity.withLock { $0.peak }, 4)
         for _ in 0..<8 { release.signal() }
         try await task.value
@@ -297,7 +297,7 @@ final class Bzip2SpliceWriterTests: XCTestCase {
                 }
                 defer { for _ in 0..<2 { release.signal() } }
                 // 二つのcodecを同時に止め、取消し時にはまだ実行中であることを検査する。
-                for _ in 0..<2 { try await LZMA2ChunkPipelineTests.wait(started) }
+                for _ in 0..<2 { try await TestSupport.wait(started) }
                 // 両形式とも大項目はadd中にcodecを完結するので、codec待ちでaddはまだ戻らない。
                 XCTAssertFalse(added.withLock { $0 })
                 let begin = ContinuousClock.now
@@ -307,7 +307,7 @@ final class Bzip2SpliceWriterTests: XCTestCase {
                 XCTAssertLessThan(begin.duration(to: .now), .milliseconds(250))
                 XCTAssertEqual(completed.wait(timeout: .now()), .timedOut)
                 for _ in 0..<2 { release.signal() }
-                for _ in 0..<active.withLock({ $0 }) { try await LZMA2ChunkPipelineTests.wait(completed) }
+                for _ in 0..<active.withLock({ $0 }) { try await TestSupport.wait(completed) }
             }
         }
     }
@@ -332,7 +332,7 @@ final class Bzip2SpliceWriterTests: XCTestCase {
             }
         }
         defer { for _ in 0..<4 { release.signal() } }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<4 { try await TestSupport.wait(started) }
         let begin = ContinuousClock.now
         task.cancel()
         do { try await task.value; XCTFail("cancelled solid writer succeeded") }
@@ -341,7 +341,7 @@ final class Bzip2SpliceWriterTests: XCTestCase {
         XCTAssertEqual(completed.wait(timeout: .now()), .timedOut)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("archive.7z").path))
         for _ in 0..<4 { release.signal() }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(completed) }
+        for _ in 0..<4 { try await TestSupport.wait(completed) }
     }
 
     func testSingleSixteenMiBEntriesUseTwelveCodecsFullSize() async throws {
@@ -378,7 +378,7 @@ final class Bzip2SpliceWriterTests: XCTestCase {
                 }
             }
             defer { for _ in 0..<64 { release.signal() } }
-            for _ in 0..<12 { try await LZMA2ChunkPipelineTests.wait(started) }
+            for _ in 0..<12 { try await TestSupport.wait(started) }
             XCTAssertEqual(activity.withLock { $0.peak }, 12)
             for _ in 0..<64 { release.signal() }
             try await task.value
@@ -398,14 +398,14 @@ final class Bzip2SpliceWriterTests: XCTestCase {
         })
         defer { for _ in 0..<2 { release.signal() } }
         try encoder.write(TestCorpus.random(210_013), finish: false) { _ in XCTFail("early output") }
-        for _ in 0..<2 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<2 { try await TestSupport.wait(started) }
         let begin = ContinuousClock.now
         encoder.abandon()
         XCTAssertLessThan(begin.duration(to: .now), .milliseconds(250))
         XCTAssertEqual(encoder.pendingInputBytes, 0)
         XCTAssertThrowsError(try encoder.write(Data(), finish: true) { _ in XCTFail("late output") })
         for _ in 0..<2 { release.signal() }
-        for _ in 0..<2 { try await LZMA2ChunkPipelineTests.wait(completed) }
+        for _ in 0..<2 { try await TestSupport.wait(completed) }
         XCTAssertEqual(encoder.pendingInputBytes, 0)
     }
 }

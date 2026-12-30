@@ -1,19 +1,13 @@
 import Foundation
-import Darwin
 import XCTest
 @testable import GyoshukuKit
 
 /// レベル追加前に固定した Apple 経路の書庫。fixture は再生成しない。
 final class LZMAWriterDefaultOutputTests: XCTestCase {
+    // ZIP の DOS timestamp はローカル時刻なので、fixture 生成時の JST に揃える。
+    override func invokeTest() { TestSupport.withTimeZone("Asia/Tokyo") { super.invokeTest() } }
+
     func testNilLevelMatchesFrozenArchives() throws {
-        // ZIP の DOS timestamp はローカル時刻なので、fixture 生成時の JST に揃える。
-        let originalZone = ProcessInfo.processInfo.environment["TZ"]
-        setenv("TZ", "Asia/Tokyo", 1)
-        NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let originalZone { setenv("TZ", originalZone, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
         let directory = try TestSupport.directory("lzma-writer-default")
         for (format, suffix) in [(ArchiveFormat.tarXZ, "tar.xz"), (.sevenZip, "7z"), (.zip, "zip")] {
             for threads in [1, 4] {

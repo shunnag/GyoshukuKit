@@ -177,7 +177,7 @@ final class LZMAMultithreadedFinderTests: XCTestCase {
                 }
             }
         }
-        try await LZMA2ChunkPipelineTests.wait(started)
+        try await TestSupport.wait(started)
         let start = ProcessInfo.processInfo.systemUptime
         task.cancel()
         do { try await task.value; XCTFail("取消しが成功した") }

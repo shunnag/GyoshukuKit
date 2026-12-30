@@ -4,7 +4,7 @@ import XCTest
 
 final class FilterSpeedDifferentialTests: XCTestCase {
     func testDeltaEveryDistanceAndRandomTinyPushes() {
-        var random = Random(seed: 0xDE17_A)
+        var random = TestCorpus.XorShift64(state: 0xDE17_A)
         let input = random.data(2053)
         for distance in 1...256 {
             compareFilter(.delta(distance), input: input, random: &random)
@@ -16,7 +16,7 @@ final class FilterSpeedDifferentialTests: XCTestCase {
     }
 
     func testBCJX86DenseBranchesAndOddStartOffsets() {
-        var random = Random(seed: 0x86BC_0123)
+        var random = TestCorpus.XorShift64(state: 0x86BC_0123)
         var dense = Data()
         for _ in 0..<4000 {
             // 重なった E8/E9、符号 byte 0/FF、変換を拒否する上位 byte を混ぜる。
@@ -35,7 +35,7 @@ final class FilterSpeedDifferentialTests: XCTestCase {
     }
 
     func testBCJARM64DenseBLADRPAndOddStartOffsets() {
-        var random = Random(seed: 0xA64B_C)
+        var random = TestCorpus.XorShift64(state: 0xA64B_C)
         var dense = Data()
         for index in 0..<6000 {
             let immediate = UInt32(truncatingIfNeeded: random.next())
@@ -57,7 +57,7 @@ final class FilterSpeedDifferentialTests: XCTestCase {
     }
 
     func testLHACRC16RandomLengthsAlignmentsAndInitialValues() {
-        var random = Random(seed: 0xC16_1234)
+        var random = TestCorpus.XorShift64(state: 0xC16_1234)
         let storage = random.data(16_400)
         let lengths = Array(0...40) + [63, 64, 65, 255, 256, 257, 4095, 4096, 4097, 16_384]
             + (0..<100).map { _ in Int(random.next() % 16_385) }
@@ -82,7 +82,7 @@ final class FilterSpeedDifferentialTests: XCTestCase {
     }
 
     func testLH5BitsAppendEveryRemainderAndWordBoundary() {
-        var random = Random(seed: 0xB175_5678)
+        var random = TestCorpus.XorShift64(state: 0xB175_5678)
         let lengths = Array(0...25) + [31, 32, 33, 63, 64, 65, 255, 1025, 65_537]
         for leading in 0...7 {
             for trailing in 0...7 {
@@ -115,7 +115,7 @@ final class FilterSpeedDifferentialTests: XCTestCase {
     }
 
     func testLZWMaxbits12Through16TextRandomAndClearWithPushSplits() throws {
-        var random = Random(seed: 0x12_16_2A)
+        var random = TestCorpus.XorShift64(state: 0x12_16_2A)
         let text = Data(String(repeating: "Swift LZW 辞書、幅変更、CLEAR と bit group の比較。0123456789\n", count: 1800).utf8)
         let noise = random.data(524_291)
         let repeated = Data(repeating: 0x63, count: 65_537)
@@ -171,7 +171,7 @@ final class FilterSpeedDifferentialTests: XCTestCase {
         0x9000_0000 | (immediate & 3) << 29 | ((immediate >> 2) & 0x7_FFFF) << 5 | register
     }
 
-    private func compareFilter(_ filter: SevenZipWriteFilter, input: Data, random: inout Random, exhaustive: Bool = false) {
+    private func compareFilter(_ filter: SevenZipWriteFilter, input: Data, random: inout TestCorpus.XorShift64, exhaustive: Bool = false) {
         let whole = ReferenceSevenZipFilterEncoder(filter).push(input, final: true)
         let policies = exhaustive ? Array(1...max(1, input.count)) : [1, 4, 509, max(1, input.count)]
         for maximum in policies {
@@ -191,17 +191,6 @@ final class FilterSpeedDifferentialTests: XCTestCase {
             XCTAssertEqual(bytes, reference.push(Data(), final: true))
             output.append(bytes)
             XCTAssertEqual(output, whole, "\(filter), maximum=\(maximum), count=\(input.count)")
-        }
-    }
-
-    private struct Random {
-        var seed: UInt64
-        mutating func next() -> UInt64 {
-            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
-            return seed
-        }
-        mutating func data(_ count: Int) -> Data {
-            Data((0..<count).map { _ in UInt8(truncatingIfNeeded: next()) })
         }
     }
 }

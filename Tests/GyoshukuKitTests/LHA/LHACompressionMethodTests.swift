@@ -18,8 +18,7 @@ final class LHACompressionMethodTests: XCTestCase {
     private func verifyMethodsAndLevels(full: Bool) throws {
         let long = longDistanceInput()
         let line = Data("LHA static Huffman text 日本語\n".utf8)
-        var text = Data()
-        while text.count < 1 << 20 { text.append(line.prefix((1 << 20) - text.count)) }
+        let text = TestCorpus.repeating(pattern: line, size: 1 << 20)
         let items: [ExpectedEntry] = [
             .init(name: "empty"), .init(name: "one", data: Data([0x9F])),
             .init(name: "text.txt", data: text), .init(name: "random.bin", data: LHATestSupport.random(64 << 10)),

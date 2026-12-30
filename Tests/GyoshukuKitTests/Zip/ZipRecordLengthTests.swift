@@ -37,7 +37,7 @@ final class ZipRecordLengthTests: XCTestCase {
                 let digest = SHA256.hash(data: try Data(contentsOf: output, options: .mappedIfSafe))
                 ScaleProbe.report(tag: "ZIP-APPEND", columns: [name, "\(round)", "\(count)"]
                     + [opened - start, added - opened, end - added].map { String(format: "%.3f", $0 * 1000) }
-                    + [digest.map { String(format: "%02x", $0) }.joined()])
+                    + [digest.hex])
                 try FileManager.default.removeItem(at: output)
             }
         }
@@ -304,11 +304,8 @@ final class ZipRecordLengthTests: XCTestCase {
         check(Self.field(0x9901, Data(count: 3), length: 4) + wide, "overrun into the next field")
         check(wide + Self.field(0x9901, length: 30), "match before a malformed tail")
 
-        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
-        func random(_ bound: Int) -> Int {
-            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return Int(state >> 33) % bound
-        }
+        var generator = TestCorpus.LCG(state: 0x9E37_79B9_7F4A_7C15)
+        func random(_ bound: Int) -> Int { Int(generator.next() >> 33) % bound }
         for round in 0..<5_000 {
             var extra = Data()
             for _ in 0..<random(5) {
@@ -347,16 +344,12 @@ final class ZipRecordLengthTests: XCTestCase {
 
     /// process の時間帯を順に切り替えて `body` を呼び、終わりに元へ戻す。
     private func withProcessTimeZones(_ names: [String], _ body: (String) throws -> Void) rethrows {
-        let previous = getenv("TZ").map { String(cString: $0) }
-        defer {
-            if let previous { setenv("TZ", previous, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
-        for name in names {
-            setenv("TZ", name, 1)
-            NSTimeZone.resetSystemTimeZone()
-            XCTAssertEqual(TimeZone.current.identifier, name)
-            try body(name)
+        try TestSupport.withTimeZone(names[0]) {
+            for name in names {
+                TestSupport.setTimeZone(name)
+                XCTAssertEqual(TimeZone.current.identifier, name)
+                try body(name)
+            }
         }
     }
 

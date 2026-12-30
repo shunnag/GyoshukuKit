@@ -465,7 +465,7 @@ final class SegmentedRelocationTests: XCTestCase {
                 }) {}
                 try result.close()
                 let times = [edited - start, commit, statistics?.packsSeconds ?? (commit - checked), checked].map { String(format: "%.3f", $0 * 1000) }
-                let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+                let digest = hash.finalize().hex
                 ScaleProbe.report(tag: "RELOCATED-APPEND", columns: [format, operation, "\(round)", "\(size)"] + times
                     + ["\(writes.bytes)", strategy, "\(length)", digest])
                 try FileManager.default.removeItem(at: output)

@@ -23,7 +23,7 @@ final class LZMA2ChunkPipelineTests: XCTestCase {
             return emitted
         }
         defer { for _ in 0..<4 { release.signal() } }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<4 { try await TestSupport.wait(started) }
         for _ in 0..<4 { release.signal() }
         let emitted = try await task.value
         XCTAssertEqual(emitted, Array(0..<5))
@@ -56,9 +56,9 @@ final class LZMA2ChunkPipelineTests: XCTestCase {
             return emitted
         }
         defer { release.signal() }
-        for _ in 0..<3 { try await LZMA2ChunkPipelineTests.wait(started) }
-        for _ in 0..<2 { try await LZMA2ChunkPipelineTests.wait(laterFinished) }
-        try await LZMA2ChunkPipelineTests.wait(submitting)
+        for _ in 0..<3 { try await TestSupport.wait(started) }
+        for _ in 0..<2 { try await TestSupport.wait(laterFinished) }
+        try await TestSupport.wait(submitting)
         try await Task.sleep(for: .milliseconds(75))
         XCTAssertEqual(returned.wait(timeout: .now()), .timedOut)
         XCTAssertEqual(started.wait(timeout: .now()), .timedOut)
@@ -90,7 +90,7 @@ final class LZMA2ChunkPipelineTests: XCTestCase {
             return emitted
         }
         defer { release.signal() }
-        try await LZMA2ChunkPipelineTests.wait(failed)
+        try await TestSupport.wait(failed)
         release.signal()
         let emitted = try await task.value
         XCTAssertEqual(emitted, [0])
@@ -110,31 +110,16 @@ final class LZMA2ChunkPipelineTests: XCTestCase {
         weakPipeline = pipeline
         try pipeline!.submit(Data([1]), tag: 1) { _, _ in XCTFail("unexpected emission") }
         defer { release.signal() }
-        try await LZMA2ChunkPipelineTests.wait(started)
+        try await TestSupport.wait(started)
         pipeline!.abandon()
         pipeline = nil
         XCTAssertNil(weakPipeline)
         XCTAssertEqual(completed.wait(timeout: .now()), .timedOut)
         release.signal()
-        try await LZMA2ChunkPipelineTests.wait(completed)
+        try await TestSupport.wait(completed)
     }
 
     private static func result(_ input: Data) -> XZLZMA2 {
         XZLZMA2(payload: input + Data([0]), properties: 0, uncompressedSize: UInt64(input.count), payloadOffset: 0)
-    }
-
-    static func wait(_ semaphore: DispatchSemaphore) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !hasSignal(semaphore) {
-            guard ContinuousClock.now < deadline else {
-                XCTFail("worker did not reach the expected stage")
-                throw CocoaError(.executableRuntimeMismatch)
-            }
-            try await Task.sleep(for: .milliseconds(1))
-        }
-    }
-
-    private static func hasSignal(_ semaphore: DispatchSemaphore) -> Bool {
-        semaphore.wait(timeout: .now()) == .success
     }
 }

@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 import KaitoKit
@@ -146,10 +145,6 @@ final class SourceReadTests: XCTestCase {
         }
     }
 
-    private static func hash(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
     private final class Log { var writes: [Int] = [] }
 
     /// 出力を直接開き、失敗の後も出力を消さない形式ごとの writer を使う。first は先に追加して待たせる項目の大きさ。
@@ -188,15 +183,15 @@ final class SourceReadTests: XCTestCase {
                 try writer.finishAdditions(didEmit: { emitted.append($0) })
                 try writer.flushOutput()
             }
-            return "\(emitted) \(describe(drained)) \(observe()) \(hash(try Data(contentsOf: url))) \(log.writes)"
+            return "\(emitted) \(describe(drained)) \(observe()) \(try Data(contentsOf: url).sha256Hex) \(log.writes)"
         }
     }
 
     /// 完成した書庫の SHA-256。圧縮した byte を system が決める Apple Archive は、展開した中身で比べる。
     private static func contents(of url: URL, isApple: Bool) throws -> String {
-        guard isApple else { return hash(try Data(contentsOf: url)) }
+        guard isApple else { return try Data(contentsOf: url).sha256Hex }
         let reader = try ArchiveReader.open(url: url)
-        return try reader.entries.map { "\($0.name) \(hash(try reader.read($0)))" }.joined(separator: ",")
+        return try reader.entries.map { "\($0.name) \(try reader.read($0).sha256Hex)" }.joined(separator: ",")
     }
 
     private static func zip(_ url: URL, _ options: WriterOptions, item: String = "item") throws -> Target {
@@ -228,7 +223,7 @@ final class SourceReadTests: XCTestCase {
             let encoder = try SevenZipFolderEncoder.encode(size: UInt64(size), options: options, chunkSize: 600_001,
                                                            aes: nil, filter: filter, read: read, write: { packed.append($0) })
             sizes = "\(encoder.compressedSize)/\(encoder.packedSize)"
-        }, observe: { "\(packed.count)" }, settle: { _ in "\(hash(packed)) \(sizes)" })
+        }, observe: { "\(packed.count)" }, settle: { _ in "\(packed.sha256Hex) \(sizes)" })
     }
 
     private static let sizes = [0, 1, chunk, chunk + 1, 600_001]
@@ -360,37 +355,32 @@ final class SourceReadTests: XCTestCase {
 
     func testEveryLoopKeepsRequestsErrorsAndOutput() async throws {
         // ZIP の DOS timestamp を digest を採った時の JST に揃える。
-        let originalZone = getenv("TZ").map { String(cString: $0) }
-        setenv("TZ", "Asia/Tokyo", 1)
-        NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let originalZone { setenv("TZ", originalZone, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
-        let root = try TestSupport.directory("source-read")
-        defer { try? FileManager.default.removeItem(at: root) }
-        var changed: [String] = []
-        for route in Self.zipRoutes + Self.tarRoutes + Self.lhaRoutes + Self.sevenZipRoutes + Self.sevenZipFolderRoutes {
-            var record: [String] = []
-            for size in route.sizes {
-                let first = min(Self.chunk, route.pieces(size).first ?? 0)
-                for fault in Fault.allCases where fault.applies(to: size, first: first) {
-                    record.append(try await EntryCompressionConfiguration.$testingInputLimit.withValue(route.inputLimit) {
-                        try await EncryptionPrimitives.$testingRandomBytes.withValue({ Data(repeating: 0x17, count: $0) }) {
-                            try await Self.run(route, size: size, fault: fault, in: root)
-                        }
-                    })
+        try await TestSupport.withTimeZone("Asia/Tokyo") {
+            let root = try TestSupport.directory("source-read")
+            defer { try? FileManager.default.removeItem(at: root) }
+            var changed: [String] = []
+            for route in Self.zipRoutes + Self.tarRoutes + Self.lhaRoutes + Self.sevenZipRoutes + Self.sevenZipFolderRoutes {
+                var record: [String] = []
+                for size in route.sizes {
+                    let first = min(Self.chunk, route.pieces(size).first ?? 0)
+                    for fault in Fault.allCases where fault.applies(to: size, first: first) {
+                        record.append(try await EntryCompressionConfiguration.$testingInputLimit.withValue(route.inputLimit) {
+                            try await EncryptionPrimitives.$testingRandomBytes.withValue({ Data(repeating: 0x17, count: $0) }) {
+                                try await Self.run(route, size: size, fault: fault, in: root)
+                            }
+                        })
+                    }
+                }
+                let digest = Data(record.joined(separator: "\n").utf8).sha256Hex
+                TestSupport.report("SOURCE-READ \"\(route.name)\": \"\(digest)\"")
+                if digest != Self.digests[route.name] {
+                    TestSupport.report(record.map { "SOURCE-READ-CASE \(route.name): \($0)" }.joined(separator: "\n"))
+                    changed.append(route.name)
                 }
             }
-            let digest = Self.hash(Data(record.joined(separator: "\n").utf8))
-            TestSupport.report("SOURCE-READ \"\(route.name)\": \"\(digest)\"")
-            if digest != Self.digests[route.name] {
-                TestSupport.report(record.map { "SOURCE-READ-CASE \(route.name): \($0)" }.joined(separator: "\n"))
-                changed.append(route.name)
-            }
+            // main thread の外で続けて起こした失敗は、XCTest が一部を記録しないことがあるので、一度にまとめて報告する。
+            XCTAssertEqual(changed, [], "記録が変わった形式がある")
         }
-        // main thread の外で続けて起こした失敗は、XCTest が一部を記録しないことがあるので、一度にまとめて報告する。
-        XCTAssertEqual(changed, [], "記録が変わった形式がある")
     }
 
     /// 一つの項目を読ませ、要求と結果を写しの loop と比べて、記録の一行を返す。

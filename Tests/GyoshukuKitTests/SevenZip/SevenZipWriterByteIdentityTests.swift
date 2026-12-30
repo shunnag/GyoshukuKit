@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Darwin
 import Synchronization
 import XCTest
@@ -39,7 +38,7 @@ final class SevenZipWriterByteIdentityTests: XCTestCase {
                     try writer.add(data: Data("日本語".utf8), as: "日本語", modificationDate: TestSupport.date)
                     try writer.finish()
                 }
-                let hash = SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+                let hash = try Data(contentsOf: url).sha256Hex
                 XCTAssertEqual(hash, expected[mode], "mode=\(mode), threads=\(threads)")
             }
         }

@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Darwin
 import Synchronization
 import XCTest
@@ -45,8 +44,8 @@ final class BatchLargeFileTests: XCTestCase {
                 }
             }
             defer { for _ in 0..<32 { release.signal() } }
-            try await LZMA2ChunkPipelineTests.wait(started)
-            try await LZMA2ChunkPipelineTests.wait(started)
+            try await TestSupport.wait(started)
+            try await TestSupport.wait(started)
             XCTAssertEqual(pending.withLock { $0 }, 2)
             XCTAssertGreaterThanOrEqual(activity.withLock { $0.peak }, 2)
             for _ in 0..<32 { release.signal() }
@@ -57,39 +56,34 @@ final class BatchLargeFileTests: XCTestCase {
 
     func testParallelPieceByteIdentityAgainstBranchAndItemAPI() throws {
         // ZIP の DOS timestamp を固定ハッシュ取得時の JST に揃える。
-        let originalZone = getenv("TZ").map { String(cString: $0) }
-        setenv("TZ", "Asia/Tokyo", 1)
-        NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let originalZone { setenv("TZ", originalZone, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
-        let root = try TestSupport.directory("batch-piece-branch-identity")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let items = try inputs(root, sizes: [128 << 10, 128 << 10, (17 << 20) + 1])
-        for item in items { XCTAssertEqual(chmod(item.sourceURL!.path, 0o644), 0) }
-        for format: ArchiveFormat in [.zip, .sevenZip] {
-            var expected: Data?
-            for threads in [1, 4, 16, 36] {
-                for batch in [false, true] {
-                    try B.resetDates(items)
-                    let output = root.appendingPathComponent("archive")
-                    let options = WriterOptions(compressionMethod: .xz, sevenZipMethod: .bzip2,
-                        bzip2Level: 1, useCompressionHeuristic: false, compressionThreads: threads)
-                    let writer = try ArchiveWriter.create(url: output, format: format, options: options)
-                    if batch { try writer.add(items, events: { _ in }) } else { try B.singles(writer, items) }
-                    try writer.finish()
-                    let bytes = try Data(contentsOf: output)
-                    if let expected { XCTAssertTrue(bytes == expected, "\(format), t=\(threads), batch=\(batch)") }
-                    else {
-                        expected = bytes
-                        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-                        // 0a40b74 の一括・項目API、threads 1/4/16/36で取得した固定出力。
-                        XCTAssertEqual(digest, format == .zip
-                            ? "ca8bbf7a9cbee81d48cf74dee486e289a616291cb070fc236626a8dc261ae4b3"
-                            : "bc1567e3e8d44be807cb3df02cce4eaf673ae76f18b95f52d1988aadaed9b2a8")
+        try TestSupport.withTimeZone("Asia/Tokyo") {
+            let root = try TestSupport.directory("batch-piece-branch-identity")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let items = try inputs(root, sizes: [128 << 10, 128 << 10, (17 << 20) + 1])
+            for item in items { XCTAssertEqual(chmod(item.sourceURL!.path, 0o644), 0) }
+            for format: ArchiveFormat in [.zip, .sevenZip] {
+                var expected: Data?
+                for threads in [1, 4, 16, 36] {
+                    for batch in [false, true] {
+                        try B.resetDates(items)
+                        let output = root.appendingPathComponent("archive")
+                        let options = WriterOptions(compressionMethod: .xz, sevenZipMethod: .bzip2,
+                            bzip2Level: 1, useCompressionHeuristic: false, compressionThreads: threads)
+                        let writer = try ArchiveWriter.create(url: output, format: format, options: options)
+                        if batch { try writer.add(items, events: { _ in }) } else { try B.singles(writer, items) }
+                        try writer.finish()
+                        let bytes = try Data(contentsOf: output)
+                        if let expected { XCTAssertTrue(bytes == expected, "\(format), t=\(threads), batch=\(batch)") }
+                        else {
+                            expected = bytes
+                            let digest = bytes.sha256Hex
+                            // 0a40b74 の一括・項目API、threads 1/4/16/36で取得した固定出力。
+                            XCTAssertEqual(digest, format == .zip
+                                ? "ca8bbf7a9cbee81d48cf74dee486e289a616291cb070fc236626a8dc261ae4b3"
+                                : "bc1567e3e8d44be807cb3df02cce4eaf673ae76f18b95f52d1988aadaed9b2a8")
+                        }
+                        try FileManager.default.removeItem(at: output)
                     }
-                    try FileManager.default.removeItem(at: output)
                 }
             }
         }
@@ -198,9 +192,7 @@ final class BatchLargeFileTests: XCTestCase {
         try sizes.enumerated().map { index, size in
             let file = root.appendingPathComponent("input-\(index)")
             let seed = Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 * 13 + index) })
-            var data = Data(); data.reserveCapacity(size)
-            while data.count < size { data.append(seed.prefix(min(seed.count, size - data.count))) }
-            try data.write(to: file)
+            try TestCorpus.repeating(pattern: seed, size: size).write(to: file)
             try S.timestamp(file)
             return .init(path: "file-\(index)", source: .contents(of: file))
         }

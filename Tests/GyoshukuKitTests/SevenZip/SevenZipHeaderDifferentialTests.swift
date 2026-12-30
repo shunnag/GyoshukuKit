@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Synchronization
 import XCTest
 @_spi(SevenZipEditLayout) import KaitoKit
@@ -251,7 +250,7 @@ final class SevenZipHeaderDifferentialTests: XCTestCase {
             XCTAssertEqual(last, 4, label)
             let bytes = try Data(contentsOf: written)
             XCTAssertEqual(try Data(contentsOf: updated), bytes, label)
-            XCTAssertEqual(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(), hash, label)
+            XCTAssertEqual(bytes.sha256Hex, hash, label)
             let model = try XCTUnwrap(SevenZipEditModel.read(SevenZipEditSupport.reader(updated)))
             XCTAssertTrue(model.header.encrypted && !model.header.compressed, label)
             XCTAssertEqual(model.plainHeaderLength > UInt64(IOChunk.size), directories > 1, label)

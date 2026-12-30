@@ -75,8 +75,6 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
         }, position: { sink.position }, write: sink.write)
     }
 
-    private static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
-
     /// spilled は、上限を超えて必ず scratch を作る入力。一つも作られず、後始末の確認が空振りすることを防ぐ。
     private static func assertReleased(_ descriptors: borrowing Mutex<[Int32]>, _ message: String = "", spilled: Bool = false,
                                        file: StaticString = #filePath, line: UInt = #line) {
@@ -102,7 +100,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
                         hasher.update(data: serial)
                     }
                 }
-                let hash = Self.hex(hasher.finalize())
+                let hash = hasher.finalize().hex
                 TestSupport.report("7Z-FOLDER-INPUT one-file \(method) \(hash)")
                 XCTAssertEqual(hash, Self.oneFileHashes["\(method)"], "\(method)")
             }
@@ -125,7 +123,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
                     hasher.update(data: serial)
                 }
             }
-            let hash = Self.hex(hasher.finalize())
+            let hash = hasher.finalize().hex
             TestSupport.report("7Z-FOLDER-INPUT solid \(method) \(hash)")
             XCTAssertEqual(hash, Self.solidHashes["\(method)"], "\(method)")
         }
@@ -242,7 +240,7 @@ final class SevenZipFolderMemoryInputTests: XCTestCase {
                         }
                     }
                 }
-                try await LZMA2ChunkPipelineTests.wait(started)
+                try await TestSupport.wait(started)
                 task.cancel()
                 do { try await task.value; XCTFail("取消しが成功として返った: \(context)") }
                 catch { XCTAssertTrue(error is CancellationError, "\(context): \(error)") }

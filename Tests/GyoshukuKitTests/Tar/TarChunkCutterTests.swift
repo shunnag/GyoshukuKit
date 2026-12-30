@@ -157,9 +157,7 @@ final class TarChunkCutterTests: XCTestCase {
                        limits.piece - 512, limits.piece - 511, 2 * limits.piece + 7]
         let seed = LHATestSupport.random(8192)
         var result = lengths.enumerated().map { index, size in
-            var data = Data()
-            while data.count < size { data.append(seed) }
-            return Item(name: "file-\(index)", data: Data(data.prefix(size)))
+            Item(name: "file-\(index)", data: TestCorpus.repeating(pattern: seed, size: size))
         }
         result += [.init(name: "directory/", data: Data(), mode: 0o40755),
                    .init(name: "link", data: Data("file-0".utf8), mode: 0o120755),
@@ -241,9 +239,7 @@ final class TarChunkCutterTests: XCTestCase {
             for (header, body) in lengths {
                 let start = raw.count
                 let seed = LHATestSupport.random(4096)
-                var data = Data()
-                while data.count < header + body { data.append(seed) }
-                raw.append(data.prefix(header + body))
+                raw.append(TestCorpus.repeating(pattern: seed, size: header + body))
                 members.append((start, start + header, raw.count))
             }
             let eof = raw.count
@@ -277,9 +273,7 @@ final class TarChunkCutterTests: XCTestCase {
             default: ParallelXZCompressor.defaultBlockSize
             }
             let seed = LHATestSupport.random(8192)
-            var raw = Data()
-            while raw.count < size + 137 { raw.append(seed) }
-            raw = Data(raw.prefix(size + 137))
+            let raw = TestCorpus.repeating(pattern: seed, size: size + 137)
             let ranges = [0..<size, size..<raw.count]
             let expected = try serial(raw, ranges: ranges, format: format, rollingDictionary: false)
             let compressor = try compressor(format, small: false)

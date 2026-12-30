@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Darwin
 import Synchronization
 import XCTest
@@ -72,10 +71,8 @@ final class BatchAdditionLongPoleTests: XCTestCase {
         let pattern = LHATestSupport.random(8192) + Data(repeating: 0x61, count: 8192)
         return try (0..<count).map { index in
             let size = index == largeIndex ? (512 << 10) + 7 : multiple && index == 1 ? (256 << 10) : Self.limit / 2
-            var data = Data()
-            while data.count < size { data.append(pattern.prefix(min(pattern.count, size - data.count))) }
             let file = root.appendingPathComponent("source-\(index)")
-            try data.write(to: file)
+            try TestCorpus.repeating(pattern: pattern, size: size).write(to: file)
             XCTAssertEqual(chmod(file.path, 0o644), 0)
             try AdditionProgressTestSupport.timestamp(file)
             return .init(path: "file-\(index)", source: .contents(of: file))
@@ -85,48 +82,43 @@ final class BatchAdditionLongPoleTests: XCTestCase {
     // 小さい入力上限で実際のstream経路を通し、先行を無効にした従来batchとも通知列を比較する。
     func testBytesAndEventsMatchItemAndPreviousBatchAllPositionsAndThreadCounts() throws {
         // ZIP の DOS timestamp を固定ハッシュ取得時の JST に揃える。
-        let originalZone = getenv("TZ").map { String(cString: $0) }
-        setenv("TZ", "Asia/Tokyo", 1)
-        NSTimeZone.resetSystemTimeZone()
-        defer {
-            if let originalZone { setenv("TZ", originalZone, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
-        let root = try TestSupport.directory("batch-lpt-identity")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try EntryCompressionConfiguration.$testingInputLimit.withValue(Self.limit) {
-            for c in Self.cases {
-                for largeIndex in [0, 3, 5] {
-                    let items = try inputs(root, largeIndex: largeIndex)
-                    var expected: Data?
-                    for threads in [1, 4, 16, 36] {
-                        var previousEvents: [ArchiveAdditionEvent] = []
-                        for mode in ["item", "previous", "early"] {
-                            try BatchAdditionTestSupport.resetDates(items)
-                            var options = c.options; options.compressionThreads = threads
-                            let output = root.appendingPathComponent("archive")
-                            let writer = try ArchiveWriter.create(url: output, format: c.format, options: options)
-                            var events: [ArchiveAdditionEvent] = []
-                            if mode == "item" { try BatchAdditionTestSupport.singles(writer, items) }
-                            else {
-                                try ArchiveWriter.$testingDisablesEarlyLongPoles.withValue(mode == "previous") {
-                                    try writer.add(items, events: {
-                                        events.append($0)
-                                        XCTAssertLessThanOrEqual(writer.pendingInputBytes, options.maximumPendingInputBytes(for: c.format))
-                                    })
+        try TestSupport.withTimeZone("Asia/Tokyo") {
+            let root = try TestSupport.directory("batch-lpt-identity")
+            defer { try? FileManager.default.removeItem(at: root) }
+            try EntryCompressionConfiguration.$testingInputLimit.withValue(Self.limit) {
+                for c in Self.cases {
+                    for largeIndex in [0, 3, 5] {
+                        let items = try inputs(root, largeIndex: largeIndex)
+                        var expected: Data?
+                        for threads in [1, 4, 16, 36] {
+                            var previousEvents: [ArchiveAdditionEvent] = []
+                            for mode in ["item", "previous", "early"] {
+                                try BatchAdditionTestSupport.resetDates(items)
+                                var options = c.options; options.compressionThreads = threads
+                                let output = root.appendingPathComponent("archive")
+                                let writer = try ArchiveWriter.create(url: output, format: c.format, options: options)
+                                var events: [ArchiveAdditionEvent] = []
+                                if mode == "item" { try BatchAdditionTestSupport.singles(writer, items) }
+                                else {
+                                    try ArchiveWriter.$testingDisablesEarlyLongPoles.withValue(mode == "previous") {
+                                        try writer.add(items, events: {
+                                            events.append($0)
+                                            XCTAssertLessThanOrEqual(writer.pendingInputBytes, options.maximumPendingInputBytes(for: c.format))
+                                        })
+                                    }
                                 }
+                                XCTAssertLessThanOrEqual(writer.pendingInputBytes, options.maximumPendingInputBytes(for: c.format))
+                                try writer.finish()
+                                let bytes = try Data(contentsOf: output)
+                                let hash = bytes.sha256Hex
+                                let golden = try XCTUnwrap(Self.branchHashes[c.name]?[largeIndex], "missing golden: \(c.name), large=\(largeIndex)")
+                                XCTAssertEqual(hash, golden, "\(c.name), t=\(threads), \(mode)")
+                                if let expected { XCTAssertEqual(bytes, expected, "\(c.name), large=\(largeIndex), t=\(threads), \(mode)") }
+                                else { expected = bytes }
+                                if mode == "previous" { previousEvents = events }
+                                if mode == "early" { XCTAssertEqual(events, previousEvents, "\(c.name), t=\(threads), large=\(largeIndex)") }
+                                try FileManager.default.removeItem(at: output)
                             }
-                            XCTAssertLessThanOrEqual(writer.pendingInputBytes, options.maximumPendingInputBytes(for: c.format))
-                            try writer.finish()
-                            let bytes = try Data(contentsOf: output)
-                            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-                            let golden = try XCTUnwrap(Self.branchHashes[c.name]?[largeIndex], "missing golden: \(c.name), large=\(largeIndex)")
-                            XCTAssertEqual(hash, golden, "\(c.name), t=\(threads), \(mode)")
-                            if let expected { XCTAssertEqual(bytes, expected, "\(c.name), large=\(largeIndex), t=\(threads), \(mode)") }
-                            else { expected = bytes }
-                            if mode == "previous" { previousEvents = events }
-                            if mode == "early" { XCTAssertEqual(events, previousEvents, "\(c.name), t=\(threads), large=\(largeIndex)") }
-                            try FileManager.default.removeItem(at: output)
                         }
                     }
                 }

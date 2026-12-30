@@ -46,6 +46,45 @@ enum TestSupport {
         return work
     }
 
+    /// process の時間帯（環境変数 `TZ`）を `name` にして `body` を呼び、終わりに元へ戻す。
+    /// ZIP の DOS 日時はローカル時刻なので、固定した byte や digest と照合する試験が、固定したときの時間帯に揃えるために使う。
+    /// `TZ` は process 全体の設定なので、時間帯で結果が変わる試験と同じ process の中で並行に走らせない。
+    static func withTimeZone<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
+        let previous = getenv("TZ").map { String(cString: $0) }
+        defer { setTimeZone(previous) }
+        setTimeZone(name)
+        return try body()
+    }
+
+    static func withTimeZone<T>(_ name: String, _ body: () async throws -> T) async rethrows -> T {
+        let previous = getenv("TZ").map { String(cString: $0) }
+        defer { setTimeZone(previous) }
+        setTimeZone(name)
+        return try await body()
+    }
+
+    /// `withTimeZone` の中で、戻さずに次の時間帯へ切り替える。nil なら `TZ` を外す。
+    static func setTimeZone(_ name: String?) {
+        XCTAssertEqual(name.map { setenv("TZ", $0, 1) } ?? unsetenv("TZ"), 0)
+        NSTimeZone.resetSystemTimeZone()
+    }
+
+    /// worker が `semaphore` を signal するまで、Swift の実行 thread を塞がずに待つ。5 秒で届かなければ失敗にして throw する。
+    static func wait(_ semaphore: DispatchSemaphore, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !hasSignal(semaphore) {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("worker did not reach the expected stage", file: file, line: line)
+                throw CocoaError(.executableRuntimeMismatch)
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    private static func hasSignal(_ semaphore: DispatchSemaphore) -> Bool {
+        semaphore.wait(timeout: .now()) == .success
+    }
+
     /// `allowed` 以外の終了値を失敗にし、出力を UTF-8 として返す。
     @discardableResult
     static func run(_ tool: String, _ arguments: [String], in directory: URL, log: String,

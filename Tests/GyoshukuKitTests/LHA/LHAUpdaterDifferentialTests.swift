@@ -6,8 +6,8 @@ import XCTest
 final class LHAUpdaterDifferentialTests: XCTestCase {
     func testFixedSeedModelAndRewriter300Sequences() throws {
         let iterations = OptInGate.integer("GYOSHUKU_LHA_DIFF_ITERATIONS", default: 300)
-        var random: UInt64 = 0x20260926
-        func next(_ limit: Int) -> Int { random = random &* 6364136223846793005 &+ 1442695040888963407; return Int((random >> 32) % UInt64(limit)) }
+        var generator = TestCorpus.LCG(state: 0x20260926)
+        func next(_ limit: Int) -> Int { generator.next(below: limit) }
         struct Item { let name: String; let data: Data; let directory: Bool }
         let root = try TestSupport.directory("lha-differential")
         for trial in 0..<iterations {

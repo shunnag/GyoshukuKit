@@ -116,7 +116,7 @@ final class ZstdParserTests: XCTestCase {
             XCTAssertEqual(Set(sequences.map { $0[2] }).intersection((w - 3)...w).count, 4, "level \(level)")
             var hash = SHA256()
             for value in sequences.joined() { withUnsafeBytes(of: UInt64(value).littleEndian) { hash.update(bufferPointer: $0) } }
-            XCTAssertEqual(Self.hex(hash.finalize()), pinned, "level \(level), \(sequences.count) sequences")
+            XCTAssertEqual(hash.finalize().hex, pinned, "level \(level), \(sequences.count) sequences")
             // 変わった価格を残した parser も、表を戻せば最初と同じ列を選ぶ。
             parser.resetPrices(); parser.finder.clear()
             XCTAssertEqual(blocks(), sequences, "level \(level)")
@@ -139,11 +139,9 @@ final class ZstdParserTests: XCTestCase {
                 try StreamEncoderTestSupport.assertCLI(tool, arguments: ["-dc"], url: url, input: input, in: directory, label: label)
                 try StreamEncoderTestSupport.assertKaito(url, equals: input)
             }
-            XCTAssertEqual(Self.hex(hash.finalize()), pinned, "level \(level)")
+            XCTAssertEqual(hash.finalize().hex, pinned, "level \(level)")
         }
     }
-
-    private static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
 
     /// node を縮める前（ccb98aa）の出力。sequence の三つの値を順に繋いだ SHA-256 と、frame の長さと byte 列を順に繋いだ SHA-256。
     private static let pinnedSequences = [

@@ -10,9 +10,9 @@ final class CompressedTarRepeatEditTests: XCTestCase {
             var current = try CompressedTarTestSupport.fixture(root, format)
             var plainURL = root.appendingPathComponent("input.tar")
             var reader = try CompressedTarTestSupport.open(current)
-            var seed: UInt64 = 17, largestSmallCount = 0
+            var random = TestCorpus.LCG(state: 17), largestSmallCount = 0
             for step in 0..<50 {
-                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                let seed = random.next()
                 let session = try (step % 2 == 0 ? reader.reopen() : CompressedTarTestSupport.open(current))
                 let base = session.tarEditingSnapshot()!
                 let index = 2 + Int((seed >> 16) % UInt64(session.entries.count - 2))
