@@ -21,10 +21,11 @@ enum ArchiveRepresentability {
         -> (names: [String], hardLinkTargets: [Int: Int], dataTargets: [Int: Int]) {
         try validateRewriteFormat(source: reader?.format)
         var names: [String] = []
-        let carriedPaths = EditPathReservations([])
+        names.reserveCapacity(entries.count)
+        var carriedPaths = CarriedPaths(entries: entries, format: format)
         var hardLinkTargets: [Int: Int] = [:]
         var dataTargets: [Int: Int] = [:]
-        for entry in entries {
+        for (position, entry) in entries.enumerated() {
             func refuse(_ reason: String) -> RewriterError {
                 .unrepresentable(entry: entry.name, reason: reason)
             }
@@ -32,13 +33,9 @@ enum ArchiveRepresentability {
                 throw refuse("resource fork の擬似 entry は書き込めません。reader を appleDoublePolicy .expose で開いてください")
             }
             try validateSource(entry, reader: reader)
-            let carried = entry.pathComponents.drop(while: { $0 == "." }).joined(separator: "/")
-            let name: String
-            // ./ や . の directory は書庫の root。改名された時だけ通常の directory として運ぶ。
-            do {
-                name = carried.isEmpty && entry.kind == .directory ? ""
-                    : try ArchiveWriter.normalizedPath(carried, directory: entry.kind == .directory, format: format)
-            } catch { throw refuse("出力名に空の要素・禁止文字・不正な相対パスが含まれています") }
+            let path: CarriedPaths.Path
+            do { path = try carriedPaths.path(of: entry) }
+            catch { throw refuse("出力名に空の要素・禁止文字・不正な相対パスが含まれています") }
             guard entry.kind != .other else { throw refuse("この entry 種別は書き込めません") }
             if entry.kind == .symlink, format == .lha { throw refuse("LHA は symlink を保存できません") }
             if entry.kind == .symlink, format == .appleArchive {
@@ -68,16 +65,12 @@ enum ArchiveRepresentability {
                 let size = dataTargets[entry.index].map { entries[$0].uncompressedSize }
                     ?? entry.uncompressedSize
                 do {
-                    _ = try LHARecords.Entry(name: name, mode: mode(for: entry), size: size ?? 0, date: date)
+                    _ = try LHARecords.Entry(name: path.name, mode: mode(for: entry), size: size ?? 0, date: date)
                 } catch { throw refuse("LHA の CP932 名・header 長・32 bit サイズで表現できません") }
             }
-            if !name.isEmpty {
-                let directory = entry.kind == .directory
-                do { try carriedPaths.validate(name, directory: directory) }
-                catch { throw refuse("正規化した出力名が他の entry と衝突しています: \(name)") }
-                carriedPaths.insert(name, directory: directory)
-            }
-            names.append(name)
+            do { try carriedPaths.reserve(path, at: position) }
+            catch { throw refuse("正規化した出力名が他の entry と衝突しています: \(path.name)") }
+            names.append(path.name)
         }
         return (names, hardLinkTargets, dataTargets)
     }
@@ -146,5 +139,132 @@ enum ArchiveRepresentability {
         case .passwordRequired, .wrongPassword: .password(entry: entry)
         default: .invalidArchive(String(describing: error))
         }
+    }
+}
+
+/// 運ぶ entry の出力名と、それらの衝突の検査。
+/// 普通の名前（ASCII だけで、つないで正規化しても変わらない相対 path）は、path の 64 bit の値だけを覚える。値が重なったときと
+/// 普通でない名前が現れたときは、それまでの名前から EditPathReservations を作り、以後はその木で調べる。
+/// 値の重なりは調べ直すきっかけで、それだけで衝突とは見なさない。
+private struct CarriedPaths {
+    struct Path {
+        fileprivate let components: ArraySlice<String>
+        /// 正規化して作った名前。普通の名前では nil で、要素をつなぐと出力名になる。
+        fileprivate let normalized: String?
+        fileprivate let directory: Bool
+        /// 値だけでは衝突しないと言えず、木で調べる。
+        fileprivate let needsReservation: Bool
+
+        /// 出力名。directory は / で終わり、書庫の root は空文字列。
+        var name: String { normalized ?? components.joined(separator: "/") + (directory ? "/" : "") }
+    }
+    /// 一つの path の値に付ける印。
+    private enum Mark {
+        static let entry: UInt8 = 1, file: UInt8 = 2, ancestor: UInt8 = 4
+    }
+    private static let maximumComponentCount = ReadLimits().maxPathComponentCount
+
+    private let entries: [ArchiveEntry]
+    private let format: ArchiveFormat
+    private var marks: [UInt64: UInt8] = [:]
+    /// 直前の path の祖先の値。どれも marks に祖先の印があり、同じ directory の項目が続く間は印を付け直さない。
+    private var ancestors: [UInt64] = []
+    private var reservations: EditPathReservations?
+
+    init(entries: [ArchiveEntry], format: ArchiveFormat) {
+        self.entries = entries
+        self.format = format
+        marks.reserveCapacity(entries.count)
+    }
+
+    /// 出力名を検査する。普通の名前はここで印も付けるが、衝突は reserve まで報告しない。
+    mutating func path(of entry: ArchiveEntry) throws -> Path {
+        let directory = entry.kind == .directory
+        let components = entry.pathComponents.drop(while: { $0 == "." })
+        if reservations == nil, let path = ordinaryPath(components, directory: directory) { return path }
+        let name = try normalizedName(components, directory: directory)
+        return Path(components: components, normalized: name, directory: directory, needsReservation: !name.isEmpty)
+    }
+
+    /// 他の entry と衝突すれば throw する。position より前の entry は、全て受理したもの。
+    mutating func reserve(_ path: Path, at position: Int) throws {
+        guard path.needsReservation else { return }
+        let reservations = try reservations ?? makeReservations(before: position)
+        self.reservations = reservations
+        try reservations.validate(path.name, directory: path.directory)
+        reservations.insert(path.name, directory: path.directory)
+    }
+
+    private mutating func makeReservations(before position: Int) throws -> EditPathReservations {
+        marks = [:]
+        let reservations = EditPathReservations([])
+        for entry in entries[..<position] {
+            let directory = entry.kind == .directory
+            let name = try normalizedName(entry.pathComponents.drop(while: { $0 == "." }), directory: directory)
+            if !name.isEmpty { reservations.insert(name, directory: directory) }
+        }
+        return reservations
+    }
+
+    // ./ や . の directory は書庫の root。改名された時だけ通常の directory として運ぶ。
+    private func normalizedName(_ components: ArraySlice<String>, directory: Bool) throws -> String {
+        let carried = components.joined(separator: "/")
+        return carried.isEmpty && directory ? ""
+            : try ArchiveWriter.normalizedPath(carried, directory: directory, format: format)
+    }
+
+    /// 普通の名前でなければ nil。normalizedPath が受理して値を変えない名前だけを認める。
+    private mutating func ordinaryPath(_ components: ArraySlice<String>, directory: Bool) -> Path? {
+        guard let last = components.indices.last, components.count <= Self.maximumComponentCount else { return nil }
+        let refusesWindowsBytes = !(format.isTar || format == .appleArchive)
+        var hash = Self.emptyHash, length = directory ? 1 : 0, collides = false, depth = 0
+        for index in components.indices {
+            var component = components[index]
+            guard component.withUTF8({ Self.append($0, to: &hash, refusesWindowsBytes: refusesWindowsBytes) }) else { return nil }
+            length += component.utf8.count
+            if index == last { break }
+            if depth == ancestors.count || ancestors[depth] != hash {
+                ancestors.removeSubrange(depth...)
+                ancestors.append(hash)
+                collides = mark(hash, Mark.ancestor, conflicting: Mark.file) || collides
+            }
+            depth += 1
+            length += 1
+            hash = Self.append(UInt8(ascii: "/"), to: hash)
+        }
+        guard length <= Int(UInt16.max) else { return nil }
+        // 明示した directory は、先に現れた子の祖先と同じ path でよい。
+        collides = mark(hash, directory ? Mark.entry : Mark.entry | Mark.file,
+                        conflicting: directory ? Mark.entry : Mark.entry | Mark.ancestor) || collides
+        return Path(components: components, normalized: nil, directory: directory, needsReservation: collides)
+    }
+
+    /// 印を加え、既に付いていた印が conflicting と重なるかを返す。
+    private mutating func mark(_ hash: UInt64, _ bits: UInt8, conflicting: UInt8) -> Bool {
+        func add(to mark: inout UInt8) -> Bool {
+            defer { mark |= bits }
+            return mark & conflicting != 0
+        }
+        return add(to: &marks[hash, default: 0])
+    }
+
+    // FNV-1a。値の質は速さにだけ関わる。
+    private static let emptyHash: UInt64 = 0xCBF2_9CE4_8422_2325
+    @inline(__always)
+    private static func append(_ byte: UInt8, to hash: UInt64) -> UInt64 { (hash ^ UInt64(byte)) &* 0x100_0000_01B3 }
+
+    /// 要素を hash に加える。空・.・..・ASCII 以外・区切り・形式が拒む文字を含めば false。
+    @inline(__always)
+    private static func append(_ component: UnsafeBufferPointer<UInt8>, to hash: inout UInt64, refusesWindowsBytes: Bool) -> Bool {
+        let dot = UInt8(ascii: ".")
+        guard let first = component.first,
+              first != dot || component.count > 2 || (component.count == 2 && component[1] != dot) else { return false }
+        var isOrdinary = true
+        for byte in component {
+            if byte >= 0x80 || byte == 0 || byte == UInt8(ascii: "/")
+                || (refusesWindowsBytes && (byte == UInt8(ascii: "\\") || byte == UInt8(ascii: ":"))) { isOrdinary = false }
+            hash = append(byte, to: hash)
+        }
+        return isOrdinary
     }
 }
