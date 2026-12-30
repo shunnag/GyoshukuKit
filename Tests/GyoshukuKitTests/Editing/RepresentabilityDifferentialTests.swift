@@ -402,6 +402,27 @@ final class RepresentabilityDifferentialTests: XCTestCase {
         }
     }
 
+    /// 値だけで衝突を調べる文字は、正規化で変わらず、前後のどの文字とも合成されない。
+    func testStableScalarsNeverChangeUnderNormalization() {
+        var trailing: Set<Unicode.Scalar> = [], stable: [Unicode.Scalar] = []
+        for value in UInt32(0)...0x10FFFF {
+            guard let scalar = Unicode.Scalar(value) else { continue }
+            // 合成の後ろ側になる文字は、どれかの正準分解の二文字目以後に現れる。
+            trailing.formUnion(String(scalar).decomposedStringWithCanonicalMapping.unicodeScalars.dropFirst())
+            if ArchiveRepresentability.isNormalizationStable(scalar) { stable.append(scalar) }
+        }
+        XCTAssertGreaterThan(trailing.count, 100)
+        XCTAssertGreaterThan(stable.count, 40_000)
+        XCTAssertEqual(stable.filter(trailing.contains), [])
+        XCTAssertEqual(stable.filter { $0.properties.canonicalCombiningClass != .notReordered }, [])
+        XCTAssertEqual(stable.filter { Array(String($0).precomposedStringWithCanonicalMapping.unicodeScalars) != [$0] }, [])
+        // / の前後に置いても、名前の終わりの / は一つの書記素のまま残る。
+        XCTAssertEqual(stable.filter { !(String($0) + "/").hasSuffix("/") || (String($0) + "/").dropLast().unicodeScalars.count != 1 }, [])
+        var text = String.UnicodeScalarView()
+        for (index, scalar) in stable.enumerated() { text.append(scalar); text.append(stable[(index &* 7_919) % stable.count]) }
+        XCTAssertTrue(String(text).precomposedStringWithCanonicalMapping.utf8.elementsEqual(String(text).utf8))
+    }
+
     // MARK: 書庫を読む検査
 
     /// 読取の位置と量を記録する source。

@@ -139,6 +139,19 @@ enum ArchiveRepresentability {
         }
     }
 
+    /// NFC で変わらず、前後のどの文字とも合成されず、続く / と一つの書記素にもならない scalar。
+    /// この文字だけの名前は正規化済みで、byte 列が違えば正準等価でもない。よく使う範囲だけを挙げ、結合文字と、
+    /// NFC で別の文字になる正準分解を持つ文字を除く。
+    static func isNormalizationStable(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x00...0x2FF, 0x388...0x3FF, 0x400...0x482, 0x48A...0x52F, // Latin・ギリシャ・キリル
+             0x2010...0x2027, 0x2030...0x205E, 0x2460...0x27BF, // 約物・囲み文字・記号
+             0x3000...0x3029, 0x3030...0x3096, 0x309B...0x9FFF, 0xAC00...0xD7A3, 0xFF00...0xFFEF, // かな・漢字・ハングル・全角
+             0x1F000...0x1FAFF: true // 絵文字
+        default: false
+        }
+    }
+
     /// 運ぶ entry の mode 欄。種別は kind から、許可 bit は posixPermissions（無ければ 755 / 644）から作る。
     static func mode(for entry: ArchiveEntry) -> UInt16 {
         let type: UInt16 = entry.kind == .directory ? FileMode.directory : entry.kind == .symlink ? FileMode.symlink : FileMode.regular
@@ -155,8 +168,8 @@ enum ArchiveRepresentability {
 }
 
 /// 運ぶ entry の出力名と、それらの衝突の検査。
-/// 普通の名前（ASCII だけで、つないで正規化しても変わらない相対 path）は、path の 64 bit の値だけを覚える。値が重なったときと
-/// 普通でない名前が現れたときは、それまでの名前から EditPathReservations を作り、以後はその木で調べる。
+/// 普通の名前（つないで正規化しても変わらず、byte 列が違えば正準等価でもない相対 path）は、path の 64 bit の値だけを
+/// 覚える。値が重なったときと普通でない名前が現れたときは、それまでの名前から EditPathReservations を作り、以後はその木で調べる。
 /// 値の重なりは調べ直すきっかけで、それだけで衝突とは見なさない。
 private struct CarriedPaths {
     struct Path {
@@ -194,6 +207,12 @@ private struct CarriedPaths {
         let directory = entry.kind == .directory
         let components = entry.pathComponents.drop(while: { $0 == "." })
         if reservations == nil, let path = ordinaryPath(components, directory: directory) { return path }
+        // NFD の名前なども、正規化した後は普通の名前になる。
+        if reservations == nil {
+            let composed = components.joined(separator: "/").precomposedStringWithCanonicalMapping
+            if let path = ordinaryPath(ArchiveWriter.pathComponents(composed, omittingEmptySubsequences: false)[...],
+                                       directory: directory) { return path }
+        }
         let name = try normalizedName(components, directory: directory)
         return Path(components: components, normalized: name, directory: directory, needsReservation: !name.isEmpty)
     }
@@ -232,7 +251,13 @@ private struct CarriedPaths {
         var hash = Self.emptyHash, length = directory ? 1 : 0, collides = false, depth = 0
         for index in components.indices {
             var component = components[index]
-            guard component.withUTF8({ Self.append($0, to: &hash, refusesWindowsBytes: refusesWindowsBytes) }) else { return nil }
+            let bytes = component.withUTF8 { Self.append($0, to: &hash, refusesWindowsBytes: refusesWindowsBytes) }
+            guard bytes == .ascii
+                || bytes == .other && component.unicodeScalars.allSatisfy(ArchiveRepresentability.isNormalizationStable) else {
+                // 正規化してからもう一度調べるときに、祖先の衝突を見落とさない。
+                ancestors.removeAll(keepingCapacity: true)
+                return nil
+            }
             length += component.utf8.count
             if index == last { break }
             if depth == ancestors.count || ancestors[depth] != hash {
@@ -265,18 +290,22 @@ private struct CarriedPaths {
     @inline(__always)
     private static func append(_ byte: UInt8, to hash: UInt64) -> UInt64 { (hash ^ UInt64(byte)) &* 0x100_0000_01B3 }
 
-    /// 要素を hash に加える。空・.・..・ASCII 以外・区切り・形式が拒む文字を含めば false。
+    /// 要素の byte 列の区分。refused は、空・.・.. と、区切りか形式が拒む文字を含むもの。
+    private enum Bytes { case refused, ascii, other }
+
+    /// 要素を hash に加え、byte 列の区分を返す。
     @inline(__always)
-    private static func append(_ component: UnsafeBufferPointer<UInt8>, to hash: inout UInt64, refusesWindowsBytes: Bool) -> Bool {
+    private static func append(_ component: UnsafeBufferPointer<UInt8>, to hash: inout UInt64, refusesWindowsBytes: Bool) -> Bytes {
         let dot = UInt8(ascii: ".")
         guard let first = component.first,
-              first != dot || component.count > 2 || (component.count == 2 && component[1] != dot) else { return false }
-        var isOrdinary = true
+              first != dot || component.count > 2 || (component.count == 2 && component[1] != dot) else { return .refused }
+        var isOrdinary = true, highest: UInt8 = 0
         for byte in component {
-            if byte >= 0x80 || byte == 0 || byte == UInt8(ascii: "/")
+            if byte == 0 || byte == UInt8(ascii: "/")
                 || (refusesWindowsBytes && (byte == UInt8(ascii: "\\") || byte == UInt8(ascii: ":"))) { isOrdinary = false }
+            highest |= byte
             hash = append(byte, to: hash)
         }
-        return isOrdinary
+        return !isOrdinary ? .refused : highest < 0x80 ? .ascii : .other
     }
 }
