@@ -17,7 +17,7 @@ enum CompressionWorkerPool {
         // ZIP 項目 / 7z folder / LHA member の外側だけが片の完了を待つ。
         // OrderedChunkPipeline → XZ / LZMA2 / BZip2 / LHA の片 worker は葉で、再度待たない。
         // 外側を pool / 4 に抑え、先読みと呼出側を含む待機、および葉の実行に残りを確保する。
-        // 内側が逐次の 7z は inline 実行、LHA は項目並列の再帰を無効化する。
+        // 内側が逐次の 7z は inline で実行する。
         return max(1, pool / 4)
     }
 
