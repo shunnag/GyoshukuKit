@@ -111,7 +111,9 @@ final class RepresentabilityDifferentialTests: XCTestCase {
         // 合成除外・他の文字体系・絵文字・私用領域
         ["\u{958}"], ["\u{915}\u{93C}"], ["\u{FB1D}"], ["\u{5D9}\u{5B4}"], ["\u{E17}\u{E35}\u{E48}"], ["\u{645}\u{64F}\u{62D}\u{64E}"],
         ["\u{1F600}"], ["\u{1F468}\u{200D}\u{1F469}"], ["\u{1F1EF}\u{1F1F5}"], ["1\u{FE0F}\u{20E3}"], ["\u{1D15E}"], ["\u{1109A}"],
-        ["\u{FFFD}"], ["\u{FFFE}"], ["\u{FEFF}"], ["\u{E000}"], ["\u{10FFFF}"], ["\u{85}"], ["\u{A0}"], ["\u{2028}"]
+        ["\u{FFFD}"], ["\u{FFFE}"], ["\u{FEFF}"], ["\u{E000}"], ["\u{10FFFF}"], ["\u{85}"], ["\u{A0}"], ["\u{2028}"],
+        // 正規化では変わらないが、前の / と一つの書記素になる文字で始まる要素。Character の / では分かれない
+        ["x", "\u{FF9E}y"], ["x", "\u{FF9F}"], ["\u{FF9E}"], ["x", "\u{1F3FB}y"]
     ]
 
     func testEveryPathAlone() {
