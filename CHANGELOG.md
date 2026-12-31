@@ -3,6 +3,16 @@
 注目すべき変更を記録する。バージョニングは Semantic Versioning に従う。
 現在の導入方法は [README](README.md)、方式・互換性は[形式リファレンス](Documentation/formats.md)、全設定は [WriterOptions](Documentation/options.md)を参照する。
 
+## [0.22.1] - 2026-12-31
+
+無圧縮の tar を更新する時の、末尾への追加を高速化する。書庫の byte、公開 API、`WriterOptions` は変わらない。
+
+### 変更
+
+- tar の更新で、末尾に追加する header・本文・padding を 256 KiB の buffer にまとめて書く。1 KiB の file 50,000 個の追加と commit は、進捗の通知（`events`）なしの一括追加で 0.88 → 0.62 秒、通知つきで 0.88 → 0.80 秒、folder ごとの追加で 9〜11%、一件ずつの追加で約 4% 短い。64 MiB の file では変わらない。
+- **動作変更**: `events` を渡さない一括追加で書込みに失敗した時（容量不足など）、`ArchiveAdditionError` の `index` と `path` は、まだ書いていない最初の項目を指す。以前は書いている途中の項目だったので、最大 256 KiB 分だけ前の項目になる場合がある。
+- **動作変更**: folder を一括追加して書込みに失敗した時の `sourceURL` は、まだ書いていない最初の子孫（folder 自身の header なら folder）を指す。新規作成の tar では、これまで追加した folder を返していた。`index` と `path` は変わらない。
+
 ## [0.22.0] - 2026-12-31
 
 書庫の作成と更新を高速化し、LHA の名前と、一括追加の失敗の帰属を直す。出力の byte は、下の LHA の名前を除いて変わらない。公開 API と、`WriterOptions` の項目・既定値・意味も変わらない。時間と memory は Mac mini M4 での計測で、条件・揺れ・効果の無かった場合は[検証記録](Documentation/verification/2026-12-30-refactoring.md)にある。
