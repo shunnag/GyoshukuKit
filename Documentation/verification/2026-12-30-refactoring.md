@@ -219,8 +219,8 @@ LH5 と Zstandard の encoder は、作業領域を thread ごとに一つ残す
 
 ## 全テスト
 
-`105cacd` の debug build で `swift test` を Mac mini M4 で実行した。
+`e109f38` と KaitoKit 0.28.0 の debug build で `swift test` を Mac mini M4 で実行した。
 
-- **1,195 tests、73 skipped、0 failures**（2,732.7 秒）
+- **1,195 tests、73 skipped、0 failures**（2,724.5 秒）
 
-release の `GYOSHUKU_LARGE_ENCODER_TESTS=1` / `--filter FullSize`（24 件）と macOS 26 での実行は、この記録の時点では行っていない。
+release の `GYOSHUKU_LARGE_ENCODER_TESTS=1` / `--filter FullSize`（24 件）と macOS 26 での実行は、この release の pull request の CI で検査する。

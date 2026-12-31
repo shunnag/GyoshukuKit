@@ -3,7 +3,7 @@
 注目すべき変更を記録する。バージョニングは Semantic Versioning に従う。
 現在の導入方法は [README](README.md)、方式・互換性は[形式リファレンス](Documentation/formats.md)、全設定は [WriterOptions](Documentation/options.md)を参照する。
 
-## [Unreleased]
+## [0.22.0] - 2026-12-31
 
 書庫の作成と更新を高速化し、LHA の名前と、一括追加の失敗の帰属を直す。出力の byte は、下の LHA の名前を除いて変わらない。公開 API と、`WriterOptions` の項目・既定値・意味も変わらない。時間と memory は Mac mini M4 での計測で、条件・揺れ・効果の無かった場合は[検証記録](Documentation/verification/2026-12-30-refactoring.md)にある。
 
@@ -25,6 +25,7 @@
 - 編集できるかの判定を高速化した。180,000 項目の `ArchiveRewriter.probe`（7z は `SevenZipUpdater.assess` を合わせた時間）は、7z が 0.34 → 0.05 秒、tar が 0.29 → 0.02 秒、日本語名の LHA が 2.33 → 0.49 秒。`ArchiveRewriter` と ZIP 以外の updater の `open` が行う同じ検査は、更新に使う名前も作るので短縮が小さく、7z と tar が 0.29 → 0.06 秒、日本語名の LHA が 2.33 → 0.58 秒（`open` 全体は未計測）。正規化で変わらないと言い切れない文字を含む名前が一つでもあると、`probe` の短縮は 4〜28% に留まる（tar と 7z で計測）。
 - `ArchiveRewriter` は、hard link の参照先と大きさの分からない項目を、名前を残さない一時 file に置く。異常終了した時に展開した内容の file が作業 directory に残らない。
 - **わずかに遅くなった場合**: 読取の共通化の前後で、1 thread の作成のうち二つが長くなった。メモリから追加する 64 byte の項目 270,000 個を solid の 7z（Copy）に入れる作成が約 2%（実際の file 50,000 個では揺れの範囲）、256 MiB の text を LHA で圧縮する作成が 0.4〜0.7%。原因は特定できていない。LHA は、上の高速化を両方に含む版どうしの比較で、0.21.0 との差ではない。1 thread の LHA の peak footprint は 0.1〜0.5 MiB 増える。
+- SwiftPM の依存先を KaitoKit 0.28.x に更新した。利用側でも KaitoKit を指定している場合は 0.28.0 以上、0.29.0 未満に合わせる。
 
 ### 修正
 
