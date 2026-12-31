@@ -7,7 +7,8 @@ import XCTest
 
 /// 各 writer が入力の closure を読む loop の契約。要求する長さの並び、短い・長い・多く返す入力の error、取消しを見る位置と、
 /// read のたび・終わった後の出力を形式ごとの表で固定する。
-/// digest は、loop を writer ごとに手で書いていた f5087c9 の記録から採った。
+/// digest は、loop を writer ごとに手で書いていた f5087c9 の記録から採った。7z folder の二つだけは、system の zlib に依らない
+/// 方式に替えて採り直した。
 final class SourceReadTests: XCTestCase {
     private static let chunk = 256 << 10
     private static let corpus = TestCorpus.random(1_200_000, alphabetMask: 15)
@@ -218,7 +219,8 @@ final class SourceReadTests: XCTestCase {
     /// folder の encoder を直接呼ぶ。writer からは自分で溜めた入力だけが渡り、この error は起きない。
     private static func folder(_ filter: SevenZipWriteFilter) -> Target {
         var packed = Data(), sizes = ""
-        let options = WriterOptions(sevenZipMethod: .deflate, deflateLevel: 0, compressionThreads: 1)
+        // level を指定した LZMA2 は自前の encoder を使うので、出力は system の zlib にも Compression にも依らない。
+        let options = WriterOptions(sevenZipMethod: .lzma2, lzmaLevel: 0, compressionThreads: 1)
         return Target(add: { size, read in
             let encoder = try SevenZipFolderEncoder.encode(size: UInt64(size), options: options, chunkSize: 600_001,
                                                            aes: nil, filter: filter, read: read, write: { packed.append($0) })
@@ -349,8 +351,8 @@ final class SourceReadTests: XCTestCase {
         "7z block auto": "ded9e40c4b756b69d5c1e98f45162d7a789a05a243b67c6c80ba9c2e19c59159",
         "7z block solid": "a3ce937b80ada7d97628e590c49319c0039e0e02fe060df42610a0403ea82f9e",
         "7z block solid scratch": "5f32588676e62f79fad12565894d4b46648f3e9df40541a034925a2a7c06dc1f",
-        "7z folder": "cc498b9832b4f8f8c3d2fa62604f9ac26d643d6d9bb393dacf664f118b960a55",
-        "7z folder filter": "794bdf336037bb9752f22d36b57f45cff68ece8291087377ccca0898ac624296"
+        "7z folder": "cc95da6cfdf1d04c584e9a8824077169018c500b527002fd7d3e8254f9826097",
+        "7z folder filter": "7191b0b4747fe0dbc83b9f7b917a51910a1c7d7ba3a609fded27d9d771a563f1"
     ]
 
     func testEveryLoopKeepsRequestsErrorsAndOutput() async throws {
