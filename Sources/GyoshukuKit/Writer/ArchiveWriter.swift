@@ -258,6 +258,10 @@ public final class ArchiveWriter {
 
     private func performAddition(_ body: () throws -> Void) throws {
         guard !additionsClosed else { throw WriterError.invalidState }
+        // 末尾追加の通知の中から項目別に追加しても、外側の一括追加の項目として溜めず、その呼出しで書き終える。
+        let appender = tarWriter?.observesWrites == true ? tarWriter : nil, outer = appender?.additionAttribution
+        appender?.additionAttribution = nil
+        defer { appender?.additionAttribution = outer }
         try perform(body)
     }
 
@@ -462,9 +466,20 @@ public final class ArchiveWriter {
         let base = path.hasSuffix("/") ? String(path.dropLast()) : path
         for child in try Self.sortedChildren(of: url) {
             try autoreleasepool {
-                try addDisk(child.url, as: base + "/" + child.name, ownerIDs: ownerIDs, meter: meter, sourceFailure: sourceFailure, read: read)
+                try attributingBufferedWrites(to: child.url) {
+                    try addDisk(child.url, as: base + "/" + child.name, ownerIDs: ownerIDs, meter: meter, sourceFailure: sourceFailure, read: read)
+                }
             }
         }
+    }
+
+    // 書込を溜めるのは圧縮しない tar だけ。一括追加した folder の溜めた分が書けない時、sourceURL は最初の byte を渡した子孫になる。
+    // 項目別の追加に帰属先は無く、失敗を包まない。
+    private func attributingBufferedWrites(to url: URL, _ body: () throws -> Void) throws {
+        guard format == .tar, let attribution = tarWriter?.additionAttribution else { return try body() }
+        var addition = attribution.addition
+        addition.source = .contents(of: url)
+        try attributing(to: .init(index: attribution.index, addition: addition), body)
     }
 
     // lstat 済みの通常ファイルを開いて追加する。open 後と読取後の fstat が lstat の結果と違えば sourceChanged。

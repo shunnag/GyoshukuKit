@@ -44,7 +44,7 @@
 
 通常tarも256 KiBの出力bufferを使い、項目別の `add` は書込前に戻る場合があります。
 `finishAdditions()` / `finish()` でflushします。一括追加はcallbackの前と戻る前にもflushし、
-bufferのwrite失敗は最初の未出力項目へ帰属します。updaterのlayout/observer付き書込は直接行います。
+bufferのwrite失敗は最初の未出力項目へ帰属します。updaterの末尾追加も同じbufferを使い、項目別の `add` は戻る前にflushします。
 
 通常の自動並列数は `max(1, min(有効 logical CPU 数, 物理メモリ GiB))` です。固定のコア数上限はありません。
 既定の `.reduceInLowPowerMode` と `.reduceInLowPowerModeOrThermalPressure` は Low Power Mode で減らし、後者は thermal state が serious / critical のときも減らします。

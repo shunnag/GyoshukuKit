@@ -33,7 +33,7 @@ GyoshukuKit ──依存──> KaitoKit
 既存書庫を読む必要がある。その堅い parser は KaitoKit が既に持っているので、
 二つ目の ZIP parser は書かない。開発中は `.package(path: "../KaitoKit")`、
 release では `.upToNextMinor(from: "0.28.0")` の tag 参照を使う。
-GyoshukuKit 0.22.0 は KaitoKit 0.28.x に依存する。`@_spi` は SemVer の保証外で、
+GyoshukuKit 0.22.1 は KaitoKit 0.28.x に依存する。`@_spi` は SemVer の保証外で、
 `public import KaitoKit` により公開 API にも KaitoKit の型を含むため、次の minor は再検証が必要。
 隣接 checkout の自動選択と、SwiftPM / Xcode の `checkouts/` 内では tag を使う規則は維持する。
 
@@ -891,7 +891,7 @@ solidは入力順を保った連続runをmethodごとに区切り、tar.xzはmem
 tar.xzの保存経路は独立したraw LZMA2 chunkと通常のXZ CRC/indexを作り、codecの探索を省く。
 
 同日のwriter I/O最適化では、通常tarに256 KiBの出力bufferを加えた。
-layout記録・write observer・willWriteを使うupdater経路は従来の直接書込を保つ。
+updaterの末尾追加も同じbufferを使う（0.22.1から）。willWriteの計上は書き出す直前、write observerの通知は書いた後に行い、項目別の追加は戻る前にflushする。
 batchのcallbackと戻り、finishAdditions、endMembers、finishでflushし、失敗はbuffer先頭の追加へ帰属する。
 7z Copyと非solidの64 KiB以下のbatch入力は有界の先読み窓を使い、stream/early項目の前で窓をdrainする。
 大きいLZMA2入力は従来のinline読取を保ち、BZip2以外では項目ごとのBZip2並列数解決を省く。
