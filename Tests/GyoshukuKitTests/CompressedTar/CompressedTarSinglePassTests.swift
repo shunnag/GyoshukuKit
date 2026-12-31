@@ -164,7 +164,8 @@ final class CompressedTarSinglePassTests: XCTestCase {
             expected.append("\(total)/\(total)")
             XCTAssertEqual(record.events, expected, "\(format)")
             if format == .tarBzip2 {
-                // 同梱の libbz2 の出力は OS に依らないので、値そのものも固定する。
+                // 値そのものも固定する。自己照合の読取りは圧縮した長さで決まり、libbz2 は macOS のものなので、
+                // OS の libbz2 の出力が変わったら採り直す。
                 XCTAssertEqual(record.progress, ["0/10836940", "4501536/10836940", "9078981/10836940", "10836940/10836940"])
             }
         }
