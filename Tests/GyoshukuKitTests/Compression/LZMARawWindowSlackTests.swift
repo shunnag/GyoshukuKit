@@ -16,10 +16,18 @@ final class LZMARawWindowSlackTests: XCTestCase {
         }
     }
 
+    func testLegacyAndExpandedSlackHaveIdenticalBytesAcrossCompaction() throws { try verifySlackAcrossCompaction(full: false) }
+
+    func testLegacyAndExpandedSlackHaveIdenticalBytesAcrossCompactionFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifySlackAcrossCompaction(full: true)
+    }
+
     // 両windowのcompactを越え、HC4 / BT4とfinder並列でも旧slackのbyteを保つ。
-    func testLegacyAndExpandedSlackHaveIdenticalBytesAcrossCompaction() throws {
-        for level in [0, 3, 6] {
-            for dictionary in [1 << 20, 8 << 20] {
+    // 辞書が128 KiB以下では二つのslackが同じ64 KiBになり比較にならない。既定は1 MiBだけにし、8 MiBはFullSizeで見る。
+    private func verifySlackAcrossCompaction(full: Bool) throws {
+        for level in full ? [0, 3, 6] : [0, 6] {
+            for dictionary in full ? [1 << 20, 8 << 20] : [1 << 20] {
                 var properties = LZMAEncoderProperties.preset(level)
                 properties.dictSize = dictionary
                 let size = 2 * (dictionary + LZMAEncodingEngine.windowSlack(dictionary: dictionary)
@@ -46,7 +54,7 @@ final class LZMARawWindowSlackTests: XCTestCase {
                     options.memoryLimit = budget
                     let configuration = try LZMAWriterConfiguration(options: options, raw: true, lzip: lzip,
                         parallelFinder: !lzip, physicalMemory: 8 << 30)
-                    XCTAssertTrue(configuration.legacyRawWindowSlack)
+                    XCTAssertTrue(configuration.usesCompactRawWindow)
                     XCTAssertLessThanOrEqual(configuration.memoryPerThread, budget)
                 }
                 options.memoryLimit = legacy.memoryPerThread - 1

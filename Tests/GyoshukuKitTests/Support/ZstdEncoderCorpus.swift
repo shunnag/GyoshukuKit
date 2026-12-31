@@ -6,7 +6,7 @@ enum ZstdEncoderCorpus {
         precondition(!text.isEmpty && !binary.isEmpty)
         let payloadSize = (256 << 10) - 512
         var result = Data(); result.reserveCapacity(16 << 20)
-        var state: UInt64 = 0x726F_756E_6433_0001
+        var random = TestCorpus.XorShift64(state: 0x726F_756E_6433_0001)
         for section in 0..<64 {
             let kind = section % 4
             var header = Data(repeating: 0, count: 512)
@@ -28,10 +28,7 @@ enum ZstdEncoderCorpus {
                     remaining -= n; offset = 0
                 }
             } else {
-                for _ in 0..<payloadSize {
-                    state ^= state << 13; state ^= state >> 7; state ^= state << 17
-                    result.append(UInt8(truncatingIfNeeded: state))
-                }
+                result.append(random.data(payloadSize))
             }
         }
         return result

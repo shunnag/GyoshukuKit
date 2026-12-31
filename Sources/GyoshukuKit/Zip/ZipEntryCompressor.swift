@@ -48,15 +48,9 @@ final class ZipEntryCompressor {
         } else {
             compressor = nil
         }
-        var remaining = size
         var crc: UInt32 = 0
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let requested = Int(min(UInt64(IOChunk.size), remaining))
-            let chunk = try read(requested)
-            guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+        try SourceRead.exactly(size, label: name, read: read) { chunk in
             crc = updateCRC(crc, chunk)
-            remaining -= UInt64(chunk.count)
             if let compressor { try compressor.write(chunk, emit: emit) }
             else if let bzip2 { try bzip2.write(chunk, finish: false, emit: emit) }
             else if let ppmd { try ppmd.write(chunk, finish: false, emit: emit) }
@@ -66,7 +60,7 @@ final class ZipEntryCompressor {
             else if let lzma { try emit(lzmaWriterOperation { try lzma.push(chunk) }) }
             else { try emit(chunk) }
         }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+        try SourceRead.expectEnd(label: name, read: read)
         if let compressor { try compressor.write(Data(), finish: true, emit: emit) }
         if let bzip2 { try bzip2.write(Data(), finish: true, emit: emit) }
         if let ppmd { try ppmd.write(Data(), finish: true, emit: emit) }

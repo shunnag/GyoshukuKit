@@ -77,9 +77,8 @@ final class SpeedPriorityRatioProbeTests: XCTestCase {
                         try ReferenceTool.run(ReferenceTool.sevenZip, ["t", url.path], in: directory, log: url.lastPathComponent + "-test")
                         if archive == .zip {
                             let zip = ZipBytes(data: try Data(contentsOf: url))
-                            let start = 30 + Int(zip.u16(26)) + Int(zip.u16(28))
                             let payload = directory.appendingPathComponent(url.lastPathComponent + ".zst")
-                            try zip.data.subdata(in: start..<(start + Int(zip.u32(18)))).write(to: payload)
+                            try zip.firstPayload.write(to: payload)
                             try ReferenceTool.run(ReferenceTool.zstd, ["-t", payload.path], in: directory, log: payload.lastPathComponent + "-test")
                         }
                     }

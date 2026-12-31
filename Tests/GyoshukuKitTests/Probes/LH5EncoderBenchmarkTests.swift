@@ -5,46 +5,46 @@ import XCTest
 final class LH5EncoderBenchmarkTests: XCTestCase {
     func testSingleThreadBenchmark() throws {
         try OptInGate.flag("GYOSHUKU_LH5_BENCHMARK")
-        #if DEBUG
-        XCTFail("Run LH5EncoderBenchmarkTests with -c release")
-        #else
+        guard CodecBenchmark.requireRelease() else { return }
         let directory = try TestSupport.directory("lh5-encoder-benchmark")
-        let environment = ProcessInfo.processInfo.environment
-        let repeats = max(1, Int(environment["GYOSHUKU_LH5_BENCHMARK_REPEATS"] ?? "3") ?? 3)
-        let levels = environment["GYOSHUKU_LH5_BENCHMARK_LEVELS"]?.split(separator: ",").compactMap { Int($0) }
-            .filter { (1...9).contains($0) } ?? [1, 6, 9]
-        let corpora = Set((environment["GYOSHUKU_LH5_BENCHMARK_CORPORA"] ?? "text,binary,random")
-            .split(separator: ",").map(String.init))
-        let binary = try Data(contentsOf: URL(fileURLWithPath: "/usr/lib/dyld"), options: .mappedIfSafe)
-        let inputs = [("text", LZMAEncoderCorpus.text(size: 4 << 20)),
-                      ("binary", binary), ("random", TestCorpus.random(4 << 20))]
+        let repeats = CodecBenchmark.repeats("GYOSHUKU_LH5_BENCHMARK_REPEATS", default: 3)
+        let levels = CodecBenchmark.levels("GYOSHUKU_LH5_BENCHMARK_LEVELS", in: 1...9, default: [1, 6, 9])
+        let corpora = CodecBenchmark.corpora("GYOSHUKU_LH5_BENCHMARK_CORPORA", default: ["text", "binary", "random", "small"])
+        let standard = try CodecBenchmark.standardCorpora(size: 4 << 20), text = standard[0].data
+        // 小さい member では、入力ごとに表を用意する時間が探索を上回る。開始位置をずらし、同じ本文を続けない。
+        let memberSize = min(text.count, max(1, OptInGate.integer("GYOSHUKU_LH5_BENCHMARK_MEMBER_BYTES", default: 2048)))
+        let memberCount = max(1, OptInGate.integer("GYOSHUKU_LH5_BENCHMARK_MEMBERS", default: 10_000))
+        let members = (0..<memberCount).map { index in
+            let start = index * 4099 % (text.count - memberSize + 1)
+            return text.subdata(in: start..<(start + memberSize))
+        }
+        let inputs = standard.map { ($0.name, [$0.data]) } + [("small", members)]
         TestSupport.report("LH5-BENCH\tcorpus\tlevel\tbytes\tbest_s\tbest_MBps\tmedian_s\tmedian_MBps")
-        for (name, input) in inputs where corpora.contains(name) {
+        for (name, members) in inputs where corpora.contains(name) {
+            let inputBytes = members.reduce(0) { $0 + $1.count }
             for level in levels {
                 let configuration = LH5Encoder.Configuration(level: level)
-                var reference: Data?
-                var durations: [Double] = []
-                for iteration in 0..<repeats {
-                    let start = ProcessInfo.processInfo.systemUptime
-                    let encoded = try LH5Encoder.encode(input, configuration: configuration)
-                    durations.append(ProcessInfo.processInfo.systemUptime - start)
+                var reference: [Data]?
+                let result = try CodecBenchmark.measure(repeats: repeats) { iteration in
+                    let (encoded, seconds) = try CodecBenchmark.timed {
+                        try members.map { try LH5Encoder.encode($0, configuration: configuration) }
+                    }
                     if let reference { XCTAssertEqual(encoded, reference) }
                     else {
                         reference = encoded
-                        _ = try LH5Stream(encoded, size: input.count)
+                        for index in stride(from: 0, to: members.count, by: 100) {
+                            _ = try LH5Stream(encoded[index], size: members[index].count)
+                        }
                     }
                     if iteration == 0 {
-                        try encoded.write(to: directory.appendingPathComponent("\(name)-\(level).lh5"))
+                        try Data(encoded.joined()).write(to: directory.appendingPathComponent("\(name)-\(level).lh5"))
                     }
+                    return seconds
                 }
-                let sorted = durations.sorted()
-                let best = sorted[0], median = sorted[sorted.count / 2]
-                let bytes = reference?.count ?? 0
-                TestSupport.report(String(format: "LH5-BENCH\t%@\t%d\t%d\t%.6f\t%.3f\t%.6f\t%.3f",
-                    name, level, bytes, best, Double(input.count) / 1_000_000 / best,
-                    median, Double(input.count) / 1_000_000 / median))
+                let bytes = reference?.reduce(0) { $0 + $1.count } ?? 0
+                CodecBenchmark.row(tag: "LH5-BENCH", columns: [name, "\(level)", "\(bytes)"], bytes: inputBytes,
+                                   best: result.best, median: result.median)
             }
         }
-        #endif
     }
 }

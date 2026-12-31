@@ -72,7 +72,7 @@ ZIP BZip2 / PPMd は一つの stream を完結させ、上記の項目間並列�
 Apple XZ は thread ごとに約130 MiBと組立中16 MiBを使います。XZ の index は block 数に比例します。
 
 ZIP の暗号化では salt が毎回変わります。圧縮失敗は後続の `add` / `finish` で通知されることがあります。
-ZIP Deflate の入力上界は `compressionThreads × 1 MiB`（ZipCrypto は0）。tar.gz / tar.bz2 は未出力 chunk に組立中の入力も加え、公開 API の上界を `(compressionThreads + 1) × chunk size` とします。
+ZIP Stored / Deflate の入力上界は `compressionThreads × 1 MiB`（ZipCrypto は0）。tar.gz / tar.bz2 は未出力 chunk に組立中の入力も加え、公開 API の上界を `(compressionThreads + 1) × chunk size` とします。
 Apple 経路の tar.xz の未出力 block は、並列数が2以上のとき64 KiB以下を並列数に数えず、合計で最大
 `2 × compressionThreads + 1` 個です。並列数1は同時に一つだけを符号化します。
 deflate / bzip2 の主なメモリは thread ごとに入力と出力（約2 × chunk size）と codec state、
@@ -132,7 +132,7 @@ AES / ZipCrypto の暗号化対象にも含まれます。KaitoKit・7zz・zstd 
 
 ## Pending input の意味
 
-`maximumPendingInputBytes(for:)` は検証済み options に対する、待機中の入力 byte の上界です。codec state・圧縮出力・XZ index を含む RSS の上限ではありません。solid / filter 付き 7z は disk 上の未圧縮 spool も数えます。圧縮出力は1 MiBまでメモリ、それを超えると unlink 済み disk spool に保持します。
+`maximumPendingInputBytes(for:)` は検証済み options に対する、待機中の入力 byte の上界です。codec state・圧縮出力・XZ index を含む RSS の上限ではありません。solid / filter 付き 7z は、組立中と圧縮待ちの folder の入力も、メモリと disk のどちらにあっても数えます。圧縮出力は1 MiBまでメモリ、それを超えると unlink 済み disk spool に保持します。
 
 ZIP / 7z BZip2 の片の目標幅は入力サイズに応じて1〜5 block相当です。`B = 100000 × level − 19`、既知サイズを S byte とすると `B × min(5, max(1, floor(ceil(S/B)/32)))`、サイズ不明なら B です。目標幅と8 MiB cap の強制切断は1スレッドと並列で共通です。大入力の1スレッドも有界 buffer を使うため、ZIP / 非solid 7z BZip2 の上界は最低16 MiB（従来0）です。小さい既知入力では従来の逐次 codec を使い、実際の待ち入力は0の場合があります。
 
@@ -140,8 +140,7 @@ ZIP / 7z BZip2 の片の目標幅は入力サイズに応じて1〜5 block相当
 
 | 形式・方式 | 入力の上界 |
 |---|---|
-| ZIP Stored / ZipCrypto Deflate | 0 |
-| ZIP Deflate | `compressionThreads（自動解決後）× 1 MiB` |
+| ZIP Stored / Deflate | `compressionThreads（自動解決後）× 1 MiB`。ZipCrypto は 0 |
 | ZIP LZMA / Zstandard / PPMd | `e`（速さ優先の Zstandard は `max(e, frame 並列数 × frame 幅)`） |
 | ZIP BZip2 | `max(e, b)` |
 | ZIP XZ | `max(e, (t + 1) × p)` |
@@ -158,7 +157,7 @@ ZIP / 7z BZip2 の片の目標幅は入力サイズに応じて1〜5 block相当
 
 `maximumPendingInputBytes(for: .sevenZip)` は通常の LZMA2 が `解決した並列数 × 片サイズ`、Deflate が `compressionThreads × deflatePieceSize`（通常1 MiB、速さ優先128 KiB）、
 LZMA / PPMd が項目窓の入力上界、BZip2 が項目窓と内側 splice buffer の大きい方です。filterなしの Copy は0です。
-solid / filter の値は disk上の folder入力も数え、BZip2 は内側bufferも加えます。codec stateや圧縮出力を含むRSS上限ではありません。
+solid / filter の値は folder入力を数え、BZip2 は内側bufferも加えます。folder入力は、filter付き non-solid では16 MiB（圧縮が逐次なら1 MiB）まで、solid では1 MiBまでメモリに置き、超えた folder だけを unlink 済みの disk spool へ移します。codec stateや圧縮出力を含むRSS上限ではありません。
 
 7z solid の窓は `枠数 × block 上限`、filter付き non-solid は `枠数 × 16 MiB` です。解決したblock上限が256 MiBを超える場合とfilterなしCopyは一枠の逐次経路を使います。分割しない単一ファイルが block 上限を超える場合、実 spool に必要な容量はそのファイルのサイズです。
 
@@ -209,6 +208,20 @@ lzip の並列数は `t × (raw LZMA1 encoder memory + 2 × member 上限)` が
 level 0 / 6 / 9 の member 上限は16 / 24 / 192 MiBです。
 `maximumPendingInputBytes(for:)` の入力上界は lzip が `t × member 上限`、LZ4 が `t × 4 MiB`、
 LZFSE は速さ優先で `t × 128 KiB`、既定の LZFSE と LZMA_Alone / Brotli / compress は0です。Apple Archive は圧縮を framework に委ねるため、この上界も0です。codec 内部の辞書・bufferと出力はこの値に含みません。
+
+## thread ごとに残す作業領域
+
+LH5 / LH6 / LH7 と Zstandard の encoder は、一致探索の表などの作業領域を圧縮した thread に一つ残し、同じ thread の次の圧縮で使い回します。
+小さい項目が続く時に、毎回の確保と消去を省くためです。thread が終わると解放します。
+
+| encoder | 1 thread が保持する量の上限 |
+|---|---|
+| LH5 / LH6 / LH7 | 1.125 / 1.5 / 2 MiB |
+| Zstandard level 1 / 2–3（既定） / 4–5 | 約 3.6 / 4.2 / 5.3 MB |
+| Zstandard level 6 / 7–8 / 9–12 | 約 10.8 / 13.4 / 23.4 MB |
+| Zstandard level 13–15 / 16–19 | 約 10.0 / 14.2 MB |
+
+表の寸法から計算した値で、実測ではありません。圧縮が終わった後に残る分なので、`memoryLimit` による並列数の計算と `maximumPendingInputBytes(for:)` には含まれません。
 
 ## Zstandard のメモリ予算
 

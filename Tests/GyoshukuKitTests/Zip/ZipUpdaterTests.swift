@@ -202,25 +202,29 @@ final class ZipUpdaterTests: XCTestCase {
     func testAppendCrossesZIP64CountAndUpdatesZIP64Again() throws {
         let directory = try TestSupport.directory("update-zip64-count")
         let url = directory.appendingPathComponent("archive.zip")
-        let writer = try ArchiveWriter.create(url: url)
         var expected: [ZipTestSupport.Expected] = []
-        for index in 0..<65_530 {
-            let name = String(format: "entry-%05d", index)
-            try writer.add(data: Data(), as: name, modificationDate: TestSupport.date)
-            expected.append(.init(name: name))
+        try EncoderTestTiming.measure("test.zip64-append.create") {
+            let writer = try ArchiveWriter.create(url: url)
+            for index in 0..<65_530 {
+                let name = String(format: "entry-%05d", index)
+                try writer.add(data: Data(), as: name, modificationDate: TestSupport.date)
+                expected.append(.init(name: name))
+            }
+            try writer.finish()
         }
-        try writer.finish()
         let old = try Data(contentsOf: url)
         let before = ZipBytes(data: old)
         XCTAssertEqual(before.u16(before.end + 10), 65_530)
         XCTAssertNotEqual(before.u32(before.end - 20), 0x07064B50)
-        let updater = try ArchiveUpdater.open(url: url)
-        for index in 65_530..<65_540 {
-            let name = String(format: "entry-%05d", index)
-            try updater.add(data: Data(), as: name, modificationDate: TestSupport.date)
-            expected.append(.init(name: name))
+        try EncoderTestTiming.measure("test.zip64-append.commit") {
+            let updater = try ArchiveUpdater.open(url: url)
+            for index in 65_530..<65_540 {
+                let name = String(format: "entry-%05d", index)
+                try updater.add(data: Data(), as: name, modificationDate: TestSupport.date)
+                expected.append(.init(name: name))
+            }
+            try updater.commit()
         }
-        try updater.commit()
         try assertPreserved(old, in: url)
         let after = ZipBytes(data: try Data(contentsOf: url))
         XCTAssertEqual(after.u16(after.end + 10), 65_535)
@@ -234,18 +238,24 @@ final class ZipUpdaterTests: XCTestCase {
         let seven = try String(contentsOf: directory.appendingPathComponent("7zz-t.log"), encoding: .utf8)
         XCTAssertTrue(seven.contains("Files: 65540"))
         TestSupport.report("KAITO UPDATE ZIP64 count=65540; all names, bytes, dates, permissions and CRCs verified")
-        try FileManager.default.removeItem(at: directory.appendingPathComponent("ditto"))
+        try EncoderTestTiming.measure("test.zip64-append.cleanup") {
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("ditto"))
+        }
         // 既存 ZIP64 の locator を読む経路も別の完成書庫で往復する。
         let secondDirectory = try TestSupport.directory("update-existing-zip64")
         let second = secondDirectory.appendingPathComponent("archive.zip")
         try FileManager.default.copyItem(at: url, to: second)
-        let again = try ArchiveUpdater.open(url: second)
-        try again.add(data: added, as: "new.txt", modificationDate: TestSupport.date)
-        try again.commit()
+        try EncoderTestTiming.measure("test.zip64-append.commit") {
+            let again = try ArchiveUpdater.open(url: second)
+            try again.add(data: added, as: "new.txt", modificationDate: TestSupport.date)
+            try again.commit()
+        }
         try assertPreserved(after.data, in: second)
         expected.append(.init(name: "new.txt", data: added))
         try ZipTestSupport.verify(second, expected: expected)
-        try FileManager.default.removeItem(at: secondDirectory.appendingPathComponent("ditto"))
+        try EncoderTestTiming.measure("test.zip64-append.cleanup") {
+            try FileManager.default.removeItem(at: secondDirectory.appendingPathComponent("ditto"))
+        }
     }
 
     func testCommitPreservesModeQuarantineXattrsAndCreationDate() throws {

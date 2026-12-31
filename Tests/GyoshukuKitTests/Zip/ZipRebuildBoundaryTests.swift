@@ -7,19 +7,23 @@ final class ZipRebuildBoundaryTests: XCTestCase {
     func testZIP64CountDropsBelowLimitAndReturnsAfterMixedCommit() throws {
         let directory = try TestSupport.directory("rebuild-zip64-count-down")
         let url = directory.appendingPathComponent("archive.zip")
-        let writer = try ArchiveWriter.create(url: url)
         var expected: [ZipTestSupport.Expected] = []
-        for index in 0..<65_536 {
-            let name = String(format: "entry-%05d", index)
-            try writer.add(data: Data(), as: name, modificationDate: TestSupport.date)
-            expected.append(.init(name: name))
+        try EncoderTestTiming.measure("test.zip64-rebuild.create") {
+            let writer = try ArchiveWriter.create(url: url)
+            for index in 0..<65_536 {
+                let name = String(format: "entry-%05d", index)
+                try writer.add(data: Data(), as: name, modificationDate: TestSupport.date)
+                expected.append(.init(name: name))
+            }
+            try writer.finish()
         }
-        try writer.finish()
         let original = ZipBytes(data: try Data(contentsOf: url))
         XCTAssertEqual(original.u32(original.end - 20), 0x07064B50)
-        let updater = try ArchiveUpdater.open(url: url)
-        try updater.remove(entriesAt: [0, 1, 65_535])
-        try updater.commit()
+        try EncoderTestTiming.measure("test.zip64-rebuild.commit-down") {
+            let updater = try ArchiveUpdater.open(url: url)
+            try updater.remove(entriesAt: [0, 1, 65_535])
+            try updater.commit()
+        }
         expected = Array(expected[2..<65_535])
         let down = ZipBytes(data: try Data(contentsOf: url))
         XCTAssertEqual(down.u16(down.end + 10), 65_533)
@@ -29,20 +33,24 @@ final class ZipRebuildBoundaryTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: directory.appendingPathComponent("unzip-l.log"), encoding: .utf8).contains("65533 files"))
         XCTAssertTrue(try String(contentsOf: directory.appendingPathComponent("7zz-t.log"), encoding: .utf8).contains("Files: 65533"))
         TestSupport.report("KAITO REBUILD ZIP64 down: count=65533, ZIP64 EOCD absent; every entry verified")
-        try FileManager.default.removeItem(at: directory.appendingPathComponent("ditto"))
+        try EncoderTestTiming.measure("test.zip64-rebuild.cleanup") {
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("ditto"))
+        }
 
         let upDirectory = try TestSupport.directory("rebuild-zip64-count-up")
         let upURL = upDirectory.appendingPathComponent("archive.zip")
         try FileManager.default.copyItem(at: url, to: upURL)
-        let again = try ArchiveUpdater.open(url: upURL)
-        try again.rename(entryAt: 0, to: "renamed-00002")
-        expected[0].name = "renamed-00002"
-        for index in 0..<3 {
-            let name = "added-\(index)"
-            try again.add(data: Data(), as: name, modificationDate: TestSupport.date)
-            expected.append(.init(name: name))
+        try EncoderTestTiming.measure("test.zip64-rebuild.commit-up") {
+            let again = try ArchiveUpdater.open(url: upURL)
+            try again.rename(entryAt: 0, to: "renamed-00002")
+            expected[0].name = "renamed-00002"
+            for index in 0..<3 {
+                let name = "added-\(index)"
+                try again.add(data: Data(), as: name, modificationDate: TestSupport.date)
+                expected.append(.init(name: name))
+            }
+            try again.commit()
         }
-        try again.commit()
         let up = ZipBytes(data: try Data(contentsOf: upURL))
         XCTAssertEqual(up.u16(up.end + 10), UInt16.max)
         XCTAssertEqual(up.u32(up.end - 20), 0x07064B50)
@@ -55,7 +63,9 @@ final class ZipRebuildBoundaryTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: upDirectory.appendingPathComponent("unzip-l.log"), encoding: .utf8).contains("65536 files"))
         XCTAssertTrue(try String(contentsOf: upDirectory.appendingPathComponent("7zz-t.log"), encoding: .utf8).contains("Files: 65536"))
         TestSupport.report("KAITO REBUILD ZIP64 up: count=65536, ZIP64 EOCD present; every entry verified")
-        try FileManager.default.removeItem(at: upDirectory.appendingPathComponent("ditto"))
+        try EncoderTestTiming.measure("test.zip64-rebuild.cleanup") {
+            try FileManager.default.removeItem(at: upDirectory.appendingPathComponent("ditto"))
+        }
     }
 
     func testRebuiltCentralDirectoryAddsAndDropsEachZIP64FieldIndependently() throws {

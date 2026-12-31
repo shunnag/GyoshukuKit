@@ -37,7 +37,7 @@ final class LzipCompressorTests: XCTestCase {
             if fallbackBudget >= legacy.memoryPerThread {
                 limited.memoryLimit = fallbackBudget
                 let fallback = try LZMAWriterConfiguration(options: limited, raw: true, lzip: true, physicalMemory: 8 << 30)
-                XCTAssertTrue(fallback.legacyRawWindowSlack)
+                XCTAssertTrue(fallback.usesCompactRawWindow)
                 XCTAssertEqual(fallback.threads, 1)
                 XCTAssertEqual(fallback.properties, properties)
                 XCTAssertEqual(fallback.pieceSize, configuration.pieceSize)

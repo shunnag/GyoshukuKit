@@ -94,6 +94,141 @@ final class LZMAWriterConfigurationTests: XCTestCase {
         }
     }
 
+    // EntryCompressionConfiguration の codec 状態と予算は外から見えない。三枠がちょうど入る予算と
+    // 1 byte 足りない予算の両側で解決結果を固定し、全方式の (状態, 予算, 並列数) を確かめる。
+    func testEntryReservationBoundariesForEveryZIPMethod() throws {
+        let io = UInt64(18 << 20), ample = UInt64(1 << 40)
+        let finder = UInt64(LZMAMatchFinderPipeline.memorySize)
+        func lzma(_ options: WriterOptions, raw: Bool) throws -> UInt64 {
+            try LZMAWriterConfiguration(options: options, raw: raw, physicalMemory: ample).memoryPerThread
+        }
+        let raw = WriterOptions(compressionMethod: .lzma), fast = WriterOptions(compressionMethod: .lzma, lzmaLevel: 1)
+        let xz = WriterOptions(compressionMethod: .xz, lzmaLevel: 6), zstd = WriterOptions(compressionMethod: .zstd)
+        // 方式、一枠の codec 状態、大項目用の finder 予約、memoryLimit が効くか、先行枠。
+        let rows: [(name: String, options: WriterOptions, state: UInt64, finder: UInt64, limited: Bool, early: Int)] = [
+            ("stored", .init(compressionMethod: .stored), 4 << 20, 0, false, 0),
+            ("deflate", .init(compressionMethod: .deflate), 4 << 20, 0, false, 0),
+            ("bzip2", .init(compressionMethod: .bzip2), ParallelBzip2StreamEncoder.memoryReservation(level: 9, threads: 1), 0, true, 0),
+            ("lzma", raw, try lzma(raw, raw: true), finder, true, 1),
+            ("lzma-1", fast, try lzma(fast, raw: true), finder, true, 1),
+            ("xz-apple", .init(compressionMethod: .xz), 130 << 20, 0, true, 0),
+            ("xz-6", xz, try lzma(xz, raw: false), 0, true, 0),
+            ("zstd", zstd, try ZstdWriterConfiguration.zip(options: zstd, physicalMemory: ample).memoryPerThread, 0, true, 1),
+            ("ppmd", .init(compressionMethod: .ppmd, ppmdMemoryMiB: 16), 18 << 20, 0, false, 1),
+            // 検証前の不正な値は既定の16 MiBモデルとして見積もる。
+            ("ppmd-invalid", .init(compressionMethod: .ppmd, ppmdOrder: 99), 18 << 20, 0, false, 1)
+        ]
+        EntryCompressionConfiguration.$testingEntryThreadLimit.withValue(64) {
+            for row in rows {
+                var options = row.options
+                options.compressionThreads = 64
+                func check(_ options: WriterOptions, physicalMemory: UInt64, threads: Int, _ label: String) {
+                    let entry = EntryCompressionConfiguration(options: options, physicalMemory: physicalMemory)
+                    XCTAssertEqual(entry.threads, threads, "\(row.name) \(label)")
+                    XCTAssertEqual(entry.codecThreads, 1, "\(row.name) \(label)")
+                    XCTAssertEqual(entry.longPoleThreads, row.finder > 0 ? 1 : 0, "\(row.name) \(label)")
+                    XCTAssertEqual(entry.earlyLongPoleSlots, row.early, "\(row.name) \(label)")
+                    XCTAssertEqual(entry.maximumPendingInputBytes, UInt64(threads + row.early) << 24, "\(row.name) \(label)")
+                }
+                let exact = 3 * (row.state + io) + row.finder
+                for (budget, threads) in [(exact, 3), (exact - 1, 2)] {
+                    check(options, physicalMemory: 2 * budget, threads: threads, "physical \(threads)")
+                    var limited = options
+                    limited.memoryLimit = budget
+                    check(limited, physicalMemory: ample, threads: row.limited ? threads : 64, "limit \(threads)")
+                }
+            }
+            // 解決できない設定は予算0として扱い、予約せず逐次にする。
+            for options in [WriterOptions(compressionMethod: .lzma, lzmaLevel: 9, memoryLimit: 32 << 20, compressionThreads: 64),
+                            .init(compressionMethod: .xz, lzmaLevel: 9, memoryLimit: 32 << 20, compressionThreads: 64),
+                            .init(compressionMethod: .xz, lzmaLevel: 10, compressionThreads: 64),
+                            .init(compressionMethod: .zstd, zstdLevel: 20, compressionThreads: 64)] {
+                let entry = EntryCompressionConfiguration(options: options, physicalMemory: ample)
+                XCTAssertEqual([entry.threads, entry.codecThreads, entry.longPoleThreads, entry.earlyLongPoleSlots], [1, 1, 0, 0])
+                XCTAssertEqual(entry.maximumPendingInputBytes, 0)
+            }
+            // I/O の予約は注入した入力上限にも従い、LHA も同じ値を加える。
+            for limit in [1 << 20, 16 << 20] {
+                EntryCompressionConfiguration.$testingInputLimit.withValue(limit) {
+                    let io = UInt64(limit + (2 << 20))
+                    for (short, threads) in [(UInt64(0), 3), (1, 2)] {
+                        XCTAssertEqual(EntryCompressionConfiguration(options: .init(compressionThreads: 64),
+                            physicalMemory: 2 * (3 * ((4 << 20) + io) - short)).threads, threads)
+                        XCTAssertEqual(EntryCompressionConfiguration(lhaThreads: 4,
+                            physicalMemory: 2 * (3 * ((32 << 20) + io) - short)).threads, threads)
+                    }
+                }
+            }
+        }
+    }
+
+    func testEntryReservationBoundariesForEverySevenZipMethod() throws {
+        let io = UInt64(18 << 20), ample = UInt64(1 << 40)
+        let finder = UInt64(LZMAMatchFinderPipeline.memorySize)
+        let raw = try LZMAWriterConfiguration(options: .init(), raw: true, physicalMemory: ample).memoryPerThread
+        let own = try LZMAWriterConfiguration(options: .init(lzmaLevel: 6), physicalMemory: ample).memoryPerThread
+        let bzip2 = ParallelBzip2StreamEncoder.memoryReservation(level: 9, threads: 1)
+        let solid = SevenZipSolidMode.on(blockSize: 64 << 20)
+        // folder の状態は片数倍。専用枠は単一 stream の一状態と I/O、LZMA はさらに finder。codecs は境界の両側の値。
+        struct Row {
+            let name: String, method: SevenZipCompressionMethod, options: WriterOptions
+            var inner = false
+            let folder: UInt64, dedicated: UInt64
+            let limited: Bool, longPole: Int, early: Int, codecs: [Int]
+        }
+        let rows = [
+            Row(name: "lzma2-apple", method: .lzma2, options: .init(), folder: 130 << 20, dedicated: 0,
+                limited: true, longPole: 0, early: 0, codecs: [2, 2]),
+            Row(name: "lzma2-6", method: .lzma2, options: .init(lzmaLevel: 6), folder: own, dedicated: 0,
+                limited: true, longPole: 0, early: 0, codecs: [2, 2]),
+            Row(name: "lzma2-solid", method: .lzma2, options: .init(sevenZipSolid: solid), inner: true, folder: 4 * (130 << 20), dedicated: 0,
+                limited: true, longPole: 0, early: 0, codecs: [11, 11]),
+            Row(name: "lzma", method: .lzma, options: .init(), folder: raw, dedicated: raw + io + finder,
+                limited: true, longPole: 2, early: 1, codecs: [5, 5]),
+            Row(name: "bzip2", method: .bzip2, options: .init(), folder: bzip2, dedicated: 0,
+                limited: true, longPole: 0, early: 0, codecs: [2, 2]),
+            Row(name: "ppmd", method: .ppmd, options: .init(ppmdMemoryMiB: 16), folder: 18 << 20, dedicated: (18 << 20) + io,
+                limited: false, longPole: 1, early: 1, codecs: [4, 4]),
+            Row(name: "deflate", method: .deflate, options: .init(), folder: 4 << 20, dedicated: 0,
+                limited: false, longPole: 0, early: 0, codecs: [1, 2]),
+            Row(name: "deflate-solid", method: .deflate, options: .init(sevenZipSolid: solid), inner: true, folder: 64 * (4 << 20), dedicated: 0,
+                limited: false, longPole: 0, early: 0, codecs: [64, 64]),
+            Row(name: "copy", method: .copy, options: .init(), folder: 4 << 20, dedicated: (4 << 20) + io,
+                limited: false, longPole: 1, early: 0, codecs: [4, 8])
+        ]
+        EntryCompressionConfiguration.$testingEntryThreadLimit.withValue(64) {
+            for row in rows {
+                var options = row.options
+                options.sevenZipMethod = row.method
+                options.compressionThreads = 64
+                func check(_ options: WriterOptions, physicalMemory: UInt64, threads: Int, codecs: Int?, _ label: String) {
+                    let entry = EntryCompressionConfiguration(options: options, method: row.method,
+                        physicalMemory: physicalMemory, innerParallelism: row.inner)
+                    XCTAssertEqual(entry.threads, threads, "\(row.name) \(label)")
+                    if let codecs { XCTAssertEqual(entry.codecThreads, codecs, "\(row.name) \(label)") }
+                    XCTAssertEqual(entry.longPoleThreads, row.longPole, "\(row.name) \(label)")
+                    XCTAssertEqual(entry.earlyLongPoleSlots, row.early, "\(row.name) \(label)")
+                    XCTAssertEqual(entry.sevenZipMaximumPendingInputBytes, UInt64(threads + 1 + row.early) << 24, "\(row.name) \(label)")
+                }
+                let exact = 3 * (row.folder + io) + row.dedicated
+                for (index, budget) in [exact, exact - 1].enumerated() {
+                    let threads = 3 - index
+                    check(options, physicalMemory: 2 * budget, threads: threads, codecs: row.codecs[index], "physical \(threads)")
+                    var limited = options
+                    limited.memoryLimit = budget
+                    check(limited, physicalMemory: ample, threads: row.limited ? threads : 64,
+                          codecs: row.limited ? row.codecs[index] : nil, "limit \(threads)")
+                }
+            }
+            for method: SevenZipCompressionMethod in [.lzma, .lzma2] {
+                let options = WriterOptions(sevenZipMethod: method, lzmaLevel: 9, memoryLimit: 32 << 20, compressionThreads: 64)
+                let entry = EntryCompressionConfiguration(options: options, method: method, physicalMemory: ample)
+                XCTAssertEqual([entry.threads, entry.codecThreads, entry.longPoleThreads, entry.earlyLongPoleSlots], [1, 1, 0, 0])
+                XCTAssertEqual(entry.sevenZipMaximumPendingInputBytes, 0)
+            }
+        }
+    }
+
     func testInvalidLevelAndInsufficientMemoryFailBeforeCreatingOutput() throws {
         let directory = try TestSupport.directory("lzma-writer-options")
         for format in [ArchiveFormat.tarXZ, .sevenZip, .zip] {

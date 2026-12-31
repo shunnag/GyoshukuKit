@@ -20,7 +20,7 @@ final class LHAWriter {
     private let pipeline: OrderedChunkPipeline<Data, Data?, Pending>?
     private let entryPipeline: OrderedChunkPipeline<LHAEntryCompressionJob, LHAEncodedMember, LHARecords.Entry>?
     private let entryCancellation = CompressionCancellation()
-    private var waitingMember: (entry: LHARecords.Entry, name: String, mode: UInt16, date: Date, input: Data)?
+    private var waitingMember: (entry: LHARecords.Entry, input: Data)?
 
     struct MemberRecord {
         let headerOffset: UInt64
@@ -35,7 +35,6 @@ final class LHAWriter {
 
     init(output: FileHandle, url: URL, threads: Int = 1,
          method: LHACompressionMethod = .lh5, level: Int = 6, recordsMembers: Bool = false,
-         allowsEntryParallelism: Bool = true,
          encoder: (@Sendable (Data) throws -> Data)? = nil) {
         precondition(WriterOptions.compressionThreadsRange.contains(threads))
         let configuration = LH5Encoder.Configuration(method: method, level: level)
@@ -52,8 +51,8 @@ final class LHAWriter {
         } : nil
         let entryThreads = EntryCompressionConfiguration(lhaThreads: threads).threads
         let cancellation = entryCancellation
-        entryPipeline = allowsEntryParallelism && entryThreads > 1 && method != .stored ? OrderedChunkPipeline(threads: entryThreads) {
-            try LHAEntryCompressor.encode($0, method: method, level: level, cancellation: cancellation)
+        entryPipeline = entryThreads > 1 && method != .stored ? OrderedChunkPipeline(threads: entryThreads) {
+            try LHAEntryCompressor.encode($0, configuration: configuration, cancellation: cancellation)
         } : nil
     }
 
@@ -80,49 +79,36 @@ final class LHAWriter {
             try pipeline?.drain(emit: emit)
             if let waitingMember {
                 self.waitingMember = nil
-                try submitMember(waitingMember.entry, name: waitingMember.name, mode: waitingMember.mode, date: waitingMember.date, input: waitingMember.input)
+                try submitMember(waitingMember.entry, input: waitingMember.input)
             }
             try entryPipeline.waitForCapacity(emit: emitMember)
             var input = Data()
             input.reserveCapacity(Int(size))
-            while input.count < Int(size) {
-                try Task.checkCancellation()
-                let count = min(IOChunk.size, Int(size) - input.count)
-                let bytes = try read(count)
-                guard !bytes.isEmpty, bytes.count <= count else { throw WriterError.sourceChanged(name) }
-                input.append(bytes)
-            }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
-            // 次の member が分かるまで一つだけ保留し、単独なら従来の片並列を使う。
+            try SourceRead.collect(Int(size), into: &input, label: name, read: read)
+            try SourceRead.expectEnd(label: name, read: read)
+            // 次の member が分かるまで一つだけ保留し、単独なら全ての並列数を片に使う。
             if size > Self.compressionChunkSize, entryPipeline.pendingCount == 0 {
-                waitingMember = (entry, name, mode, date, input)
-            } else { try submitMember(entry, name: name, mode: mode, date: date, input: input) }
+                waitingMember = (entry, input)
+            } else { try submitMember(entry, input: input) }
             return
         }
         if size > Self.compressionChunkSize {
             try flushWaitingMember()
             try entryPipeline?.drain(emit: emitMember)
             try pipeline?.drain(emit: emit)
-            if threads == 1 { try addStreamed(entry: entry, name: name, size: size, read: read) }
-            else { try addStreamedParallel(entry: entry, name: name, size: size, read: read) }
+            try addStreamed(entry: entry, name: name, size: size, read: read)
             return
         }
         try pipeline?.waitForCapacity(emit: emit)
         // member 単位で保持し、圧縮で増える場合は原本を -lh0- として保存する。
         // ヘッダーには確定サイズと CRC が必要なので、失敗し得る読み取りも先に済ませる。
         var input = Data()
-        var remaining = size
         var crc: UInt16 = 0
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let requested = Int(min(UInt64(IOChunk.size), remaining))
-            let chunk = try read(requested)
-            guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+        try SourceRead.exactly(size, label: name, read: read) { chunk in
             input.append(chunk)
             crc = LHACRC16.update(crc, chunk)
-            remaining -= UInt64(chunk.count)
         }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+        try SourceRead.expectEnd(label: name, read: read)
         if let pipeline {
             let directory = mode.isDirectoryMode
             try pipeline.submit(directory ? nil : input,
@@ -137,28 +123,27 @@ final class LHAWriter {
         try Task.checkCancellation()
     }
 
-    private func submitMember(_ entry: LHARecords.Entry, name: String, mode: UInt16, date: Date, input: Data) throws {
+    private func submitMember(_ entry: LHARecords.Entry, input: Data) throws {
         let pipeline = entryPipeline!
         try pipeline.waitForCapacity(emit: emitMember)
         let pieces = max(1, (input.count + Self.compressionChunkSize - 1) / Self.compressionChunkSize)
         let innerThreads = min(pieces, max(1, threads / (pipeline.pendingCount + 1)))
-        let spool = try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "lha-entry", diskBacked: input.count > Self.compressionChunkSize)
-        try entryPipeline!.submit(.init(name: name, mode: mode, date: date, data: input, output: spool,
-                                       directory: url.deletingLastPathComponent(),
-                                       threads: innerThreads, encoder: encoder),
+        try pipeline.submit(compressionJob(entry, input: input, threads: innerThreads),
             tag: entry, weight: UInt64(input.count), emit: emitMember)
+    }
+
+    private func compressionJob(_ entry: LHARecords.Entry, input: Data, threads: Int) throws -> LHAEntryCompressionJob {
+        let spool = input.count > Self.compressionChunkSize
+            ? try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "lha-entry", diskBacked: true) : nil
+        return LHAEntryCompressionJob(entry: entry, data: input, spool: spool, threads: threads, encoder: encoder)
     }
 
     private func flushWaitingMember(didEmit: ((UInt64) throws -> Void)? = nil) throws {
         guard let member = waitingMember else { return }
         waitingMember = nil
-        var offset = 0
-        let read: (Int) -> Data = { count in
-            let end = min(member.input.count, offset + count)
-            defer { offset = end }
-            return member.input[offset..<end]
-        }
-        try addStreamedParallel(entry: member.entry, name: member.name, size: UInt64(member.input.count), read: read)
+        let result = try LHAEntryCompressor.encode(compressionJob(member.entry, input: member.input, threads: threads),
+                                                   configuration: configuration, cancellation: entryCancellation)
+        try emitMember(member.entry, result)
         try didEmit?(UInt64(member.input.count))
     }
 
@@ -171,21 +156,22 @@ final class LHAWriter {
     private func emitMember(_ entry: LHARecords.Entry, _ result: LHAEncodedMember?) throws {
         guard let result else { throw WriterError.invalidState }
         try Task.checkCancellation()
-        defer { result.output.close() }
         let offset = recordsMembers ? try output.offset() : 0
-        if let scratch = result.output.scratch {
-            try scratch.handle.seek(toOffset: 0)
-            var remaining = result.length
-            while remaining > 0 {
-                try Task.checkCancellation()
-                let count = Int(min(UInt64(IOChunk.size), remaining))
-                let bytes = try FileRead.readChunk(scratch.handle.fileDescriptor, upTo: count)
-                guard !bytes.isEmpty else { throw WriterError.invalidState }
-                try write(bytes)
-                remaining -= UInt64(bytes.count)
-            }
-        } else { try result.output.forEachChunk(write) }
-        record(entry, offset: offset, headerLength: result.headerLength, dataLength: result.dataLength, method: result.method)
+        switch result.body {
+        case let .memory(data) where data.count <= IOChunk.size:
+            // 小さい member は header と本文を一度の write にまとめる。
+            var bytes = result.header
+            bytes.append(data)
+            try write(bytes)
+        case let .memory(data):
+            try write(result.header)
+            try write(data)
+        case let .spool(spool):
+            defer { spool.close() }
+            try write(result.header)
+            try spool.forEachChunk(write)
+        }
+        record(entry, offset: offset, headerLength: result.header.count, dataLength: result.dataLength, method: result.method)
     }
 
     /// forced store は圧縮用 spool・辞書・member 全体の入力を作らず、CRC だけを確定して header を戻す。
@@ -195,18 +181,12 @@ final class LHAWriter {
         let method = entry.mode.isDirectoryMode ? Method.lhd : Method.lh0
         let placeholder = try entry.header(method: method, packedSize: entry.size, crc: 0)
         try write(placeholder)
-        var remaining = size
         var crc: UInt16 = 0
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let requested = Int(min(UInt64(IOChunk.size), remaining))
-            let chunk = try read(requested)
-            guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+        try SourceRead.exactly(size, label: name, read: read) { chunk in
             try write(chunk)
             crc = LHACRC16.update(crc, chunk)
-            remaining -= UInt64(chunk.count)
         }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+        try SourceRead.expectEnd(label: name, read: read)
         let end = try output.offset()
         try output.seek(toOffset: offset)
         try write(entry.header(method: method, packedSize: entry.size, crc: crc))
@@ -230,8 +210,8 @@ final class LHAWriter {
             dataLength: dataLength, method: method, rawName: name))
     }
 
-    /// 1 MiB を超える member。仮 header を書いてから raw byte を出力へ、圧縮 byte を spool へ書き進め、
-    /// 最後に縮んだ側を残して header を確定する。addStreamed（逐次）と addStreamedParallel（並列）が共有する。
+    /// 1 MiB を超え、項目 worker に渡さない member。並列数が 1 の時、項目の入力上限を超える時、項目窓を作れない時に使う。
+    /// 仮 header を書いてから raw byte を出力へ、圧縮 byte を spool へ書き進め、最後に縮んだ側を残して header を確定する。
     /// 圧縮 byte は名前を残さない ScratchFile に保存し、member を書き終えると閉じる。
     private struct StreamedMember {
         let writer: LHAWriter
@@ -242,8 +222,10 @@ final class LHAWriter {
         let placeholder: Data
         let spool: ScratchFile
         let payloadOffset: UInt64
-        private(set) var remaining: UInt64
-        private(set) var crc: UInt16 = 0
+        private var remaining: UInt64
+        private var crc: UInt16 = 0
+        private var history = Data()
+        private var reachedEnd = false
 
         init(writer: LHAWriter, entry: LHARecords.Entry, name: String, size: UInt64) throws {
             self.writer = writer; self.entry = entry; self.name = name; self.size = size
@@ -255,29 +237,32 @@ final class LHAWriter {
             remaining = size
         }
 
-        /// history に続けて最大 compressionChunkSize を IOChunk.size ずつ読み、raw を出力へ書きつつ CRC を進める。
-        mutating func readChunk(after history: Data, read: (Int) throws -> Data) throws -> Data {
+        /// 前の片の末尾に続けて最大 compressionChunkSize を IOChunk.size ずつ読み、raw を出力へ書きつつ CRC を進める。
+        /// 読み終えたら、入力に続きが無いことを一度だけ確かめて nil を返す。
+        mutating func nextPiece(read: (Int) throws -> Data) throws -> LHAPieceEncoder.Piece? {
+            guard remaining > 0 else {
+                if !reachedEnd {
+                    try SourceRead.expectEnd(label: name, read: read)
+                    reachedEnd = true
+                }
+                return nil
+            }
+            let prefix = history.count
             var input = history
-            let target = history.count + Int(min(UInt64(LHAWriter.compressionChunkSize), remaining))
-            input.reserveCapacity(target)
-            while input.count < target {
-                try Task.checkCancellation()
-                let requested = min(IOChunk.size, target - input.count)
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+            let count = min(UInt64(LHAWriter.compressionChunkSize), remaining)
+            input.reserveCapacity(prefix + Int(count))
+            try SourceRead.exactly(count, label: name, read: read) { chunk in
                 try writer.write(chunk)
                 crc = LHACRC16.update(crc, chunk)
                 input.append(chunk)
                 remaining -= UInt64(chunk.count)
             }
-            return input
+            history = Data(input.suffix(writer.configuration.windowSize))
+            return .init(input: input, prefix: prefix)
         }
 
-        /// 圧縮を続けていれば残りの bit を spool へ流し、縮んだなら spool を payload の位置へ戻して切り詰める。
-        /// 確定した header を仮 header の位置に書き、record する。
-        func finish(compressing: Bool, bits: inout LH5Encoder.Bits) throws {
-            if compressing { try spool.append(bits.finish()) }
-            let shrinks = compressing && spool.length < size
+        /// 縮んだなら spool を payload の位置へ戻して切り詰める。確定した header を仮 header の位置に書き、record する。
+        func finish(shrinks: Bool) throws {
             let packedSize = shrinks ? spool.length : size
             let end = try checkedAdd(payloadOffset, packedSize)
             if shrinks {
@@ -299,77 +284,12 @@ final class LHAWriter {
     private func addStreamed(entry: LHARecords.Entry, name: String, size: UInt64,
                              read: (Int) throws -> Data) throws {
         var member = try StreamedMember(writer: self, entry: entry, name: name, size: size)
-        var bits = LH5Encoder.Bits()
-        var compressing = true
-        var history = Data()
-        while member.remaining > 0 {
-            try Task.checkCancellation()
-            let prefixSize = history.count
-            let input = try member.readChunk(after: history, read: read)
-            if compressing {
-                try LH5Encoder.write(input, startingAt: prefixSize, configuration: configuration, to: &bits)
-                history = Data(input.suffix(configuration.windowSize))
-                try member.spool.append(bits.takeCompleteBytes())
-                // 圧縮出力は増えるだけ。勝てないと分かった時点で、既に書いた raw byte を残して codec の仕事を止める。
-                compressing = member.spool.length < size
-            }
-        }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
-        try member.finish(compressing: compressing, bits: &bits)
-    }
-
-    private struct Piece: Sendable {
-        let input: Data
-        let prefix: Int
-    }
-    private struct PieceOutput: Sendable {
-        let bytes: Data
-        let remainder: LH5Encoder.Bits.Remainder
-    }
-    private enum CompressionStopped: Error { case stored }
-
-    private func addStreamedParallel(entry: LHARecords.Entry, name: String, size: UInt64,
-                                     read: (Int) throws -> Data) throws {
-        var member = try StreamedMember(writer: self, entry: entry, name: name, size: size)
         let spool = member.spool
-        let configuration = self.configuration
-        let pieces = OrderedChunkPipeline<Piece, PieceOutput, Void>(threads: threads) { piece in
-            var bits = LH5Encoder.Bits()
-            try LH5Encoder.write(piece.input, startingAt: piece.prefix, configuration: configuration, to: &bits)
-            let remainder = bits.remainder
-            return PieceOutput(bytes: bits.takeCompleteBytes(), remainder: remainder)
-        }
-        defer { pieces.abandonAndWait() }
-        var bits = LH5Encoder.Bits()
-        var history = Data()
-        var compressing = true
-        func emitPiece(_: Void, _ result: PieceOutput?) throws {
-            guard let result else { throw WriterError.invalidState }
-            bits.append(result.bytes, remainder: result.remainder)
-            try spool.append(bits.takeCompleteBytes())
-            // emit 中に直接 abandon すると、pipeline の取出し途中の tag を消してしまう。
-            // 内部の停止だけを捕捉し、pipeline 自身の失敗時の abandon を通す。
-            if spool.length >= size { throw CompressionStopped.stored }
-        }
-        while member.remaining > 0 {
-            try Task.checkCancellation()
-            if compressing {
-                do { try pieces.waitForCapacity(emit: emitPiece) }
-                catch CompressionStopped.stored { compressing = false; history = Data() }
-            }
-            let prefixSize = history.count
-            let input = try member.readChunk(after: history, read: read)
-            if compressing {
-                history = Data(input.suffix(configuration.windowSize))
-                try pieces.submit(Piece(input: input, prefix: prefixSize), tag: (), emit: emitPiece)
-            }
-        }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
-        if compressing {
-            do { try pieces.finish(emit: emitPiece) }
-            catch CompressionStopped.stored { compressing = false }
-        }
-        try member.finish(compressing: compressing, bits: &bits)
+        let shrinks = try LHAPieceEncoder.encode(size: size, threads: threads, configuration: configuration,
+                                                 to: { try spool.append($0) }, next: { try member.nextPiece(read: read) })
+        // 圧縮をやめた後も、残りの raw byte を最後まで書く。
+        while try member.nextPiece(read: read) != nil {}
+        try member.finish(shrinks: shrinks)
     }
 
     func endMembers() throws -> UInt64 {

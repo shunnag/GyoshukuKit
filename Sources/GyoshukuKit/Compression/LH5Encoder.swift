@@ -8,8 +8,10 @@ import Foundation
 enum LH5Encoder {
     private typealias Chain = SIMD4<UInt32>
 
-    static let windowSize = 8192
     static let blockCommands = 32_768
+    // command 以外の一つの block の最大は、count 16・長さの木 254・command の長さ 9 + 510 × 25・位置の木 226 の計 13,255 bit。
+    // 端数の 1 byte と、最後に置く 8 byte の余りも含めて切り上げる。
+    private static let maximumHeaderBytes = 2048
 
     struct Configuration: Sendable {
         let method: LHACompressionMethod
@@ -62,12 +64,11 @@ enum LH5Encoder {
             throw WriterError.invalidState
         }
         guard initialOffset < input.count else { return }
+        let workspace = Workspace.current(windowSize: windowSize)
+        defer { withExtendedLifetime(workspace) {} }
         try input.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let bytes = raw.bindMemory(to: UInt8.self)
-            let heads = UnsafeMutablePointer<Chain>.allocate(capacity: 65_536)
-            let previous = UnsafeMutablePointer<Chain>.allocate(capacity: windowSize)
-            heads.initialize(repeating: .zero, count: 65_536)
-            defer { heads.deallocate(); previous.deallocate() }
+            let heads = workspace.emptyHeads(), previous = workspace.previous
             var commands: [Command] = []
             commands.reserveCapacity(blockCommands)
             var offset = initialOffset
@@ -134,6 +135,65 @@ enum LH5Encoder {
             }
             if !commands.isEmpty { try writeBlock(commands, configuration: configuration, to: &bits) }
             try Task.checkCancellation()
+            workspace.clearHeads(after: bytes)
+        }
+    }
+
+    /// 一致探索の表。thread ごとに一組を保ち、入力のたびの確保と 1 MiB の消去を省く。
+    /// `previous` は今の入力が登録した位置からだけ辿るので、前の入力の値を消さずに使える。
+    private final class Workspace {
+        private static let bucketCount = 65_536
+        // 表全体の消去より、登録した位置の hash を求め直して消す方が安いと見なす入力の上限。
+        private static let selectiveClearLimit = 16_384
+
+        // pthread key は初期化後に変わらず、値は各 thread の destructor が解放する。
+        nonisolated(unsafe) private static var key: pthread_key_t = {
+            var key = pthread_key_t()
+            precondition(pthread_key_create(&key, { value in
+                Unmanaged<Workspace>.fromOpaque(value).release()
+            }) == 0)
+            return key
+        }()
+
+        let previous: UnsafeMutablePointer<Chain>
+        private let heads: UnsafeMutablePointer<Chain>
+        private let windowSize: Int
+        // 全 bucket が空と確かめた時だけ true。throw で終わった入力や大きい入力の後は false のまま残る。
+        private var headsAreEmpty = false
+
+        private init(windowSize: Int) {
+            self.windowSize = windowSize
+            heads = .allocate(capacity: Self.bucketCount)
+            previous = .allocate(capacity: windowSize)
+        }
+
+        deinit { heads.deallocate(); previous.deallocate() }
+
+        static func current(windowSize: Int) -> Workspace {
+            let cached = pthread_getspecific(key).map { Unmanaged<Workspace>.fromOpaque($0).takeUnretainedValue() }
+            if let cached, cached.windowSize == windowSize { return cached }
+            let workspace = Workspace(windowSize: windowSize)
+            let retained = Unmanaged.passRetained(workspace)
+            guard pthread_setspecific(key, retained.toOpaque()) == 0 else {
+                // thread に預けられなければ、この入力だけで使って解放する。
+                retained.release()
+                return workspace
+            }
+            if let cached { Unmanaged.passUnretained(cached).release() }
+            return workspace
+        }
+
+        func emptyHeads() -> UnsafeMutablePointer<Chain> {
+            if !headsAreEmpty { memset(heads, 0, Self.bucketCount * MemoryLayout<Chain>.stride) }
+            headsAreEmpty = false
+            return heads
+        }
+
+        /// 最後まで登録した入力にだけ呼ぶ。履歴の prefix を含む全位置の bucket を空へ戻す。
+        func clearHeads(after bytes: UnsafeBufferPointer<UInt8>) {
+            guard bytes.count <= Self.selectiveClearLimit else { return }
+            for index in 0..<max(0, bytes.count - 2) { heads[LH5Encoder.hash(bytes, index)] = .zero }
+            headsAreEmpty = true
         }
     }
 
@@ -213,36 +273,63 @@ enum LH5Encoder {
         }
         let commandTree = Huffman(commandFrequencies)
         let positionTree = Huffman(positionFrequencies)
-        bits.write(commands.count, count: 16)
-        if let symbol = commandTree.constant {
-            // count=0 は「空の木」ではなく固定 symbol。実際の command は 0 bit になる。
-            writeLengths(Huffman([Int](repeating: 0, count: 19)), countBits: 5, special: true, to: &bits)
-            bits.write(0, count: 9)
-            bits.write(symbol, count: 9)
-        } else {
-            let lengths = commandLengths(commandTree.lengths)
-            var frequencies = [Int](repeating: 0, count: 19)
-            for token in lengths { frequencies[token.symbol] += 1 }
-            let lengthTree = Huffman(frequencies)
-            writeLengths(lengthTree, countBits: 5, special: true, to: &bits)
-            bits.write(commandTree.count, count: 9)
-            for token in lengths {
-                lengthTree.write(token.symbol, to: &bits)
-                bits.write(token.extra, count: token.bits)
+        // 一つの command は command 符号 16・位置符号 16・位置の下位 15 bit の計 47 bit 以下で、6 byte に収まる。
+        try bits.emit(maximumBytes: maximumHeaderBytes + commands.count * 6) { output in
+            output.write(commands.count, count: 16)
+            if let symbol = commandTree.constant {
+                // count=0 は「空の木」ではなく固定 symbol。実際の command は 0 bit になる。
+                writeLengths(Huffman([Int](repeating: 0, count: 19)), countBits: 5, special: true, to: &output)
+                output.write(0, count: 9)
+                output.write(symbol, count: 9)
+            } else {
+                let lengths = commandLengths(commandTree.lengths)
+                var frequencies = [Int](repeating: 0, count: 19)
+                for token in lengths { frequencies[token.symbol] += 1 }
+                let lengthTree = Huffman(frequencies)
+                writeLengths(lengthTree, countBits: 5, special: true, to: &output)
+                output.write(commandTree.count, count: 9)
+                for token in lengths {
+                    lengthTree.write(token.symbol, to: &output)
+                    output.write(token.extra, count: token.bits)
+                }
             }
-        }
-        // LH5 は NP=14・count 4 bit、LH6 は NP=16・count 5 bit、LH7 は NP=17・count 5 bit。
-        writeLengths(positionTree, countBits: configuration.positionCountBits, special: false, to: &bits)
-        for (index, command) in commands.enumerated() {
-            if index & 4095 == 0 { try Task.checkCancellation() }
-            commandTree.write(command.symbol, to: &bits)
-            if command.symbol >= 256 {
-                let symbol = command.positionSymbol
-                positionTree.write(symbol, to: &bits)
-                if symbol > 1 { bits.write(command.position - (1 << (symbol - 1)), count: symbol - 1) }
-            }
+            // LH5 は NP=14・count 4 bit、LH6 は NP=16・count 5 bit、LH7 は NP=17・count 5 bit。
+            writeLengths(positionTree, countBits: configuration.positionCountBits, special: false, to: &output)
+            try writeCommands(commands, commandCodes: commandTree.codes, positionCodes: positionTree.codes, to: &output)
         }
         // block 間に byte padding は入れない。次の 16 bit count は直後の bit から始まる。
+    }
+
+    private static func writeCommands(_ commands: [Command], commandCodes: [UInt32], positionCodes: [UInt32],
+                                      to output: inout Bits.Emitter) throws {
+        // 書込状態を register に置くため、loop の間は local へ移す。
+        var emitter = output
+        defer { output = emitter }
+        // symbol は、同じ command から頻度を数えた時に両方の表の範囲内と確かめている。
+        try commands.withUnsafeBufferPointer { commands in
+            try commandCodes.withUnsafeBufferPointer { commandCodes in
+                try positionCodes.withUnsafeBufferPointer { positionCodes in
+                    for start in stride(from: 0, to: commands.count, by: 4096) {
+                        try Task.checkCancellation()
+                        for index in start..<min(start + 4096, commands.count) {
+                            let command = commands[index]
+                            let code = commandCodes[command.symbol]
+                            var value = Int(code >> Huffman.lengthBits), count = Int(code & Huffman.lengthMask)
+                            if command.symbol >= 256 {
+                                let symbol = command.positionSymbol
+                                let code = positionCodes[symbol]
+                                let length = Int(code & Huffman.lengthMask), extra = max(0, symbol - 1)
+                                value = value &<< length | Int(code >> Huffman.lengthBits)
+                                // 位置 symbol は bit 長なので、最上位の 1 を除いた下位 symbol - 1 bit だけを続ける。
+                                value = value &<< extra | (command.position & ((1 &<< extra) - 1))
+                                count += length + extra
+                            }
+                            emitter.write(value, count: count)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     struct LengthToken {
@@ -280,7 +367,7 @@ enum LH5Encoder {
         return result
     }
 
-    private static func writeLengths(_ tree: Huffman, countBits: Int, special: Bool, to bits: inout Bits) {
+    private static func writeLengths(_ tree: Huffman, countBits: Int, special: Bool, to bits: inout Bits.Emitter) {
         if let symbol = tree.constant {
             bits.write(0, count: countBits)
             bits.write(symbol, count: countBits)
@@ -313,9 +400,44 @@ enum LH5Encoder {
             let count: Int
         }
 
+        /// 予約済みの領域へ MSB first で書く。毎回 8 byte を置き、完了した byte の数だけ進む。
+        struct Emitter {
+            fileprivate var destination: UnsafeMutableRawPointer
+            fileprivate var pending: UInt64
+            fileprivate var available: Int
+
+            @inline(__always) mutating func write(_ value: Int, count: Int) {
+                assert((0...56).contains(count) && value >= 0 && value >> count == 0 && available < 8)
+                pending = pending &<< count | UInt64(truncatingIfNeeded: value)
+                available &+= count
+                // 未完了の bit と続きの 0 も置くが、次の書込が上書きする。available が 0 なら何を置いても進まない。
+                destination.storeBytes(of: (pending &<< (64 &- available)).bigEndian, as: UInt64.self)
+                destination += available &>> 3
+                available &= 7
+            }
+        }
+
         private var bytes: [UInt8] = []
         private var pending: UInt64 = 0
         private var available = 0
+
+        /// `maximumBytes` を一度に予約し、直前の端数 bit から続ける。最後に置く 8 byte の余りも上限に含める。
+        mutating func emit(maximumBytes: Int, _ body: (inout Emitter) throws -> Void) throws {
+            var pending = self.pending, available = self.available
+            try bytes.append(addingCapacity: maximumBytes) { output in
+                try output.withUnsafeMutableBufferPointer { buffer, count in
+                    let start = UnsafeMutableRawPointer(buffer.baseAddress!)
+                    var emitter = Emitter(destination: start, pending: pending, available: available)
+                    try body(&emitter)
+                    count = emitter.destination - start
+                    assert(count + 8 <= maximumBytes)
+                    pending = emitter.pending
+                    available = emitter.available
+                }
+            }
+            self.pending = pending
+            self.available = available
+        }
 
         var remainder: Remainder { Remainder(value: pending & ((1 << available) - 1), count: available) }
 
@@ -381,8 +503,12 @@ enum LH5Encoder {
     }
 
     struct Huffman {
+        static let lengthBits: UInt32 = 5
+        static let lengthMask: UInt32 = 31
+
         let lengths: [Int]
-        let codes: [Int]
+        // 符号を上位、その長さを下位 5 bit に置く。使わない symbol と固定 symbol は 0(0 bit)。
+        let codes: [UInt32]
         let constant: Int?
         var count: Int { (lengths.lastIndex { $0 != 0 } ?? -1) + 1 }
 
@@ -393,7 +519,7 @@ enum LH5Encoder {
             if symbols.count <= 1 {
                 constant = symbols.first ?? 0
                 lengths = [Int](repeating: 0, count: frequencies.count)
-                codes = lengths
+                codes = [UInt32](repeating: 0, count: frequencies.count)
                 return
             }
             constant = nil
@@ -402,18 +528,18 @@ enum LH5Encoder {
             for length in lengths where length > 0 { counts[length] += 1 }
             var next = [Int](repeating: 0, count: 17)
             for length in 1...16 { next[length] = (next[length - 1] + counts[length - 1]) << 1 }
-            var codes = [Int](repeating: 0, count: frequencies.count)
+            var codes = [UInt32](repeating: 0, count: frequencies.count)
             // 同じ長さは symbol 昇順に連番を割り当て、reader の canonical table と一致させる。
             for symbol in lengths.indices where lengths[symbol] > 0 {
                 let length = lengths[symbol]
-                codes[symbol] = next[length]
+                codes[symbol] = UInt32(next[length]) << Self.lengthBits | UInt32(length)
                 next[length] += 1
             }
             self.codes = codes
         }
 
-        func write(_ symbol: Int, to bits: inout Bits) {
-            bits.write(codes[symbol], count: lengths[symbol])
+        func write(_ symbol: Int, to bits: inout Bits.Emitter) {
+            bits.write(Int(codes[symbol] >> Self.lengthBits), count: Int(codes[symbol] & Self.lengthMask))
         }
 
         private struct Package {

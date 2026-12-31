@@ -14,11 +14,11 @@ swift test
 ## Toolchain と CI
 
 GitHub Actions はコミット SHA で固定し、Dependabot で月 1 回、更新を 1 つの PR にまとめて追跡します。
-必要な外部ツールを `command -v` で確認し、不足時は hosted runner だけで `brew install` します（バージョンは固定しません）。自前 runner の不足は明示的に失敗させます。
+必要な外部ツールの導入は composite action の [install-oracles](../.github/actions/install-oracles/action.yml) にまとめています。`command -v` で確認し、不足時は hosted runner だけで `brew install` します（バージョンは固定しません）。自前 runner の不足は明示的に失敗させます。
 
 `build-and-test` の2 shard は push・同一 repo の PR・定時・手動では `[self-hosted, shunnag-arm64]` を使い、fork PR では hosted の `xcode-27` に送ります。
 自前の Mac mini M4（常時稼働）と MacBook Pro M1 Max（停止時あり）は macOS 27.2 / Xcode 27.1（`/Applications/Xcode.app`、`DEVELOPER_DIR` 指定）を使います。
-隣接する KaitoKit は除去し、SwiftPM の共有 cache は `$RUNNER_TEMP`、manifest cache は checkout 内に限定して tag 参照を保ちます。LHa for UNIX は一時ビルドし、home の symlink は終了時に削除します。
+隣接する KaitoKit は除去し、SwiftPM の共有 cache は `$RUNNER_TEMP`、manifest cache は checkout 内に限定して tag 参照を保ちます。LHa for UNIX は固定した commit から、hosted では job ごとに一時ビルドし、自前 runner では runner と commit ごとに一度ビルドして tool cache に残し、以後の job で使い回します。`~/.local/bin/lha-unix` の symlink はどちらも終了時に削除します。
 `build-for-macos-26` は全 event で hosted の `xcode-27`、`macos-26-runtime` は hosted の `macos-26` を使います。両 job の絶対 checkout path を一致させ、`#filePath` / fixture / `Bundle.module` の参照と path 文字列の比較を保ちます。
 
 Swift 6.3.3 の `-O` は `TaskLocal<function?>.withValue` を誤コンパイルし、valueType metadata が nil になって EXC_BAD_ACCESS となることを2026-10-08に確認しました。Xcode 26 / Swift 6.3 でのビルドはサポートしません。Swift 6.4 でビルドした製品は macOS 26 の OS Swift runtime で動作します。
@@ -29,9 +29,9 @@ Swift 6.3.3 の `-O` は `TaskLocal<function?>.withValue` を誤コンパイル�
 
 PR の `Required CI` は文書だけの変更でも結果を返す。対象の文書だけなら macOS のジョブを省き、コードを変更した場合は全 shard の実行結果を確認する。
 
-debug suite は class 単位で 2 shard に分け、最後の shard は `.github/ci/test-shard-1.txt` 以外の全 class を実行し、shard-coverage job が列挙件数と実行件数の一致を検査します。文書だけの変更では CI を起動しません。main への push は、同じ tree と KaitoKit の tag 集合が PR で通っていれば重い job を省きます。毎日 1 回と手動実行で全体を実行します。
+debug suite は class 単位で 2 shard に分け、最後の shard は `.github/ci/test-shard-1.txt` 以外の全 class を実行し、shard-coverage job が列挙件数と実行件数の一致を検査します。試験の選択と件数の照合は `.github/ci/` の script（`select-shard.py`、`verify-executed.py`、`verify-fullsize.py`）が行います。文書だけの変更では CI を起動しません。main への push は、同じ tree と KaitoKit の tag 集合が PR で通っていれば重い job を省きます。毎日 1 回と手動実行で全体を実行します。
 
-FullSize の大入力 encoder / writer 試験（16件、BZip2追加後）は通常実行で opt-in です。CI では両 OS で有効にします。
+名前に `FullSize` を含む大入力の encoder / writer 試験は、通常の実行では opt-in です。CI では両 OS で有効にし、件数を `swift test list` から求めて全件の実行を確かめます。
 
 ```sh
 GYOSHUKU_LARGE_ENCODER_TESTS=1 swift test -c release -Xswiftc -enable-testing --filter FullSize
@@ -80,7 +80,7 @@ KaitoKit と生バイトで名前を検証します。Archive Utility / Windows 
 2026-09-24 の [並列 LZMA2](verification/2026-09-24-parallel-lzma2.md) と
 [並列 deflate / bzip2](verification/2026-09-24-parallel-deflate-bzip2.md) の検証記録も参照してください。
 
-writer の複数 core 化は[横断検証](verification/2026-10-07-writer-multicore.md)、2026-10-08 の小規模 A/B は[統合記録](verification/2026-10-08-integrated-mini-ab.md)を参照してください。2026-11-05 の LH5・LZW・bzip2 codec 単体の計測と再現手順は [encoder の性能・安定性検証](verification/2026-11-05-encoder-performance.md) にあります。
+writer の複数 core 化は[横断検証](verification/2026-10-07-writer-multicore.md)、2026-10-08 の小規模 A/B は[統合記録](verification/2026-10-08-integrated-mini-ab.md)を参照してください。2026-11-05 の LH5・LZW・bzip2 codec 単体の計測と再現手順は [encoder の性能・安定性検証](verification/2026-11-05-encoder-performance.md) にあります。書庫の更新・小さい項目・memory を含む 2026-12-30 の比較と、試して採らなかったものは[内部整理と高速化の検証](verification/2026-12-30-refactoring.md)にあります。
 
 ## 圧縮 tar の大容量検証
 

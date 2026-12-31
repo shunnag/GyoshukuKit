@@ -202,17 +202,9 @@ struct LHALayout {
                 return data.subdata(in: index..<(index + count))
             }
             let size = max(count, Int(min(4096, length - offset)))
-            var bytes = Data(count: size)
-            try bytes.withUnsafeMutableBytes { buffer in
-                var filled = 0
-                while filled < size {
-                    let actual = try source.read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[filled...]), at: offset + UInt64(filled))
-                    guard actual > 0, actual <= size - filled else { throw refuse("short header read") }
-                    filled += actual
-                }
-            }
-            start = offset; data = bytes
-            return bytes.subdata(in: 0..<count)
+            data = try source.bytes(at: offset, count: size) { refuse("short header read") }
+            start = offset
+            return data.subdata(in: 0..<count)
         }
     }
 }

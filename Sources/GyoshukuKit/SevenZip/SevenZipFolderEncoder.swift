@@ -23,15 +23,17 @@ final class SevenZipFolderEncoder {
     private(set) var compressedSize: UInt64 = 0
     private(set) var packedSize: UInt64 = 0
 
-    init(aes: SevenZipAESEncryptor?, method: SevenZipCompressionMethod = .lzma2, deflateLevel: Int = 6, bzip2Level: Int = 9,
-         lzma: LZMAWriterConfiguration? = nil, ppmd: PPMd7EncoderProperties? = nil,
-         bzip2Threads: Int = 1, cancellation: CompressionCancellation? = nil, workerActivity: (@Sendable (Bool) -> Void)? = nil,
-         size: UInt64 = 0, filter: SevenZipWriteFilter = .none) {
-        self.aes = aes; self.method = method; self.deflateLevel = deflateLevel; self.bzip2Level = bzip2Level
-        self.lzma = lzma; self.size = size; self.filter = filter
-        self.cancellation = cancellation
-        self.bzip2Threads = bzip2Threads; self.workerActivity = workerActivity
-        ppmdConfiguration = ppmd
+    /// 方式ごとの設定は options から解決する。片を直接渡す writer の逐次経路と `encode` が同じ設定になる。
+    init(size: UInt64, options: WriterOptions, aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
+         workerActivity: (@Sendable (Bool) -> Void)? = nil, cancellation: CompressionCancellation? = nil) throws {
+        let method = options.sevenZipMethod
+        self.aes = aes; self.method = method; deflateLevel = options.deflateLevel; bzip2Level = options.bzip2Level
+        lzma = method == .lzma || method == .lzma2
+            ? try LZMAWriterConfiguration(options: options, raw: method == .lzma, parallelFinder: true, size: size) : nil
+        ppmdConfiguration = method == .ppmd ? try options.ppmd7Properties() : nil
+        bzip2Threads = method == .bzip2 ? ParallelBzip2StreamEncoder.resolvedThreads(options: options) : 1
+        self.size = size; self.filter = filter
+        self.workerActivity = workerActivity; self.cancellation = cancellation
         // 空の solid folder でも選択した辞書を宣言する。Apple 経路の既定値は変えない。
         if method == .lzma2, let properties = lzma?.properties {
             self.properties = LZMA2Encoder.dictionaryProperty(for: properties.dictSize)
@@ -133,17 +135,11 @@ final class SevenZipFolderEncoder {
     }
 
     static func encode(size: UInt64, options: WriterOptions, chunkSize: Int? = nil, inlineSingleThread: Bool = false,
-                       aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
+                       batchCount: Int = LZMAWriterConfiguration.batchCount, aes: SevenZipAESEncryptor?, filter: SevenZipWriteFilter = .none,
                        workerActivity: (@Sendable (Bool) -> Void)? = nil, cancellation: CompressionCancellation? = nil, read: (Int) throws -> Data,
                        write: (Data) throws -> Void) throws -> SevenZipFolderEncoder {
-        let encoder = SevenZipFolderEncoder(aes: aes, method: options.sevenZipMethod,
-            deflateLevel: options.deflateLevel, bzip2Level: options.bzip2Level,
-            lzma: options.sevenZipMethod == .lzma || options.sevenZipMethod == .lzma2
-                ? try LZMAWriterConfiguration(options: options, raw: options.sevenZipMethod == .lzma, parallelFinder: true, size: size) : nil,
-            ppmd: options.sevenZipMethod == .ppmd ? try options.ppmd7Properties() : nil,
-            bzip2Threads: options.sevenZipMethod == .bzip2
-                ? ParallelBzip2StreamEncoder.resolvedThreads(options: options) : 1,
-            cancellation: cancellation, workerActivity: workerActivity, size: size, filter: filter)
+        let encoder = try SevenZipFolderEncoder(size: size, options: options, aes: aes, filter: filter,
+            workerActivity: workerActivity, cancellation: cancellation)
         let pipeline = try SevenZipChunkPipeline<Void>(options: options, chunkSize: chunkSize, size: size, inlineSingleThread: inlineSingleThread, workerActivity: workerActivity)
         let filtered = filter == .none ? nil : SevenZipFilteredInput(filter: filter, size: size)
         defer { pipeline.abandonAndWait(); encoder.abandon() }
@@ -156,20 +152,85 @@ final class SevenZipFolderEncoder {
             let count = Int(min(UInt64(pipeline.chunkSize), remaining))
             var data = Data()
             data.reserveCapacity(count)
-            while data.count < count {
-                let requested = min(IOChunk.size, count - data.count)
-                let chunk = try filtered.map { try $0.read(requested, source: read) } ?? read(requested)
-                guard !chunk.isEmpty, chunk.count <= count - data.count else { throw WriterError.sourceChanged("7z folder") }
-                data.append(chunk)
+            // 取消しは片ごとに上で見る。片に収まる限り、要求より長い chunk も受け取る。
+            try SourceRead.collect(count, into: &data, label: "7z folder", bound: .remaining, checksCancellation: false) { requested in
+                try filtered.map { try $0.read(requested, source: read) } ?? read(requested)
             }
             remaining -= UInt64(data.count)
-            try pipeline.submit(data, tag: (), isLast: remaining == 0, emit: emit)
+            try pipeline.submit(data, tag: (), isLast: remaining == 0, batchCount: batchCount, emit: emit)
         }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged("7z folder") }
+        try SourceRead.expectEnd(label: "7z folder", read: read)
         try pipeline.finish(emit: emit)
         try encoder.finish(write: write)
         return encoder
     }
+}
+
+/// 項目窓（SevenZipWriter）と folder 窓（SevenZipBlockWriter）の worker が共有する本体。
+/// 一つの job を、予約された codec 数だけで spool へ符号化する。入力の開き方・CRC・結果の形と、
+/// 失敗した時に spool を閉じる処理は窓ごとに残す。
+struct SevenZipFolderWorker: Sendable {
+    private let chunkSize: Int?
+    private let cancellation: CompressionCancellation
+    private let workerActivity: (@Sendable (Bool) -> Void)?
+    // 窓を作った時点の差替えを、全ての job が使う。
+    private let seams = WorkerSeams()
+
+    init(chunkSize: Int?, cancellation: CompressionCancellation, workerActivity: (@Sendable (Bool) -> Void)? = nil) {
+        self.chunkSize = chunkSize; self.cancellation = cancellation; self.workerActivity = workerActivity
+    }
+
+    func encode(name: String, size: UInt64, options: WriterOptions, threads: Int, aes: SevenZipAESEncryptor?,
+                filter: SevenZipWriteFilter = .none, to spool: OrderedEntrySpool,
+                read: (Int) throws -> Data) throws -> SevenZipFolderEncoder {
+        var workerOptions = options
+        workerOptions.compressionThreads = threads
+        return try seams.bind {
+            let workerRead = SevenZipWriter.testingWorkerRead
+            return try SevenZipFolderEncoder.encode(size: size, options: workerOptions, chunkSize: chunkSize, inlineSingleThread: true,
+                aes: aes, filter: filter, workerActivity: workerActivity, cancellation: cancellation, read: { count in
+                    try cancellation.check()
+                    try workerRead?(name, size)
+                    return try read(count)
+                }, write: { bytes in
+                    try cancellation.check()
+                    try spool.append(bytes)
+                })
+        }
+    }
+}
+
+/// 一つの job へ貸す codec 数。項目窓と folder 窓が同じ予算を同じ規則で分ける。
+/// 片数と、投入の前に空ける最低数は窓ごとに違うので呼出側が決める。上限は要求した並列数から求め、固定の core 数で打ち切らない。
+struct SevenZipThreadShare {
+    /// 長い単一 stream は専用の codec を使い、通常窓の空きを待たず、通常窓の予約にも数えない。
+    let usesReservedCodec: Bool
+    /// 専用の codec を除いた、通常窓が分け合う数。
+    let normalCodecs: Int
+    /// 単一 stream の片数に当たる数。長い LZMA だけが parser と finder の二つを使う。
+    let finderThreads: Int
+    private let isLongPole: Bool
+    private let longPoleThreads: Int
+    private let requestedThreads: Int
+
+    init(method: SevenZipCompressionMethod, isLongPole: Bool, requestedThreads: Int, codecThreads: Int, longPoleThreads: Int) {
+        self.isLongPole = isLongPole; self.longPoleThreads = longPoleThreads; self.requestedThreads = requestedThreads
+        usesReservedCodec = isLongPole && longPoleThreads > 0
+        normalCodecs = codecThreads - longPoleThreads
+        finderThreads = isLongPole && method == .lzma ? min(2, normalCodecs) : 1
+    }
+
+    /// 先行する job の予約が返るまで投入を待つか。
+    func mustWait(assigned: Int, minimum: Int) -> Bool { !usesReservedCodec && normalCodecs - assigned < minimum }
+
+    /// 長い job は空いている枠まで使い、通常の job 向けの等分で逐次化しない。
+    func threads(pieces: Int, assigned: Int, pending: Int) -> Int {
+        if usesReservedCodec { return longPoleThreads }
+        return min(pieces, normalCodecs - assigned, isLongPole ? normalCodecs : max(1, requestedThreads / (pending + 1)))
+    }
+
+    /// 通常窓の予約として数える分。専用の codec は pipeline の専用枠の返却で再利用する。
+    func normalThreads(_ threads: Int) -> Int { usesReservedCodec ? 0 : threads }
 }
 
 /// 作り直した solid folder の scratch と、その folder が持つ file・置換後の定義。

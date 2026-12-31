@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import XCTest
 @testable import GyoshukuKit
 
@@ -50,5 +51,170 @@ final class TarWriterBufferTests: XCTestCase {
         }
         XCTAssertThrowsError(try writer.finish())
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+
+    // MARK: updater の末尾追加（位置・区切りの記録・書込の通知・容量の計上を全て使う）
+
+    private static let spaceFailure = WriterError.io(operation: "free space", code: ENOSPC)
+
+    /// 書込量の計上。呼ばれた時点のファイルには、計上済みの byte だけがあることを確かめる。
+    private final class Accounting {
+        static let start = 1_536
+        let output: URL, limit: Int
+        private(set) var accepted = 0, calls = 0
+        init(_ output: URL, limit: Int = .max) throws {
+            self.output = output
+            self.limit = limit
+            try Data(repeating: 0x5a, count: Self.start).write(to: output)
+        }
+        func willWrite(_ count: Int) throws {
+            XCTAssertEqual(Int(try ZipEditTestSupport.info(output).st_size), Self.start + accepted)
+            guard count > 0 else { return }
+            guard accepted + count <= limit else { throw TarWriterBufferTests.spaceFailure }
+            accepted += count
+            calls += 1
+        }
+        func writer() throws -> ArchiveWriter {
+            try ArchiveWriter.tarAppend(output: FileHandle(forUpdating: output), url: output, at: UInt64(Self.start),
+                                        options: .init(compressionThreads: 4), existingPaths: [],
+                                        recordsMemberLayout: true, willWrite: willWrite)
+        }
+    }
+
+    func testAppendKeepsBytesLayoutsAndContiguousWrites() throws {
+        let root = try TestSupport.directory("tar-append-observed")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var items = try BatchAdditionTestSupport.fixture(root, full: false)
+        for size in [262_143, 262_144, 262_145, 524_288, 1_048_577] {
+            let url = try AdditionProgressTestSupport.file(root, "chunk-\(size)", size: size)
+            items.append(.init(path: url.lastPathComponent, source: .contents(of: url)))
+        }
+        items.append(.init(path: "tree", source: .contents(of: root.appendingPathComponent("input"))))
+        let reference = root.appendingPathComponent("reference.tar")
+        let plain = try ArchiveWriter.create(url: reference, format: .tar)
+        try BatchAdditionTestSupport.singles(plain, items)
+        try plain.finish()
+        let expected = try Data(contentsOf: reference)
+        let start = Accounting.start
+        let members = try TarChunkCutterTestSupport.members(in: expected)
+            .map { [$0.groupStart, $0.dataStart, $0.end].map { UInt64($0 + start) } }
+        for mode in 0..<3 {
+            let accounting = try Accounting(root.appendingPathComponent("append-\(mode).tar")), writes = IOEvents()
+            let writer = try accounting.writer()
+            let end = try ZipCopyEngine.$writeObserver.withValue(writes.write) {
+                if mode == 0 { try BatchAdditionTestSupport.singles(writer, items) }
+                else { try writer.add(items, events: mode == 1 ? nil : { _ in }) }
+                return try writer.endAppendedMembers()
+            }
+            let bytes = try Data(contentsOf: accounting.output)
+            XCTAssertEqual(end, UInt64(bytes.count))
+            XCTAssertEqual(bytes.prefix(start), Data(repeating: 0x5a, count: start))
+            XCTAssertTrue(bytes.dropFirst(start) == expected.prefix(bytes.count - start), "mode \(mode)")
+            XCTAssertEqual(writer.appendedTarMemberLayouts.map { [$0.groupStart, $0.dataStart, $0.end] }, members)
+            // 通知した範囲は書いた順に隙間なく続き、追加した範囲と計上した量に一致する。
+            var cursor = UInt64(start)
+            for range in writes.ranges where !range.isEmpty {
+                XCTAssertEqual(range.lowerBound, cursor)
+                cursor = range.upperBound
+            }
+            XCTAssertEqual(cursor, end)
+            XCTAssertEqual(writes.bytes, UInt64(accounting.accepted))
+        }
+    }
+
+    func testAppendSpaceFailureIsAttributedAndWritesNothingMore() throws {
+        let root = try TestSupport.directory("tar-append-space")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try BatchAdditionTestSupport.small(root, count: 6, size: 1_024)
+        for (limit, index) in [(0, 0), (3 * 1_536 + 600, 3)] {
+            let accounting = try Accounting(root.appendingPathComponent("batch-\(index).tar"), limit: limit)
+            let writer = try accounting.writer()
+            XCTAssertThrowsError(try writer.add(items, events: { _ in })) {
+                let failure = $0 as? ArchiveAdditionError
+                XCTAssertEqual(failure?.index, index)
+                XCTAssertEqual(failure?.path, items[index].path)
+                XCTAssertEqual(failure?.sourceURL, items[index].sourceURL)
+                XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure)
+            }
+            XCTAssertThrowsError(try writer.endAppendedMembers()) { XCTAssertEqual($0 as? WriterError, .invalidState) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
+        }
+        // 項目別の追加の失敗は包まない。
+        let accounting = try Accounting(root.appendingPathComponent("single.tar"), limit: 0)
+        let writer = try accounting.writer()
+        XCTAssertThrowsError(try {
+            try writer.add(data: Data([1]), as: "single", modificationDate: TestSupport.date)
+            _ = try writer.endAppendedMembers()
+        }()) { XCTAssertEqual($0 as? WriterError, Self.spaceFailure) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
+    }
+
+    func testCompressedUpdaterSpaceFailureDuringAppend() throws {
+        let root = try TestSupport.directory("tar-append-scratch-space")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try CompressedTarTestSupport.fixture(root, .tarGzip, large: false), work = try TestSupport.work(in: root)
+        let items = try BatchAdditionTestSupport.small(root, count: 3)
+        let editor = try CompressedTarUpdater.open(reader: CompressedTarTestSupport.open(source),
+                                                   output: work.appendingPathComponent("out.tgz"), format: .tarGzip)
+        // 作業ファイルを先に作り、作成時ではなく追加の計上で失敗させる。
+        try editor.add(data: Data([1]), as: "first")
+        XCTAssertThrowsError(try ScratchFile.$testingFreeSpaceReserve.withValue(.max) { try editor.add(items, events: nil) }) {
+            let failure = $0 as? ArchiveAdditionError
+            XCTAssertEqual(failure?.index, 0)
+            XCTAssertEqual(failure?.sourceURL, items[0].sourceURL)
+            XCTAssertEqual(failure?.underlying as? WriterError, Self.spaceFailure)
+        }
+        XCTAssertThrowsError(try editor.commit()) { XCTAssertEqual($0 as? UpdaterError, .invalidState) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
+    }
+
+    // 256 KiB ちょうどの file は本文を直接書き、長さ 0 の padding で終わる。
+    func testWriteFailureAfterFullChunkBelongsToNextAddition() throws {
+        let root = try TestSupport.directory("tar-buffer-full-chunk")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try [262_144, 1_024].map { size in
+            let url = try AdditionProgressTestSupport.file(root, "file-\(size)", size: size)
+            return ArchiveAddition(path: url.lastPathComponent, source: .contents(of: url))
+        }
+        for appending in [false, true] {
+            let output = root.appendingPathComponent("\(appending).tar")
+            try Data().write(to: output)
+            let handle = try FileHandle(forWritingTo: output)
+            let tar = TarWriter(output: handle, url: output, compressor: nil, recordsMemberLayout: appending,
+                                observesWrites: appending, willWrite: appending ? { _ in } : nil)
+            let writer = ArchiveWriter(output: handle, url: output, format: .tar,
+                                       options: .init(compressionThreads: 4), tarWriter: tar)
+            XCTAssertThrowsError(try writer.add(items, events: { event in
+                guard event == .didFinish(index: 0) else { return }
+                let descriptor = Darwin.open(output.path, O_RDONLY | O_CLOEXEC)
+                defer { Darwin.close(descriptor) }
+                XCTAssertEqual(dup2(descriptor, handle.fileDescriptor), handle.fileDescriptor)
+            })) {
+                let failure = $0 as? ArchiveAdditionError
+                XCTAssertEqual(failure?.index, 1, "appending: \(appending)")
+                XCTAssertEqual(failure?.path, items[1].path, "appending: \(appending)")
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        }
+    }
+
+    // 項目別の追加は戻る前に書き終え、書込の失敗もその呼出しで返す。
+    func testPerItemAppendIsWrittenBeforeReturning() throws {
+        let root = try TestSupport.directory("tar-append-per-item")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let accounting = try Accounting(root.appendingPathComponent("out.tar"), limit: 1_536), writes = IOEvents()
+        let writer = try accounting.writer()
+        try ZipCopyEngine.$writeObserver.withValue(writes.write) {
+            for (index, name) in ["first/", "second/", "third/"].enumerated() {
+                try writer.addDirectory(name, modificationDate: TestSupport.date, ownerIDs: nil)
+                XCTAssertEqual(accounting.accepted, (index + 1) * 512)
+                XCTAssertEqual(writes.bytes, UInt64(accounting.accepted))
+                XCTAssertEqual(Int(try ZipEditTestSupport.info(accounting.output).st_size), Accounting.start + accounting.accepted)
+            }
+            XCTAssertThrowsError(try writer.add(data: Data([1]), as: "fourth", modificationDate: TestSupport.date)) {
+                XCTAssertEqual($0 as? WriterError, Self.spaceFailure)
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: accounting.output.path))
     }
 }

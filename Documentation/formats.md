@@ -78,11 +78,12 @@ BZip2 は小 folder を項目間、大 folder は内部 block を並列圧縮し
 サイズの既定上限は `min(4 GiB, max(64 MiB, 辞書 × 2))`、件数は1,000,000です。
 Apple LZMA2 と他の方式の基準辞書は8 MiB、自前 LZMA / LZMA2 は選択 level の辞書、PPMd は model memory を使います。
 ファイルは分割せず、上限を超えるものは単独の folder にします。全方式と AES・header 暗号化を併用できます。
-一つの block の入力を出力の隣の unlink 済み一時ファイルへ流し、確定したサイズで圧縮します。
-一時ディスクには未出力folderの入力と、メモリの1 MiBを超えてspillした圧縮出力を保持します。
-folder窓は最大16枠で、blockSizeが256 MiBを超える場合とfilterなしCopyはfolder間を逐次処理します。
+一つの block の入力は1 MiBまでメモリに置き、超えると出力の隣の unlink 済み一時ファイルへ移して、確定したサイズで圧縮します。
+filter を使う non-solid の folder は、並列に圧縮する時は16 MiBまでメモリに置きます。
+一時ディスクには、この量を超えた未出力folderの入力と、メモリの1 MiBを超えてspillした圧縮出力を保持します。
+folder窓の枠数は[設定リファレンス](options.md#並列処理と出力の待機)に従い、blockSizeが256 MiBを超える場合とfilterなしCopyはfolder間を逐次処理します。
 ファイルを分割しないため、上限を超える単一入力のspool容量も必要です。
-solid の `maximumPendingInputBytes` はメモリ使用量ではなく、disk 上に待つ folder窓の入力上界です（BZip2 は内側bufferも含む）。
+solid の `maximumPendingInputBytes` はメモリ使用量ではなく、メモリか disk に待つ folder窓の入力上界です（BZip2 は内側bufferも含む）。
 
 `.auto` は先頭64 KiB内の magic / CPU を調べ、x86・x86_64 PE / 単一 Mach-O に BCJ、
 arm64 PE / 単一 Mach-O / ELF64 に ARM64 を使います。universal Mach-O と未判定の入力は変換しません。
@@ -129,6 +130,7 @@ entry / folder 間は並列化しますが、一つのモデルは片に分割�
 LHA は `WriterOptions(lhaMethod: .lh7, lhaLevel: 9)` のように方式と探索量を選べます。
 `.lh5` / `.lh6` / `.lh7` は8 / 32 / 64 KiB辞書を使い、縮まないファイルは `-lh0-` にします。
 `.stored` は圧縮を試さず全ファイルを `-lh0-` で逐次保存します。ディレクトリは常に `-lhd-`、名前はCP932です。
+名前は `/` の byte ごとに directory と file 名に分けてから CP932 にします。U+FF9E / U+FF9F で始まる要素も分かれます。
 圧縮する場合は1 MiBまでのmemberをメモリで処理し、それより大きいmemberは1 MiB入力と方式ごとの辞書履歴で
 分割します。block間のbitを継続し、同じ設定なら逐次・並列の出力byteは一致します。
 
@@ -140,13 +142,16 @@ LHA は `WriterOptions(lhaMethod: .lh7, lhaLevel: 9)` のように方式と探�
 | 8 / 9 | 1024 / 2048 | 1 byte先に長い一致があればliteralを先に置くlazy matching |
 
 最大一致長は全levelで256 byte、Huffman blockは32,768 commandです。level6は従来の探索を維持します。
-64-bit環境でthreadごとの主なbufferは入力1 MiB + 履歴8 / 32 / 64 KiB、hash表512 KiB、
-chain表64 / 256 / 512 KiB、command表512 KiBと圧縮出力約1.1 MiBで、合計の目安は約3.2 / 3.4 / 3.7 MiBです。
+64-bit環境でthreadごとの主なbufferは入力1 MiB + 履歴8 / 32 / 64 KiB、hash表1 MiB、
+chain表128 KiB / 512 KiB / 1 MiB、command表128 KiBと圧縮出力約1.1 MiBで、合計の目安は約3.4 / 3.8 / 4.3 MiBです。
+hash表とchain表は[thread ごとに残し](options.md#thread-ごとに残す作業領域)、次の圧縮で使い回します。
 Foundationの一時コピー・Huffman木の作業領域は別に必要です。storedは通常のI/O bufferだけを使います。
 
 項目窓を含む入力上界は[設定リファレンス](options.md#pending-input-の意味)を参照してください。
 
-圧縮候補は作成直後unlinkするmode0600のspoolへ書き、raw bytesは未完成出力に保持します。
+並列数が2以上なら、1 MiBを超え16 MiBまでのmemberはメモリに置いて圧縮し、終わってからheaderと本文を出力へ書きます。
+それより大きいmemberと、逐次で圧縮する1 MiBを超えるmemberは、raw bytesを未完成出力に書きながら圧縮し、縮んだ時だけ書き直します。
+1 MiBを超えるmemberの圧縮候補は、作成直後unlinkするmode0600のspoolへ書きます。
 作業用ディスクには一時的にraw bytesと圧縮候補の空きが必要です。取消し・途中失敗・容量不足時は
 spoolを閉じ、未完成出力を無効化して削除します。256 MiB入力でのwriter単体peak RSSは約14 MiBでした。
 再現できる測定条件と限界は[横断検証](verification/2026-09-17-release-hardening.md)に記録します。

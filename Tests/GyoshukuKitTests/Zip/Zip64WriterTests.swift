@@ -83,14 +83,16 @@ final class Zip64WriterTests: XCTestCase {
     func testZIP64MoreThan65535EntriesRoundTrips() throws {
         let directory = try TestSupport.directory("zip64-count")
         let url = directory.appendingPathComponent("archive.zip")
-        let writer = try ArchiveWriter.create(url: url)
         var expected: [ZipTestSupport.Expected] = []
-        for index in 0..<65_536 {
-            let name = String(format: "entry-%05d", index)
-            try writer.add(data: Data(), as: name, modificationDate: TestSupport.date)
-            expected.append(.init(name: name))
+        try EncoderTestTiming.measure("test.zip64-count.create") {
+            let writer = try ArchiveWriter.create(url: url)
+            for index in 0..<65_536 {
+                let name = String(format: "entry-%05d", index)
+                try writer.add(data: Data(), as: name, modificationDate: TestSupport.date)
+                expected.append(.init(name: name))
+            }
+            try writer.finish()
         }
-        try writer.finish()
         let bytes = ZipBytes(data: try Data(contentsOf: url))
         XCTAssertEqual(bytes.u16(bytes.end + 8), UInt16.max)
         XCTAssertEqual(bytes.u16(bytes.end + 10), UInt16.max)
@@ -104,7 +106,9 @@ final class Zip64WriterTests: XCTestCase {
         XCTAssertEqual(bytes.u64(zip64End + 48), UInt64(bytes.central))
         try ZipTestSupport.verify(url, expected: expected)
         TestSupport.report("KAITO ZIP64 count=65536; all names, bytes, dates, permissions and CRCs verified")
-        try FileManager.default.removeItem(at: directory.appendingPathComponent("ditto"))
+        try EncoderTestTiming.measure("test.zip64-count.cleanup") {
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("ditto"))
+        }
     }
 
     func testZIP64PerFieldSentinelsAtExactBoundaries() throws {

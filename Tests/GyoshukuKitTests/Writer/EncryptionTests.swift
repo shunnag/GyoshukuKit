@@ -499,8 +499,7 @@ final class EncryptionTests: XCTestCase {
                 let renamed = try XCTUnwrap(EncryptionTestSupport.localRecords(url)["renamed-original.txt"])
                 let old = try XCTUnwrap(before["original.txt"])
                 func payload(_ record: Data) -> Data {
-                    let bytes = ZipBytes(data: record)
-                    return Data(record.dropFirst(30 + Int(bytes.u16(26)) + Int(bytes.u16(28))))
+                    Data(record.dropFirst(ZipBytes(data: record).payloadRange(at: 0).lowerBound))
                 }
                 XCTAssertEqual(payload(old), payload(renamed))
                 let plain = try ArchiveUpdater.open(url: url)

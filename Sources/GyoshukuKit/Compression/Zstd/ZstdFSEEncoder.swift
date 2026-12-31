@@ -124,30 +124,18 @@ struct ZstdSequenceEntropy {
     let mode: Int
     let description: Data
     let table: ZstdFSEEncoder?
-    let rleSymbol: Int?
     var log: Int { table?.log ?? 0 }
     @inline(__always) func start(_ symbol: Int) -> Int { table?.start(symbol) ?? 0 }
     func withTransitions<R>(_ body: (UnsafePointer<UInt32>?, Int) -> R) -> R {
         if let table { return table.withTransitions { body($0, $1) } }
         return body(nil, 0)
     }
-    @inline(__always) func encode(_ symbol: Int, state: inout Int, to bits: inout ZstdBitWriter) {
-        table?.encode(symbol, state: &state, to: &bits)
-    }
-    static func choose(_ symbols: [Int], predefined: ZstdFSEEncoder, maximumLog: Int) -> Self {
-        var counts = [Int](repeating: 0, count: 53)
-        counts.withUnsafeMutableBufferPointer { buffer in
-            let frequencies = buffer.baseAddress!
-            for symbol in symbols { frequencies[symbol] += 1 }
-        }
-        return choose(counts: counts, last: symbols.last!, count: symbols.count, predefined: predefined, maximumLog: maximumLog)
-    }
     static func choose(counts: [Int], last: Int, count: Int, predefined: ZstdFSEEncoder, maximumLog: Int, fast: Bool = false) -> Self {
-        var best = Self(mode: 0, description: Data(), table: predefined, rleSymbol: nil)
+        var best = Self(mode: 0, description: Data(), table: predefined)
         var cost = ZstdFSEEncoder.estimatedCost(counts, last: last, probabilities: predefined.probabilities, log: predefined.log)
         let present = counts.filter { $0 > 0 }.count
         if present == 1 {
-            if 8 * 256 < cost { best = Self(mode: 1, description: Data([UInt8(last)]), table: nil, rleSymbol: last) }
+            if 8 * 256 < cost { best = Self(mode: 1, description: Data([UInt8(last)]), table: nil) }
             return best
         }
         let minimum = max(5, Int.bitWidth - (present - 1).leadingZeroBitCount)
@@ -167,7 +155,7 @@ struct ZstdSequenceEntropy {
         }
         if let (probabilities, log) = selected {
             let table = ZstdFSEEncoder(probabilities: probabilities, log: log)
-            best = Self(mode: 2, description: table.description, table: table, rleSymbol: nil)
+            best = Self(mode: 2, description: table.description, table: table)
         }
         return best
     }

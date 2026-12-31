@@ -42,9 +42,12 @@ enum OptInGate {
     }
 
     /// class 名は呼び出し元の file 名から取る（一 file に一つの XCTestCase で、file 名が class 名）。
-    private static func skip(_ key: String, _ expected: String, _ fileID: String) -> XCTSkip {
+    static func testClass(_ fileID: String) -> String {
         let file = fileID.split(separator: "/").last.map(String.init) ?? fileID
-        let testClass = file.hasSuffix(".swift") ? String(file.dropLast(".swift".count)) : file
-        return XCTSkip("Set \(key)=\(expected) to run \(testClass); see Tests/README.md")
+        return file.hasSuffix(".swift") ? String(file.dropLast(".swift".count)) : file
+    }
+
+    private static func skip(_ key: String, _ expected: String, _ fileID: String) -> XCTSkip {
+        XCTSkip("Set \(key)=\(expected) to run \(testClass(fileID)); see Tests/README.md")
     }
 }

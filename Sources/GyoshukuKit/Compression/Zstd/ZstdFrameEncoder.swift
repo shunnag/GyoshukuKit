@@ -8,11 +8,8 @@ final class ZstdFrameEncoder {
     static let blockSize = 128 << 10
     let properties: ZstdEncoderProperties
     private let contentSize: UInt64?
-    private let parser: ZstdParser
-    private let literalWorkspace = ZstdHuffmanEncoder.Workspace()
-    private let sequenceWorkspace: ZstdSequences.Workspace
-    private let storage: UnsafeMutablePointer<UInt8>
-    private let literalStorage: UnsafeMutablePointer<UInt8>
+    /// 使い終えるまで、この frame だけが所有する。終了・失敗で thread へ返し、以後は nil。
+    private var workspace: ZstdWorkspace?
     private let capacity: Int
     private var blockStart = 0
     private var pendingCount = 0
@@ -25,19 +22,16 @@ final class ZstdFrameEncoder {
     private let collectProfile: Bool
     private(set) var profile = ZstdEncoderProfile()
     var pendingInputBytes: UInt64 { UInt64(pendingCount) }
-    var estimatedMemoryBytes: Int { properties.estimatedMemoryBytes }
 
     init(level: Int = 3, contentSize: UInt64? = nil, collectProfile: Bool = false) throws {
         properties = try .preset(level)
         self.contentSize = contentSize
         self.collectProfile = collectProfile
-        parser = ZstdParser(properties: properties)
-        sequenceWorkspace = ZstdSequences.Workspace(capacity: Self.blockSize / 3)
         capacity = 2 * properties.windowSize + Self.blockSize
-        storage = .allocate(capacity: capacity)
-        literalStorage = .allocate(capacity: Self.blockSize)
+        workspace = .take(properties: properties, contentSize: contentSize)
     }
-    deinit { storage.deallocate(); literalStorage.deallocate() }
+    // 書き終えずに捨てられた frame の表は、次の frame が使う前に全て消す。
+    deinit { workspace?.park() }
 
     /// emit is called as each block becomes available. The caller owns emitted Data.
     /// Completion, cancellation or any error (including emit) makes this instance terminal.
@@ -50,6 +44,7 @@ final class ZstdFrameEncoder {
             guard contentSize.map({ size <= $0 }) ?? true else { throw WriterError.sourceChanged("zstd content size") }
             if finish, let contentSize, size != contentSize { throw WriterError.sourceChanged("zstd content size") }
             if !started && (!data.isEmpty || finish) { try emit(header()); started = true }
+            let storage = workspace!.window
             try data.withUnsafeBytes { bytes in
                 var offset = 0
                 while offset < bytes.count {
@@ -70,9 +65,13 @@ final class ZstdFrameEncoder {
                 try block(last: true, emit: emit)
                 var trailer = Data(); zstdAppendLE(UInt64(UInt32(truncatingIfNeeded: checksum.digest())), bytes: 4, to: &trailer)
                 try emit(trailer); finished = true
+                if received <= UInt64(Self.blockSize) { workspace!.clearSingleBlock(count: Int(received)) }
+                releaseWorkspace()
             }
-        } catch { finished = true; throw error }
+        } catch { finished = true; releaseWorkspace(); throw error }
     }
+
+    private func releaseWorkspace() { workspace?.park(); workspace = nil }
 
     /// A complete frame for a chunk. Independent instances are safe to run concurrently.
     static func encode(_ chunk: Data, level: Int = 3) throws -> Data {
@@ -97,8 +96,19 @@ final class ZstdFrameEncoder {
         zstdAppendLE(storedSize, bytes: fieldBytes, to: &result)
         return result
     }
+    /// 3 byte の header と count byte の中身を、合計の長さで一度だけ確保した Data に写す。header の size は RLE だけ中身と違う。
+    private func assemble(type: Int, size: Int, count: Int, last: Bool, _ copy: (inout Data) -> Void) -> Data {
+        let start = collectProfile ? ProcessInfo.processInfo.systemUptime : 0
+        var output = Data(); output.reserveCapacity(3 + count)
+        zstdAppendLE(UInt64((size << 3) | (type << 1) | (last ? 1 : 0)), bytes: 3, to: &output)
+        copy(&output)
+        assert(output.count == 3 + count)
+        if collectProfile { profile.assembly += ProcessInfo.processInfo.systemUptime - start }
+        return output
+    }
     private func block(last: Bool, emit: (Data) throws -> Void) throws {
         try Task.checkCancellation()
+        let workspace = workspace!, parser = workspace.parser, storage = workspace.window
         let n = pendingCount, bytes = storage + blockStart
         if position >= 1 << 31 {
             parser.finder.rebase(by: 1 << 30); position -= 1 << 30
@@ -109,10 +119,10 @@ final class ZstdFrameEncoder {
                 parser.finder.insert(bytes - back, position: position - back, available: n + back)
             }
         }
-        var type = 0, payload = Data()
+        let output: Data
         let rle = n > 0 && (1..<n).allSatisfy { bytes[$0] == bytes[0] }
         if rle {
-            type = 1; payload.append(bytes[0])
+            output = assemble(type: 1, size: n, count: 1, last: last) { $0.append(bytes[0]) }
             // RLE/raw blocks preserve repeat offsets and entropy state, but still enter the LZ history.
             for i in stride(from: 0, to: n, by: 4) { parser.finder.insert(bytes + i, position: position + i, available: n - i) }
         } else if n > 0 {
@@ -121,7 +131,7 @@ final class ZstdFrameEncoder {
             if collectProfile { profile.matchAndParse += ProcessInfo.processInfo.systemUptime - start }
             start = collectProfile ? ProcessInfo.processInfo.systemUptime : 0
             var literalCount = 0
-            let destination = UnsafeMutableRawPointer(literalStorage)
+            let destination = UnsafeMutableRawPointer(workspace.literalBytes)
             sequences.withUnsafeBufferPointer { sequences in
                 var cursor = 0
                 for s in sequences {
@@ -145,22 +155,24 @@ final class ZstdFrameEncoder {
             let literalTiming: ((Double, Double, Double) -> Void)? = collectProfile ? { [self] histogram, tables, bits in
                 profile.literalHistogram += histogram; profile.literalTables += tables; profile.literalBits += bits
             } : nil
-            var compressed = ZstdHuffmanEncoder.literals(UnsafeRawBufferPointer(start: literalStorage, count: literalCount), workspace: literalWorkspace, profile: literalTiming)
+            let literals = ZstdHuffmanEncoder.literals(UnsafeRawBufferPointer(start: workspace.literalBytes, count: literalCount), workspace: workspace.literals, profile: literalTiming)
             if collectProfile { profile.literals += ProcessInfo.processInfo.systemUptime - start }
             start = collectProfile ? ProcessInfo.processInfo.systemUptime : 0
             let timing: ((Double, Double, Double) -> Void)? = collectProfile ? { [self] codes, tables, bits in
                 profile.sequenceCodes += codes; profile.sequenceTables += tables; profile.sequenceBits += bits
             } : nil
-            compressed.append(ZstdSequences.encode(sequences, repeats: &proposedRepeats, workspace: sequenceWorkspace, fast: properties.strategy == .fast, profile: timing))
+            let section = ZstdSequences.encode(sequences, repeats: &proposedRepeats, workspace: workspace.sequences, fast: properties.strategy == .fast, profile: timing)
             if collectProfile { profile.sequences += ProcessInfo.processInfo.systemUptime - start }
-            if compressed.count < n && compressed.count <= Self.blockSize {
-                type = 2; payload = compressed
+            let size = literals.count + section.count
+            if size < n && size <= Self.blockSize {
+                output = assemble(type: 2, size: size, count: size, last: last) { $0.append(literals); $0.append(section) }
                 parser.updatePrices(sequences, repeats: repeats); repeats = proposedRepeats
-            } else { payload.append(bytes, count: n) }
+            } else {
+                output = assemble(type: 0, size: n, count: n, last: last) { $0.append(bytes, count: n) }
+            }
+        } else {
+            output = assemble(type: 0, size: 0, count: 0, last: last) { _ in }
         }
-        var output = Data()
-        zstdAppendLE(UInt64(((type == 1 ? n : payload.count) << 3) | (type << 1) | (last ? 1 : 0)), bytes: 3, to: &output)
-        output.append(payload)
         try Task.checkCancellation()
         try emit(output)
         position += n; blockStart += n; pendingCount = 0
@@ -170,6 +182,99 @@ final class ZstdFrameEncoder {
             UnsafeMutableRawPointer(storage).copyMemory(from: storage + blockStart - retained, byteCount: retained)
             blockStart = retained
         }
+    }
+}
+
+/// 一つの frame が使う表と buffer。使い終えた分を thread ごとに一つだけ残し、同じ段階の次の frame が引き継ぐ。
+///
+/// 使用中は thread の slot から外して frame が所有する。emit の中で別の frame を始めても、write の間に
+/// 実行 thread が替わっても、二つの frame が同じ表を使うことはない。残した分は thread の終了時に解放する。
+final class ZstdWorkspace {
+    /// frame の長さに比例する表（木の link、parser の node と sequence、入力の window）を thread に残す上限。
+    /// 越えた表は frame の終わりに一つずつ解放する。段階で決まる hash と row の表は大きさに依らず残す。
+    static let retainedTableBytes = 1 << 20
+    let properties: ZstdEncoderProperties
+    let parser: ZstdParser
+    let literals = ZstdHuffmanEncoder.Workspace()
+    let sequences = ZstdSequences.Workspace(capacity: ZstdFrameEncoder.blockSize / 3)
+    let literalBytes: UnsafeMutablePointer<UInt8>
+    private var windowStorage: UnsafeMutablePointer<UInt8>?
+    private var windowCapacity = 0
+    var window: UnsafeMutablePointer<UInt8> { windowStorage! }
+    // 使い始めに false にし、書いた所を消し終えた時だけ戻す。失敗や中断で返った表は false のまま残る。
+    private(set) var isClear = false
+
+    private init(properties: ZstdEncoderProperties, contentSize: Int) {
+        self.properties = properties
+        parser = ZstdParser(properties: properties, positions: contentSize)
+        literalBytes = .allocate(capacity: ZstdFrameEncoder.blockSize)
+        reserveWindow(contentSize: contentSize)
+    }
+    deinit { literalBytes.deallocate(); windowStorage?.deallocate() }
+
+    // 履歴の詰め直しは常に window 二つ分を基準にする。それに届かない短い frame は全長が収まればよい。
+    private func reserveWindow(contentSize: Int) {
+        let capacity = contentSize <= Self.retainedTableBytes ? Self.retainedTableBytes
+            : 2 * properties.windowSize + ZstdFrameEncoder.blockSize
+        guard capacity > windowCapacity else { return }
+        windowStorage?.deallocate()
+        windowStorage = .allocate(capacity: capacity); windowCapacity = capacity
+    }
+
+    // Swift の thread dictionary に依存せず、worker の終了時に解放する。
+    private static let key: pthread_key_t = {
+        var key = pthread_key_t()
+        precondition(pthread_key_create(&key, { Unmanaged<ZstdWorkspace>.fromOpaque($0).release() }) == 0)
+        return key
+    }()
+
+    /// 新しい frame の表。contentSize は frame がそれより長くならないことを呼出側が保証する時だけ渡す。
+    static func take(properties: ZstdEncoderProperties, contentSize: UInt64?) -> ZstdWorkspace {
+        let contentSize = Int(clamping: contentSize ?? .max)
+        if let parked = pthread_getspecific(key) {
+            precondition(pthread_setspecific(key, nil) == 0)
+            let workspace = Unmanaged<ZstdWorkspace>.fromOpaque(parked).takeRetainedValue()
+            if workspace.properties.level == properties.level {
+                workspace.prepare(contentSize: contentSize)
+                return workspace
+            }
+            // 寸法も探索の深さも段階だけで決まる。違う段階の分は、二つを同時に持たないよう先に解放する。
+        }
+        return ZstdWorkspace(properties: properties, contentSize: contentSize)
+    }
+    private func prepare(contentSize: Int) {
+        if !isClear { parser.finder.clear() }
+        isClear = false
+        parser.resetPrices()
+        parser.finder.reserveLinks(positions: contentSize)
+        reserveWindow(contentSize: contentSize)
+    }
+
+    /// 一つの block だけで正常に終わった frame が書いた表を消す。入力はまだ window の先頭にある。
+    func clearSingleBlock(count: Int) {
+        // 1位置の散らばった書込を、連続した64 byteの消去と同じ費用と見積もる。長い frame は次に使う時に全体を消す。
+        guard 64 * count <= parser.finder.tableBytes else { return }
+        parser.finder.clear(inserted: window, count: count)
+        isClear = true
+    }
+
+    /// 現在の thread に残す。既に別の frame の分があれば、こちらを捨てる。
+    func park() {
+        guard pthread_getspecific(Self.key) == nil else { return }
+        parser.releaseLargeTables()
+        if windowCapacity > Self.retainedTableBytes { windowStorage?.deallocate(); windowStorage = nil; windowCapacity = 0 }
+        let retained = Unmanaged.passRetained(self)
+        // 登録できなければ残さないだけで、frame の結果は変わらない。
+        if pthread_setspecific(Self.key, retained.toOpaque()) != 0 { retained.release() }
+    }
+
+    /// 試験用。現在の thread に残っている分。
+    static var parked: ZstdWorkspace? {
+        pthread_getspecific(key).map { Unmanaged<ZstdWorkspace>.fromOpaque($0).takeUnretainedValue() }
+    }
+    /// 試験用。確保している byte 数。malloc の管理領域と、13 KiB の固定の頻度表は含めない。
+    var allocatedBytes: Int {
+        parser.allocatedBytes + sequences.capacity * 2 * MemoryLayout<Int>.stride + ZstdFrameEncoder.blockSize + windowCapacity
     }
 }
 
@@ -184,8 +289,9 @@ struct ZstdEncoderProfile {
     var sequenceCodes = 0.0
     var sequenceTables = 0.0
     var sequenceBits = 0.0
+    var assembly = 0.0
     func report(corpus: String, level: Int) -> String {
-        String(format: "ZSTD-PROFILE\t%@\t%d\tinput+xxh64=%.6f\tmatch+parse=%.6f\tliterals=%.6f\tsequences=%.6f\tcodes=%.6f\ttables=%.6f\tbits=%.6f\tliteral-histogram=%.6f\tliteral-tables=%.6f\tliteral-bits=%.6f",
-               corpus, level, inputAndChecksum, matchAndParse, literals, sequences, sequenceCodes, sequenceTables, sequenceBits, literalHistogram, literalTables, literalBits)
+        String(format: "ZSTD-PROFILE\t%@\t%d\tinput+xxh64=%.6f\tmatch+parse=%.6f\tliterals=%.6f\tsequences=%.6f\tcodes=%.6f\ttables=%.6f\tbits=%.6f\tliteral-histogram=%.6f\tliteral-tables=%.6f\tliteral-bits=%.6f\tassembly=%.6f",
+               corpus, level, inputAndChecksum, matchAndParse, literals, sequences, sequenceCodes, sequenceTables, sequenceBits, literalHistogram, literalTables, literalBits, assembly)
     }
 }

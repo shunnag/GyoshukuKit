@@ -48,7 +48,7 @@ final class ZipZstdWriterTests: XCTestCase {
                         let aes = ZipBytes(data: try XCTUnwrap(cd.extras(0, local: false)[0x9901]))
                         XCTAssertEqual(aes.u16(5), empty ? 0 : 93)
                     } else if encryption == nil && !empty {
-                        let start = local + 30 + Int(bytes.u16(local + 26)) + Int(bytes.u16(local + 28))
+                        let start = bytes.payloadRange(at: local).lowerBound
                         let frame = bytes.data.subdata(in: start..<(start + Int(cd.u32(20))))
                         XCTAssertEqual(try ZstdWriterTestSupport.frames(frame).count, 1)
                         let stream = directory.appendingPathComponent("entry-\(index).zst")
@@ -72,9 +72,7 @@ final class ZipZstdWriterTests: XCTestCase {
             try writer.finish()
             let bytes = ZipBytes(data: try Data(contentsOf: url))
             if let baseline { XCTAssertEqual(bytes.data, baseline) } else { baseline = bytes.data }
-            let start = 30 + Int(bytes.u16(26)) + Int(bytes.u16(28))
-            let frame = bytes.data.subdata(in: start..<(start + Int(bytes.u32(18))))
-            XCTAssertEqual(try ZstdWriterTestSupport.frames(frame).map(\.contentSize), [UInt64(item.data.count)])
+            XCTAssertEqual(try ZstdWriterTestSupport.frames(bytes.firstPayload).map(\.contentSize), [UInt64(item.data.count)])
             try verify(url, items: [item])
         }
     }

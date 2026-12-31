@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import KaitoKit
 import XCTest
@@ -147,5 +148,45 @@ enum StreamEncoderTestSupport {
         }
         try ReferenceTool.run(compress, ["-f", "-b", "\(maxbits)", copy.path], in: directory, log: label + "-compress-file")
         return try Data(contentsOf: encoded)
+    }
+}
+
+/// Apple の stream API を製品の encoder と同じ区切りで直接呼ぶ参照。製品側の loop を再利用しない。
+/// 出力 byte は OS の codec が決めるので、固定値ではなく同じ OS の呼出し結果と比べる。
+final class ReferenceAppleStreamEncoder {
+    private let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+    private var output = [UInt8](repeating: 0, count: 256 * 1024)
+
+    init(_ algorithm: compression_algorithm) {
+        precondition(compression_stream_init(stream, COMPRESSION_STREAM_ENCODE, algorithm) == COMPRESSION_STATUS_OK)
+    }
+
+    deinit {
+        compression_stream_destroy(stream)
+        stream.deallocate()
+    }
+
+    /// 一回の write が出力する塊を順に返す。
+    func write(_ input: Data, finish: Bool) -> [Data] {
+        if input.isEmpty && !finish { return [] }
+        // 空入力でも有効な pointer を渡すため、一 byte 余分に確保する。
+        let bytes = [UInt8](input) + [0]
+        var chunks: [Data] = [], offset = 0
+        while true {
+            let status = bytes.withUnsafeBufferPointer { source in
+                output.withUnsafeMutableBufferPointer { target in
+                    stream.pointee.src_ptr = source.baseAddress! + offset
+                    stream.pointee.src_size = input.count - offset
+                    stream.pointee.dst_ptr = target.baseAddress!
+                    stream.pointee.dst_size = target.count
+                    return compression_stream_process(stream, finish ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+                }
+            }
+            precondition(status != COMPRESSION_STATUS_ERROR)
+            offset = input.count - stream.pointee.src_size
+            let produced = output.count - stream.pointee.dst_size
+            if produced > 0 { chunks.append(Data(output[..<produced])) }
+            if status == COMPRESSION_STATUS_END || (!finish && offset == input.count) { return chunks }
+        }
     }
 }

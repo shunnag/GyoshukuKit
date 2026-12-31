@@ -1,11 +1,11 @@
-import CryptoKit
 import Foundation
 import XCTest
 @testable import GyoshukuKit
 
-// 1 MiB を超える member は LHAWriter.StreamedMember の経路（仮 header・raw の先書き・spool・header の確定）を通る。
-// その出力 byte を逐次（threads 1）と並列（threads 4）で凍結する。LHAWriterParallelTests の直列参照は 1 MiB 以下の
-// member だけを見るので、大きい member の byte 同一性はここで守る。
+// 1 MiB を超える member の出力 byte を、逐次（threads 1）と並列（threads 4）で凍結する。
+// 逐次は LHAWriter.StreamedMember の経路（仮 header・raw の先書き・spool・header の確定）を通る。
+// 並列では、ここの大きさ（16 MiB 以下）の member は項目 worker が LHAEntryCompressor でメモリから圧縮する。
+// LHAWriterParallelTests の直列参照は 1 MiB 以下の member だけを見るので、大きい member の byte 同一性はここで守る。
 final class LHAWriterStreamedMemberIdentityTests: XCTestCase {
     func testStreamedMemberBytesAreFrozenAtEveryThreadCount() throws {
         let directory = try TestSupport.directory("lha-streamed-member-identity")
@@ -35,7 +35,7 @@ final class LHAWriterStreamedMemberIdentityTests: XCTestCase {
             let bytes = try Data(contentsOf: url)
             XCTAssertEqual(try LHABytes(bytes).members.map(\.method),
                            ["-lhd-", "-lh5-", "-lh0-", "-lh0-", "-lh0-", "-lh5-"], "threads=\(threads)")
-            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            let hash = bytes.sha256Hex
             XCTAssertEqual(hash, expected, "threads=\(threads)")
         }
     }

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Darwin
 @_spi(TarEditLayout) import KaitoKit
 import XCTest
@@ -186,5 +187,115 @@ extension CompressedTarScaleProbeTests {
         }
         // B との比と K5 の比は、交互の実測の中央値から判定する。
         return nil
+    }
+}
+
+extension CompressedTarScaleProbeTests {
+    // 運べる区切りの無い tar.gz / tar.bz2 の一項目の改名（fullEncode）。同じ part を一度だけ符号化した時間も測り、
+    // commit の encodingSeconds との比を encode_ratio に出す。圧縮後が事前符号化の cache に収まる小さい入力では、比は 1 に近い。
+    func testFullEncodeWithoutReusableChunks() throws {
+        let mebibytes = try OptInGate.count("GYOSHUKU_TAR_FULL_ENCODE_MIB", minimum: 4)
+        let repeats = max(1, OptInGate.integer("GYOSHUKU_TAR_FULL_ENCODE_REPEATS", default: 3))
+        let root = try TestSupport.directory("compressed-tar-full-encode")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let options = WriterOptions(compressionThreads: WriterOptions().resolvedCompressionThreads)
+        let raw = root.appendingPathComponent("input.tar"), expected = root.appendingPathComponent("expected.tar")
+        // 圧縮率の違う 4 MiB を順に置く。繰返しの間隔 16 MiB は、gzip の窓と bzip2 の block より長い。
+        let bodies = [TestCorpus.pseudoSource(mebibytes: 4), TestCorpus.random(4 << 20, alphabetMask: 15),
+                      TestCorpus.englishLike(size: 4 << 20), TestCorpus.random(4 << 20)]
+        let writer = try ArchiveWriter.create(url: raw, format: .tar)
+        for index in 0..<(mebibytes / 4) {
+            try writer.add(data: bodies[index % bodies.count], as: String(format: "file-%05d", index), modificationDate: TestSupport.date)
+        }
+        try writer.finish()
+        let plain = try TarUpdater.open(url: raw, output: expected)
+        try plain.rename(entryAt: 0, to: "renamed"); try plain.commit()
+        let tar = try FileByteSource(url: expected)
+        let layout = try TarLayout.walk(source: tar, range: 0..<tar.length) { _, _, _ in }
+        let image = TarImageSource(spans: [.init(source: tar, offset: 0, range: 0..<tar.length, isOld: true)], length: tar.length,
+            members: layout.units.map { .init(start: $0.groupStart, data: $0.dataStart, end: $0.paddedEnd) },
+            terminalStart: layout.membersEnd)
+        var loadWaitBudget = 180
+        ScaleProbe.report(tag: "TAR-FULL-ENCODE", columns: ["codec", "round", "threads", "strategy", "image_bytes", "parts", "commit_s",
+            "commit_cpu_s", "plan_s", "encode_worker_s", "copy_s", "selfcheck_s", "once_s", "once_worker_s", "encode_ratio",
+            "output_bytes", "sha256", "load1", "load5", "load15", "load_wait_s"])
+        for (format, stream) in [(CompressedTarTestSupport.Format.tarGzip, SingleStreamFormat.gzip), (.tarBzip2, .bzip2)] {
+            let source = root.appendingPathComponent("source." + format.testFileExtension)
+            try SingleStreamCompressor.compress(file: raw, to: source, format: stream)
+            if format == .tarGzip {
+                // 空の member を足すと、image は同じで地図だけが無くなる。単一 stream の bzip2 には元から内部の区切りが無い。
+                let empty = try GzipCompressor(level: 6, threads: 1), handle = try FileHandle(forWritingTo: source)
+                try handle.seekToEnd()
+                try empty.write(Data(), finish: true) { try handle.write(contentsOf: $0) }
+                try handle.close()
+            }
+            let reader = try CompressedTarTestSupport.open(source)
+            let parts = CompressedTarSplicePlan.cuts(0..<image.length, image: image,
+                                                     limits: CompressedTarSplicePlan.limits(format, options: options))
+            for round in 0..<repeats {
+                let output = root.appendingPathComponent("output." + format.testFileExtension)
+                let updater = try CompressedTarUpdater.open(reader: reader.reopen(), output: output, format: format, options: options)
+                try updater.rename(entryAt: 0, to: "renamed")
+                let (load, waited) = try ScaleProbe.waitForLoad(below: 4, budget: &loadWaitBudget)
+                let cpu = Self.processorSeconds(), started = ProcessInfo.processInfo.systemUptime
+                let result = try updater.commit(progress: nil)
+                let commit = ProcessInfo.processInfo.systemUptime - started, commitCPU = Self.processorSeconds() - cpu
+                let statistics = try XCTUnwrap(updater.lastCommitStatistics)
+                guard case .fullEncode = result.strategy else { return XCTFail("\(format): \(result.strategy)") }
+                XCTAssertEqual(result.reencodedImageBytes, image.length)
+                XCTAssertEqual(statistics.reencodedChunks, parts.count)
+                let onceStart = ProcessInfo.processInfo.systemUptime
+                let once = try Self.encodeOnce(parts, image: image, format: format, options: options)
+                let onceWall = ProcessInfo.processInfo.systemUptime - onceStart
+                // 一度だけの符号化が commit と同じ仕事であることを、出力全体の一致で確かめる。
+                let digest = SHA256.hash(data: try Data(contentsOf: output, options: .mappedIfSafe))
+                XCTAssertEqual(once.digest, digest, "\(format)")
+                let times = [commit, commitCPU, statistics.planningSeconds, statistics.encodingSeconds, statistics.copyingSeconds,
+                             statistics.selfCheckSeconds, onceWall, once.seconds, statistics.encodingSeconds / once.seconds]
+                ScaleProbe.report(tag: "TAR-FULL-ENCODE", columns: ["\(format)", "\(round)", "\(options.resolvedCompressionThreads)",
+                    "\(result.strategy)", "\(image.length)", "\(parts.count)"] + times.map { String(format: "%.3f", $0) }
+                    + ["\(result.output.size)", digest.hex]
+                    + load.map { String(format: "%.2f", $0) } + ["\(waited)"])
+                try FileManager.default.removeItem(at: output)
+            }
+            try FileManager.default.removeItem(at: source)
+        }
+    }
+
+    /// 全 part を commit と同じ符号化と並列数で一度だけ符号化し、worker の時間の和と、出力になる byte 列の digest を返す。
+    private static func encodeOnce(_ parts: [Range<UInt64>], image: TarImageSource, format: CompressedTarTestSupport.Format,
+                                   options: WriterOptions) throws -> (seconds: Double, digest: SHA256.Digest) {
+        var seconds = 0.0, crc: UInt32 = 0, hash = SHA256()
+        if format == .tarGzip { hash.update(data: GzipFraming.header(level: options.deflateLevel)) }
+        let pipeline = OrderedChunkPipeline<CompressedTarSpliceOutput.Input, CompressedTarSpliceOutput.Encoded, UInt64>(
+            threads: options.resolvedCompressionThreads) {
+            try CompressedTarSpliceOutput.encode($0, format: format, options: options)
+        }
+        func collect(_ length: UInt64, _ encoded: CompressedTarSpliceOutput.Encoded?) {
+            guard let encoded else { return }
+            seconds += encoded.seconds
+            crc = GzipFraming.combineCRC(crc, encoded.crc, length: length)
+            hash.update(data: encoded.bytes)
+        }
+        for part in parts {
+            try pipeline.waitForCapacity(emit: collect)
+            let window = format == .tarGzip ? min(part.lowerBound, UInt64(DeflateBlock.windowSize)) : 0
+            let input = CompressedTarSpliceOutput.Input(
+                bytes: try TarLayout.bytes(image, at: part.lowerBound, count: Int(part.byteLength)),
+                dictionary: try TarLayout.bytes(image, at: part.lowerBound - window, count: Int(window)),
+                final: part.upperBound == image.length)
+            try pipeline.submit(input, tag: part.byteLength, emit: collect)
+        }
+        try pipeline.finish(emit: collect)
+        if format == .tarGzip { hash.update(data: GzipFraming.trailer(crc: crc, imageLength: image.length)) }
+        return (seconds, hash.finalize())
+    }
+
+    /// この process の user と system の CPU 時間の和。
+    private static func processorSeconds() -> Double {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        func seconds(_ time: timeval) -> Double { Double(time.tv_sec) + Double(time.tv_usec) / 1e6 }
+        return seconds(usage.ru_utime) + seconds(usage.ru_stime)
     }
 }

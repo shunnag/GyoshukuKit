@@ -1,5 +1,5 @@
 import Foundation
-public import KaitoKit
+@_spi(SevenZipEditLayout) public import KaitoKit
 
 /// 7z の更新。原本を変更せず、運ぶ folder の圧縮 byte と file の生値を保つ。
 /// thread-safe ではない。失敗後は再利用できず、自分の作業ファイルだけを削除する。
@@ -23,23 +23,21 @@ public final class SevenZipUpdater: ArchiveReencrypting {
     let options: WriterOptions
     let reader: ArchiveReader
     let model: SevenZipEditModel
-    private let ledger: EntryEditLedger
+    private let session: UpdaterSession
+    private var ledger: EntryEditLedger { session.ledger }
     let filesByFolder: [[Int]]
     let destination: SegmentedArchiveOutput
     private let workset: SevenZipFolderWorkset
-    private var writerPathsNeedRefresh = false
-    var writer: ArchiveWriter?
+    var writer: ArchiveWriter? { get { session.writer } set { session.writer = newValue } }
     private(set) var appendStart: UInt64?
-    enum State { case adding, committing, committed, failed }
-    private(set) var state = State.adding
-    private var additionsClosed = false
+    var state: UpdaterSession.State { session.state }
 
     public var entryNames: [String] { reader.entries.map(\.name) }
 
     private init(snapshot: ArchiveSourceSnapshot, output: URL, options: WriterOptions, reader: ArchiveReader,
                  model: SevenZipEditModel, names: [String], password: String?) {
         self.snapshot = snapshot; self.output = output; self.options = options; self.reader = reader
-        self.model = model; ledger = EntryEditLedger(names: names, entries: reader.entries)
+        self.model = model; session = UpdaterSession(ledger: EntryEditLedger(names: names, entries: reader.entries))
         filesByFolder = model.filesByFolder
         destination = SegmentedArchiveOutput(snapshot: snapshot, output: output, pathExtension: "7z", sequential: Self.testingDisablesClone)
         workset = SevenZipFolderWorkset(snapshot: snapshot, reader: reader, model: model, filesByFolder: filesByFolder,
@@ -48,11 +46,12 @@ public final class SevenZipUpdater: ArchiveReencrypting {
     deinit { if state != .committed { cleanup() } }
 
     public static func assess(reader: ArchiveReader) -> SevenZipAssessment? {
-        guard let model = SevenZipEditModel.read(reader) else { return nil }
-        let reason = model.rewriteReason(entries: reader.entries) ?? (testingLayoutMismatch ? "layout mismatch" : nil)
+        // 判定には snapshot で足りる。更新に使う SevenZipEditModel は作らない。
+        guard let layout = reader.sevenZipEditingSnapshot() else { return nil }
+        let reason = SevenZipLayoutCheck.rewriteReason(layout, entries: reader.entries) ?? (testingLayoutMismatch ? "layout mismatch" : nil)
         return SevenZipAssessment(updatable: reason == nil, reason: reason,
-            hasSolidFolders: model.folders.contains { $0.substreamIndices.count > 1 },
-            canReencrypt: reason == nil && model.folders.allSatisfy(\.canReencrypt))
+            hasSolidFolders: layout.folders.contains { $0.substreamIndices.count > 1 },
+            canReencrypt: reason == nil && layout.folders.allSatisfy { SevenZipLayoutCheck.canReencrypt($0) })
     }
 
     public static func open(url: URL, password: String? = nil, output: URL,
@@ -94,25 +93,16 @@ public final class SevenZipUpdater: ArchiveReencrypting {
     }
 
     public func finishAdditions(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws {
-        try perform {
-            additionsClosed = true
-            if let writer { try writer.finishAdditions(progress: progress) }
-            else {
-                let meter = CommitProgressMeter(total: 0, progress: progress)
-                try meter.start()
-                try meter.finish()
-            }
-        }
+        try perform { try session.closeAdditions(drainsWriter: true, progress: progress) }
     }
 
     private func performAddition(_ body: () throws -> Void) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
-        try perform(body)
+        try session.performAddition(cleanup: cleanup, body)
     }
 
     public func add(contentsOf url: URL, as path: String) throws { try add(contentsOf: url, as: path, ownerIDs: nil) }
     public func add(contentsOf url: URL, as path: String, ownerIDs: ArchiveOwnerIDs?) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
+        try session.checkAdditionsOpen()
         guard ownerIDs == nil else { throw WriterError.unsupportedOption("ownerIDs") }
         try performAddition { try preparedWriter().add(contentsOf: url, as: path) }
     }
@@ -121,21 +111,15 @@ public final class SevenZipUpdater: ArchiveReencrypting {
     }
     public func addDirectory(_ path: String) throws { try addDirectory(path, modificationDate: nil, ownerIDs: nil) }
     public func addDirectory(_ path: String, modificationDate: Date?, ownerIDs: ArchiveOwnerIDs?) throws {
-        guard !additionsClosed else { throw UpdaterError.invalidState }
+        try session.checkAdditionsOpen()
         guard ownerIDs == nil else { throw WriterError.unsupportedOption("ownerIDs") }
         try performAddition { try preparedWriter().addDirectory(path, modificationDate: modificationDate, ownerIDs: nil) }
     }
     public func remove(entriesAt indices: [Int]) throws {
-        try perform {
-            try ledger.remove(indices, appendedBy: writer)
-            writerPathsNeedRefresh = true
-        }
+        try perform { try session.remove(indices) }
     }
     public func rename(entryAt index: Int, to path: String) throws {
-        try perform {
-            try ledger.rename(index, to: path, format: .sevenZip, appendedBy: writer)
-            writerPathsNeedRefresh = true
-        }
+        try perform { try session.rename(index, to: path, format: .sevenZip) }
     }
     public func reencryptExistingEntries(currentPassword: String?) throws {
         try perform {
@@ -144,13 +128,10 @@ public final class SevenZipUpdater: ArchiveReencrypting {
     }
     public func commit() throws { try commit(progress: nil) }
     public func commit(progress: ((ArchiveUpdater.CommitProgress) throws -> Void)?) throws {
-        if state == .committed { return }
-        try perform {
-            state = .committing
+        try session.commit(cleanup: cleanup) {
             let result = try executeCommit(workset: workset, progress: progress)
             lastCommitStrategy = result.strategy
             lastCommitStatistics = result
-            state = .committed
         }
     }
 
@@ -158,32 +139,23 @@ public final class SevenZipUpdater: ArchiveReencrypting {
         workset.makePlan(ledger: ledger, additions: additions)
     }
     private func preparedWriter() throws -> ArchiveWriter {
-        if let writer {
-            if writerPathsNeedRefresh { writer.replaceExistingPaths(ledger.existingPaths); writerPathsNeedRefresh = false }
+        try session.preparedWriter {
+            let plan = makePlan()
+            let prefix: [OutputSegment]
+            if destination.isCloneMode { prefix = try workset.preliminaryPrefix(plan) }
+            else {
+                try workset.prepareConversions(plan, toScratch: true)
+                try workset.prepareReencodings(plan, advance: { _ in })
+                prefix = try workset.makePrefix(plan)
+            }
+            let offset = prefix.reduce(UInt64(0)) { $0 + $1.length }
+            let handle = try destination.beginAppend(at: offset, prefix: prefix)
+            let writer = try ArchiveWriter.sevenZipAppend(output: handle, url: output, at: offset,
+                                                         options: options, existingPaths: ledger.existingPaths)
+            appendStart = offset
             return writer
         }
-        let plan = makePlan()
-        let prefix: [OutputSegment]
-        if destination.isCloneMode { prefix = try workset.preliminaryPrefix(plan) }
-        else {
-            try workset.prepareConversions(plan, toScratch: true)
-            try workset.prepareReencodings(plan, advance: { _ in })
-            prefix = try workset.makePrefix(plan)
-        }
-        let offset = prefix.reduce(UInt64(0)) { $0 + $1.length }
-        let handle = try destination.beginAppend(at: offset, prefix: prefix)
-        let writer = try ArchiveWriter.sevenZipAppend(output: handle, url: output, at: offset,
-                                                     options: options, existingPaths: ledger.existingPaths)
-        self.writer = writer; appendStart = offset; writerPathsNeedRefresh = false
-        return writer
     }
-    private func perform(_ body: () throws -> Void) throws {
-        guard state == .adding else {
-            if state == .committing { state = .failed }
-            throw UpdaterError.invalidState
-        }
-        do { try Task.checkCancellation(); try body() }
-        catch { state = .failed; cleanup(); throw error }
-    }
+    private func perform(_ body: () throws -> Void) throws { try session.perform(cleanup: cleanup, body) }
     private func cleanup() { writer = nil; destination.discard(); snapshot.cleanup() }
 }

@@ -12,25 +12,44 @@ struct ZipCryptoEncryptor {
         return crc
     }
 
-    init(password: String) { for byte in password.utf8 { update(byte) } }
+    init(password: String) {
+        Self.table.withUnsafeBufferPointer { table in
+            for byte in password.utf8 { Self.update(&key0, &key1, &key2, byte, table) }
+        }
+    }
+
+    /// 暗号化する前の 12 byte の暗号ヘッダー。乱数 11 byte に、復号側が password の照合に使う CRC の最上位 byte を続ける。
+    /// 乱数は呼出しごとに 1 度だけ取る。CRC の確定後、local header を書く前に呼ぶ。
+    static func header(crc: UInt32) throws -> Data {
+        var header = try EncryptionPrimitives.testingRandomBytes?(11) ?? EncryptionPrimitives.random(count: 11)
+        header.append(UInt8(truncatingIfNeeded: crc >> 24))
+        return header
+    }
 
     mutating func encrypt(_ input: Data) -> Data {
         var result = input
         result.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
-            for index in 0..<bytes.count {
-                let plain = bytes[index]
-                let temporary = key2 | 2
-                bytes[index] ^= UInt8(truncatingIfNeeded: (temporary &* (temporary ^ 1)) >> 8)
-                update(plain)
+            Self.table.withUnsafeBufferPointer { table in
+                // 鍵は register に置き、表の参照も 1 度だけ借りて、最後に書き戻す。
+                var key0 = self.key0, key1 = self.key1, key2 = self.key2
+                for index in 0..<bytes.count {
+                    let plain = bytes[index]
+                    let temporary = key2 | 2
+                    bytes[index] = plain ^ UInt8(truncatingIfNeeded: (temporary &* (temporary ^ 1)) >> 8)
+                    Self.update(&key0, &key1, &key2, plain, table)
+                }
+                (self.key0, self.key1, self.key2) = (key0, key1, key2)
             }
         }
         return result
     }
 
-    private mutating func update(_ byte: UInt8) {
-        key0 = (key0 >> 8) ^ Self.table[Int(UInt8(truncatingIfNeeded: key0) ^ byte)]
+    @inline(__always)
+    private static func update(_ key0: inout UInt32, _ key1: inout UInt32, _ key2: inout UInt32, _ byte: UInt8,
+                               _ table: UnsafeBufferPointer<UInt32>) {
+        key0 = (key0 >> 8) ^ table[Int(UInt8(truncatingIfNeeded: key0) ^ byte)]
         key1 = (key1 &+ (key0 & 0xFF)) &* 134_775_813 &+ 1
-        key2 = (key2 >> 8) ^ Self.table[Int(UInt8(truncatingIfNeeded: key2) ^ UInt8(truncatingIfNeeded: key1 >> 24))]
+        key2 = (key2 >> 8) ^ table[Int(UInt8(truncatingIfNeeded: key2) ^ UInt8(truncatingIfNeeded: key1 >> 24))]
     }
 }
 

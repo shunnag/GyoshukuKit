@@ -10,9 +10,7 @@ final class ParallelDeflateBzip2WriterTests: XCTestCase {
     private static var payload: Data {
         let seed = LHATestSupport.random(16 * 1024)
             + Data(String(repeating: "parallel deflate and bzip2\n", count: 700).utf8)
-        var result = Data()
-        while result.count < 7 * 1024 * 1024 / 2 { result.append(seed) }
-        return Data(result.prefix(7 * 1024 * 1024 / 2))
+        return TestCorpus.repeating(pattern: seed, size: 7 * 1024 * 1024 / 2)
     }
 
     private struct Item {
@@ -33,10 +31,7 @@ final class ParallelDeflateBzip2WriterTests: XCTestCase {
 
     private static var bzip2Items: [Item] {
         let chunkSize = ParallelBzip2Compressor.chunkSize(level: 9)
-        let seed = payload
-        var data = Data()
-        while data.count < 2 * chunkSize + 137 { data.append(seed) }
-        return [.init(name: "large", data: Data(data.prefix(2 * chunkSize + 137)))] + items.dropFirst()
+        return [.init(name: "large", data: TestCorpus.repeating(pattern: payload, size: 2 * chunkSize + 137))] + items.dropFirst()
     }
 
     static func addProgressFixture(to writer: ArchiveWriter) throws {

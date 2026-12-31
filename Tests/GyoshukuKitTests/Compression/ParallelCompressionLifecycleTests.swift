@@ -21,7 +21,7 @@ final class ParallelCompressionLifecycleTests: XCTestCase {
             try writer.finish()
         }
         defer { for _ in 0..<4 { release.signal() } }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<4 { try await TestSupport.wait(started) }
         for _ in 0..<4 { release.signal() }
         try await task.value
     }
@@ -55,7 +55,7 @@ final class ParallelCompressionLifecycleTests: XCTestCase {
                     try writer.finish()
                 }
                 defer { release.signal() }
-                try await LZMA2ChunkPipelineTests.wait(started)
+                try await TestSupport.wait(started)
                 let start = ContinuousClock.now
                 task.cancel()
                 do { try await task.value; XCTFail("cancelled writer succeeded") }
@@ -71,7 +71,7 @@ final class ParallelCompressionLifecycleTests: XCTestCase {
                     try FileManager.default.removeItem(at: url)
                 }
                 release.signal()
-                try await LZMA2ChunkPipelineTests.wait(completed)
+                try await TestSupport.wait(completed)
             }
         }
     }
@@ -104,8 +104,8 @@ final class ParallelCompressionLifecycleTests: XCTestCase {
             return readCount
         }
         defer { release.signal() }
-        try await LZMA2ChunkPipelineTests.wait(firstStarted)
-        for _ in 0..<2 { try await LZMA2ChunkPipelineTests.wait(laterFinished) }
+        try await TestSupport.wait(firstStarted)
+        for _ in 0..<2 { try await TestSupport.wait(laterFinished) }
         task.cancel()
         let readCount = try await task.value
         XCTAssertEqual(readCount, 3 * ParallelCompressionLifecycleTests.blockSize)

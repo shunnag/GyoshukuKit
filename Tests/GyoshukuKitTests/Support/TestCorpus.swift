@@ -27,11 +27,7 @@ enum TestCorpus {
     static func pseudoSource(mebibytes: Int) -> Data {
         let phaseStart = EncoderTestTiming.start()
         defer { EncoderTestTiming.end("corpus.source", phaseStart, input: mebibytes << 20) }
-        var state: UInt64 = 0x4D59_5DF4_D0F3_3173
-        func next() -> UInt64 {
-            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return state
-        }
+        var random = LCG(state: 0x4D59_5DF4_D0F3_3173)
         let halfSize = 512 * 1024
         var result = Data()
         result.reserveCapacity(mebibytes * 1024 * 1024)
@@ -39,12 +35,20 @@ enum TestCorpus {
             var block = Data()
             block.reserveCapacity(halfSize)
             while block.count < halfSize {
-                let line = Data("let item_\(String(next(), radix: 16)) = lookup(0x\(String(next(), radix: 16)));\n".utf8)
+                let line = Data("let item_\(String(random.next(), radix: 16)) = lookup(0x\(String(random.next(), radix: 16)));\n".utf8)
                 block.append(line.prefix(halfSize - block.count))
             }
             result.append(block)
             result.append(block)
         }
+        return result
+    }
+
+    /// `pattern` を `size` byte になるまで繰り返した列。最後の一回は途中で切る。
+    static func repeating(pattern: Data, size: Int) -> Data {
+        precondition(!pattern.isEmpty)
+        var result = Data(); result.reserveCapacity(size)
+        while result.count < size { result.append(pattern.prefix(size - result.count)) }
         return result
     }
 
@@ -79,5 +83,23 @@ enum TestCorpus {
             state ^= state << 13; state ^= state >> 7; state ^= state << 17
             return state
         }
+
+        /// 一 step ごとに下位 8 bit を取った `count` byte。
+        mutating func data(_ count: Int) -> Data {
+            Data((0..<count).map { _ in UInt8(truncatingIfNeeded: next()) })
+        }
+    }
+
+    /// 線形合同法（Knuth の MMIX の定数）。下位の bit は周期が短いので、範囲に収める時は上位を使う。
+    struct LCG {
+        var state: UInt64
+
+        mutating func next() -> UInt64 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return state
+        }
+
+        /// 上位 32 bit から取った 0 以上 `limit` 未満の値。
+        mutating func next(below limit: Int) -> Int { Int((next() >> 32) % UInt64(limit)) }
     }
 }

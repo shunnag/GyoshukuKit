@@ -17,12 +17,14 @@ adopted snapshotの検査に使う圧縮書庫は保持し、50回の操作と�
 
 ## 配置
 
-- `Zip/`・`Tar/`・`CompressedTar/`・`SevenZip/`・`LHA/`・`Compression/`・`Editing/`・`Writer/` は、試験する型のある
+- `Zip/`・`Tar/`・`CompressedTar/`・`SevenZip/`・`LHA/`・`AppleArchive/`・`Compression/`・`Editing/`・`Writer/` は、試験する型のある
   `Sources/GyoshukuKit/<Dir>/` に合わせる。全形式を公開 API で書く試験は `Writer/`、rewriter・名前の予約・
   spliced output など形式をまたぐ編集は `Editing/` に置く。
-- `Probes/` は既定の `swift test` では skip する計測の class（`*ScaleProbeTests`・`EditPathReservationScaleProbeTests`・
+- `Probes/` は、中の試験がすべて opt-in で、既定の `swift test` では skip する計測の class（`*BenchmarkTests`・計測の `*ProbeTests`・
   `WriterOutputBaselineTests`）。opt-in でも正しさを見る試験（`*LargeOffsetTests`・`TarUpdaterOracleTests`・`*InteropTests`）は
-  形式の directory に置く。
+  形式の directory に置く。既定で走る試験の fixture を使う計測は、その class に置く（`TarEditPlanTests`・`SegmentedRelocationTests`・
+  `ZipRecordLengthTests`・`LiveNameCheckTests`・`MulticoreWriterTests` に一つずつある）。`ArchiveRewriterProbeTests`・
+  `ArchiveRewriterSourceProbeTests`・`ZipUpdateProbeTests` は公開 API の `probe` を調べる既定の試験で、計測ではない。
 - 一つの file に一つの XCTestCase を置き、file 名を class 名にする（`swift test --filter X` と `X.swift` が一対一）。
   例外は形式ごとの三つの class を束ねる `CompressedTar/CompressedTarSpliceDeterminismTests.swift`。
 - `Support/` は一段のまま置く。`TestPaths` がこの位置から package の root を求める。
@@ -31,17 +33,18 @@ adopted snapshotの検査に使う圧縮書庫は保持し、50回の操作と�
 
 | file | 役割 |
 |---|---|
-| `TestSupport` | 固定の日時、`directory(label)`・`work(in:)`、stderr への `report`、外部ツールの `run`、`assertKaitoKitRoundTrip` と `ExpectedEntry` |
+| `TestSupport` | 固定の日時、`directory(label)`・`work(in:)`、時刻帯の切替え（`withTimeZone`）、async の試験で semaphore を待つ `wait`、stderr への `report`、外部ツールの `run`、`assertKaitoKitRoundTrip` と `ExpectedEntry` |
 | `TestPaths` | package の root・`Tests/Fixtures`・`.build/verification` の場所 |
 | `ReferenceTool` | 外部ツールの path の一覧と、起動・終了値の検査・log の保存をまとめた `run` |
 | `OptInGate`・`ScaleProbe` | opt-in の門（下の表）と、計測の負荷待ち・TSV の行・時間の閾値 |
+| `CodecBenchmark` | codec の計測（`*BenchmarkTests`）が共有する、release build の確認・繰返し・level と入力の選択・時計・行の書式・入力 |
 | `ZipTestSupport`・`TarTestSupport`・`SevenZipTestSupport`・`LHATestSupport`・`EncryptionTestSupport` | 形式ごとの fixture と `verify`（外部ツールと KaitoKit の往復で照合） |
 | `ZipEditTestSupport`・`TarEditTestSupport`・`CompressedTarTestSupport`・`SevenZipEditSupport`・`LHAUpdateSupport` | 編集の試験の fixture・操作の列・照合 |
-| `ZipBytes`・`TarBytes`・`SevenZipBytes`・`EncryptedSevenZipHeader`・`LHABytes`・`LHAHeaderBuilder`・`TestBytes` | 製品の serializer を使わず、公開の format の表から読む byte 検査器と組み立て |
+| `ZipBytes`・`TarBytes`・`SevenZipBytes`・`EncryptedSevenZipHeader`・`LHABytes`・`LHAHeaderBuilder`・`TestBytes` | 製品の serializer を使わず、公開の format の表から読む byte 検査器と組み立て。`ZipBytes.payloadRange(at:)` は local record の本文の範囲、`TestBytes` は little endian の読取と SHA-256 の 16 進も持つ |
 | `LegacyZipRebuild` | c0df9fb の ZIP 再構築を byte 比較の oracle として固定したもの。現行の実装に合わせて直さない |
 | `IOEvents` | 製品の task-local の I/O 観測点に渡し、読み書きの範囲と量を記録する |
 | `ArchiveTestDisk` | hdiutil で作る FAT32・ExFAT・HFS+ の disk image（作れなければ skip） |
-| `ByteAssertions`・`TestCorpus`・`ArchiveFormat+Testing` | 大きな file の chunk ごとの比較、seed を固定した byte 列、形式ごとの拡張子 |
+| `ByteAssertions`・`TestCorpus`・`ArchiveFormat+Testing` | 大きな file の chunk ごとの比較、seed を固定した byte 列と乱数（`XorShift64`・`LCG`）・繰返しの列、形式ごとの拡張子 |
 | `SingleStreamTestSupport` | 単独 stream の実ツール復号、decoder と bsdtar の pipe、lzip trailer の独立検査 |
 | その他 | `SevenZipExternalOracles`・`CompressedTarCompatibility`・`SevenZipProbePayload`・`BatchAdditionTestSupport`・`AdditionProgressTestSupport` |
 | `SevenZipSolidFilterSupport` | 小さい Mach-O 相当の入力、solid / filter の必須7zz t / l / x と KaitoKit 往復、folder 数・substream CRC の照合 |
@@ -69,21 +72,21 @@ LZW の maxbits 12〜16・幅変更・CLEAR・EOF を参照と byte 比較する
 
 | 鍵 | 開く試験 | 内容・条件 |
 |---|---|---|
-| `GYOSHUKU_LARGE_ENCODER_TESTS=1` | encoder / writer 10 class の `…FullSize` 16 件（BZip2追加後） | 元の 1 / 4 / 8 / 9 / 20 / 128 MiB と全分割幅、BZip2 splice の16 MiB並列検査を保持する。CI は Xcode 27 / Swift 6.4 で build した release test を macOS 27 と macOS 26 で実行する。既定の境界・復旧検査と実測は [encoder検証記録](../Documentation/verification/2026-10-07-encoder-debug-speed.md) と [BZip2検証記録](../Documentation/verification/2026-10-08-bzip2-splice-mini-ab.md) |
-| `GYOSHUKU_ENCODER_TIMING=1` | ✱ `EncoderWriterOverheadProbeTests`・工程の計測 | probe は Copy / file I/O の対照を測る。`ENCODER_PHASE`、工程名、秒、入力 byte、出力 byte を TSV で出す。encoder / writer、corpus、KaitoKit、oracle、CRC、Data append を分ける |
+| `GYOSHUKU_LARGE_ENCODER_TESTS=1` | encoder / writer 17 class の `…FullSize` 24 件 | 元の 1 / 4 / 8 / 9 / 20 / 128 MiB と全分割幅、BZip2 splice の16 MiB並列検査を保持する。CI は件数を `swift test list` から求め、全件の実行を確かめる。CI は Xcode 27 / Swift 6.4 で build した release test を macOS 27 と macOS 26 で実行する。既定の境界・復旧検査と実測は [encoder検証記録](../Documentation/verification/2026-10-07-encoder-debug-speed.md) と [BZip2検証記録](../Documentation/verification/2026-10-08-bzip2-splice-mini-ab.md) |
+| `GYOSHUKU_ENCODER_TIMING=1` | ✱ `EncoderWriterOverheadProbeTests`・工程の計測 | probe は Copy / file I/O の対照を測る。`ENCODER_PHASE`、工程名、秒、入力 byte、出力 byte を TSV で出す。encoder / writer、corpus、KaitoKit、oracle、CRC、Data append を分ける。tar・LHA・7z の編集の差分試験（`test.{tar,lha,7z}-differential.*`）、ZIP の展開結果の照合（`test.zip-verify.*`）、ZIP64 の境界の試験（`test.zip64-*`）の工程も出す |
 | `GYOSHUKU_FILTER_SPEED_PROBE=1` | ✱ `FilterSpeedProbeTests` | Delta（距離1・4・256）、LHA CRC-16、LZW16、LH5 bit結合を最適化前の参照と局所比較する。4 MiB入力（LZWは1 MiB）、3回の最良MB/s。`-c release -Xswiftc -enable-testing --filter FilterSpeedProbeTests` |
-| `GYOSHUKU_ZIP_AES_BENCHMARK=1` | ✱ `ZipAESWritingBenchmarkTests` | 2,000個の64 byte AES項目（Deflate / Stored）と512 MiBのStored AES項目を12 workerで各3回書く。入力準備とSHA-256は計測外。`-c release -Xswiftc -enable-testing --filter ZipAESWritingBenchmarkTests`。`GYOSHUKU_ZIP_AES_BENCHMARK_RUN`で出力directoryとTSVのlabelを指定する。 |
+| `GYOSHUKU_ZIP_AES_BENCHMARK=1` | ✱ `ZipAESWritingBenchmarkTests` | 2,000個の64 byte AES項目（Deflate / Stored）、512 MiBのStored AES項目、512 MiBのStored ZipCrypto項目を12 workerで各3回書く。書庫の入出力を含まないCTRとHMACだけの1 GiBも測る。入力準備とSHA-256は計測外。`-c release -Xswiftc -enable-testing --filter ZipAESWritingBenchmarkTests`。`GYOSHUKU_ZIP_AES_BENCHMARK_RUN`で出力directoryとTSVのlabelを指定する。 |
 | `GYOSHUKU_ENCODER_BENCHMARK_RUN=<label>` | skip しない。計測 process の分離 | 出力を `.build/verification/encoder-speed/<label>/` に置く。before / after の反復で一時 file を共有しない |
-| `GYOSHUKU_MULTICORE_BENCHMARK=1` | ✱ `MulticoreBenchmarkTests` / `ZipConcatenatedZstdProbeTests` | 256 MiB混合corpusのwriter wall / process CPU / サイズ / SHA-256と、MulticoreWriterTestsの13個の16 MiB直前項目のpending上界。大入力はreleaseで実行。`Benchmarks/multicore.py`と同日検証記録を参照。corpusとJSONL出力は`GYOSHUKU_MULTICORE_CORPUS` / `GYOSHUKU_MULTICORE_RESULTS`。 |
+| `GYOSHUKU_MULTICORE_BENCHMARK=1` | ✱ `ZipConcatenatedZstdProbeTests`・`MulticoreWriterTests.testNearLimitEntryWindowBoundsAfterEveryAddition` | ZIP Zstandard の連結 frame の大きさと独立した reader での読取り、16 MiB直前の項目を並べた時のpending上界。大入力はreleaseで実行。frame の大きさの比較は、`GYOSHUKU_MULTICORE_CORPUS=<dir>` と、その隣の `results.jsonl`（0.21.0 まであった `MulticoreBenchmarkTests` の計測結果）も必要。writer 全経路の速さは `Benchmarks/multicore.py` で測る |
 | `GYOSHUKU_LZ4_BENCHMARK=1` | ✱ `LZ4FrameEncoderBenchmarkTests` | LZ4 frame の 16 MiB text / random、block checksum 付き・単一 worker、5回の最良値と中央値。`…_REPEATS`、`…_CORPORA`で条件を変更できる。`-c release` 必須 |
 | `GYOSHUKU_LZW_BENCHMARK=1` | ✱ `LZWStreamEncoderBenchmarkTests` | LZW codec 単体の maxbits 12 / 16、4 MiB text / `/usr/lib/dyld` / 固定 seed の 4 MiB random、5回の最良値と中央値。`…_REPEATS`で回数を変更できる。`-c release` 必須 |
-| `GYOSHUKU_LH5_BENCHMARK=1` | ✱ `LH5EncoderBenchmarkTests` | LH5 codec 単体の 4 MiB text / `/usr/lib/dyld` / 固定 seed の 4 MiB random、level 1・6・9、3回の最良値と中央値。`…_REPEATS`、`…_LEVELS`、`…_CORPORA`で条件を変更できる。`-c release` 必須 |
+| `GYOSHUKU_LH5_BENCHMARK=1` | ✱ `LH5EncoderBenchmarkTests` | LH5 codec 単体の 4 MiB text / `/usr/lib/dyld` / 固定 seed の 4 MiB random / 2 KiB の member 10,000 個（`small`）、level 1・6・9、3回の最良値と中央値。`…_REPEATS`、`…_LEVELS`、`…_CORPORA`、`small` の `…_MEMBER_BYTES`、`…_MEMBERS`で条件を変更できる。`-c release` 必須 |
 | `GYOSHUKU_BZIP2_BENCHMARK=1` | ✱ `Bzip2BlockScannerBenchmarkTests` / `Bzip2EncoderBenchmarkTests` | 4 MiB text / 交互列 / run / 固定 seed random の block scanner（level 1・9、20回）と、逐次 libbz2 と全 byte を照合する圧縮全体（3回）の最良値と中央値。`…_REPEATS`で回数を変更できる。`-c release` 必須 |
 | `GYOSHUKU_LZMA_BENCHMARK=1` | ✱ `LZMAEncoderBenchmarkTests` | 自前 LZMA2 / xz / Apple の level 1・6・9、4 MiB text と実在 Mach-O（最大 32 MiB）。`-c release` 必須。design.md の自前 LZMA encoder 節 |
 | `GYOSHUKU_LZMA_FINDER_PROBE=1` | ✱ `LZMAMatchFinderProbeTests` | 全位置 `record:true` のfinderとraw LZMA1の時間比f。level 6、4 MiB text / Mach-O実行file / 固定seedの16 MiB random、任意の `GYOSHUKU_LZMA_FINDER_PROBE_FILE`。`-c release` 必須。`…_LEVELS=4,6,9` / `…_REPEATS`（既定3）で条件指定、`…_MAX_BYTES`は短い起動確認専用。各corpus / levelをtag + JSONの一行で報告。design.md参照 |
 | `GYOSHUKU_LZMA_MT_BENCHMARK=1` | ✱ `LZMAMultithreadedBenchmarkTests` | raw LZMA1 level 6の逐次 / 専用finder ThreadのMB/sと秒、全sample、byte identity。4 MiB text / Mach-O試験実行file / 16 MiB random、任意の `GYOSHUKU_LZMA_MT_BENCHMARK_FILE`。`-c release` 必須、`…_REPEATS`は既定3でbest-of-3。初期化・compact・joinを含む。 |
 | `GYOSHUKU_PPMD_BENCHMARK=1` | ✱ `PPMdEncoderBenchmarkTests` | var.H / var.I と 7zz single-thread、level 1・6・9、8 MiB 英文風 text と実在 Mach-O（最大 16 MiB）。order / restart を指定し 7zz の実 heap も記録する best-of-5 の TSV。`-c release` 必須。design.md の PPMd 節 |
-| `GYOSHUKU_ZSTD_BENCHMARK=1`（任意で `GYOSHUKU_ZSTD_ALL_LEVELS=1`） | ✱ `ZstdEncoderBenchmarkTests` | 4 MiB text / 実在Mach-O（最大32 MiB）/ 固定seedの16 MiB tar風混合入力、level 1・3・9・19（または全19 level）、最低5回の最良値、必須zstd / KaitoKit復号。`-c release` 必須 |
+| `GYOSHUKU_ZSTD_BENCHMARK=1`（任意で `GYOSHUKU_ZSTD_ALL_LEVELS=1`） | ✱ `ZstdEncoderBenchmarkTests` | 4 MiB text / 実在Mach-O（最大32 MiB）/ 固定seedの16 MiB tar風混合入力、level 1・3・9・19（または全19 level）、最低5回の最良値、必須zstd / KaitoKit復号。1〜4 KiB の独立 frame 10,000 個を level 3・9・19 で続けて作る計測（ZSTD-SMALL）も走る。`-c release` 必須 |
 | `GYOSHUKU_ZSTD_PARALLEL_BENCHMARK=1` | ✱ `ZstdParallelBenchmarkTests` | 上のtext / Mach-O連結を繰り返した256 MiB、公開 `.zst` / `tar.zst` writerを1 / 4 / 8 / 12 threadで最低5回、file I/Oを含む。thread間byte一致と必須zstd検査 |
 | `GYOSHUKU_LARGE_ZIP_TESTS=1` | `ZipReencryptionBoundaryTests` の `testLarge…` 3 件 | 300 MiB の payload と、ZIP32 の上限（4 GiB）をまたぐ再暗号化。10 GiB 以上の空き |
 | `GYOSHUKU_LARGE_TAR_TESTS=1` | `CompressedTarWriterTests.testEntryLargerThanFourGiB…` | 4 GiB を越える entry。6 GiB 以上の空き |
@@ -94,8 +97,16 @@ LZW の maxbits 12〜16・幅変更・CLEAR・EOF を参照と byte 比較する
 | `GYOSHUKU_P2_COMPAT_OUTPUT=<dir>`（任意で `GYOSHUKU_P2_COMPAT_BASELINE=<dir>`） | `WriterOutputBaselineTests` | 全形式の出力を書き出し、別の build が書いた同名の file と byte 比較 |
 | `GYOSHUKU_SCALE_PROBES=1` と `GYOSHUKU_SCALE_CORPUS=<dir>`（任意で `GYOSHUKU_SCALE_NEW_ARCHIVES=<dir>`） | ✱ `CompressedTarScaleProbeTests.testMixedNewAndOldLayouts` | `<dir>/arc/mixed.{tar,tgz,tbz,txz}` の新旧の配置の編集（TAR-SCALE） |
 | `GYOSHUKU_SCALE_PROBES=1` | ✱ `EditPathReservationScaleProbeTests` | 1,000〜4,000 entry の一括改名（EDIT-RESERVATION-SCALE） |
+| `GYOSHUKU_SCALE_PROBES=1`（任意で `GYOSHUKU_CAPABILITY_SCALE_{CASES,ENTRIES,STAGES}`＝comma 区切り、`…_REPEATS`、`…_DIR`） | ✱ `CapabilityScaleProbeTests` | 20,000・180,000 項目の 7z・tar・LHA（ASCII・日本語・NFD の名前、7z の solid）で、編集できるかの判定を工程ごとに測る（CAPABILITY-SCALE、memory は CAPABILITY-SCALE-MEMORY）。時間の閾値は無い。`…_DIR` に書庫を残すと二つの build を同じ入力で比べられる |
 | `GYOSHUKU_P14_ARCHIVES=<dir>`（任意で `GYOSHUKU_P14_ASSERT=1`） | ✱ `CompressedTarScaleProbeTests.testXZPackingArchives` | `<dir>/{mixed,payload,mid}.tar.xz`（あれば `old-*` も）の編集（TAR-XZ-PACKING） |
 | `GYOSHUKU_ZIP_SCALE_ENTRIES=<n ≥ 2>`・`GYOSHUKU_TAR_SCALE_ENTRIES=<n ≥ 3>`・`GYOSHUKU_LHA_SCALE_ENTRIES=<n ≥ 3>` | ✱ `ZipUpdaterScaleProbeTests`・`TarUpdaterScaleProbeTests`・`LHAUpdaterScaleProbeTests` | n entry の書庫の編集（ZIP-/TAR-/LHA-SCALE）。LHA の閾値は n = 100000 のときだけ |
+| `GYOSHUKU_ZIP_APPEND_ENTRIES=<n ≥ 2>` | ✱ `ZipRecordLengthTests.testAppendScaleProbe` | n 項目の ZIP に同じ数の小さい項目を足す編集と、先頭を消して詰める編集（ZIP-APPEND、出力の SHA-256 つき） |
+| `GYOSHUKU_TAR_APPEND_ENTRIES=<n ≥ 1>` | ✱ `TarUpdaterScaleProbeTests.testSmallMemberAppendTimingsAndWriteCalls` | 1 KiB の file を n 個追加する時間と、書込みの回数・量（TAR-APPEND、TAR-APPEND-IO） |
+| `GYOSHUKU_TAR_RENAME_ALL_ENTRIES=<n ≥ 2>`（任意で `GYOSHUKU_TAR_HEADER_CACHE_BYTES=<byte>`） | ✱ `TarEditPlanTests.testRenameAllCommitTimingsAndSourceReads` | n member を全て改名する編集と、先頭を消して詰める編集の時間と原本の読取量を、clone 出力と逐次出力で測る（TAR-RENAME-ALL、TAR-RENAME-ALL-IO） |
+| `GYOSHUKU_RELOCATED_APPEND_MIB=<n ≥ 1>`（任意で `…_ROUNDS`、既定 3） | ✱ `SegmentedRelocationTests.testLargeRelocatedAppendCommitTimings` | n MiB を追加した後に位置の変わる削除・改名をする tar / 7z の commit（RELOCATED-APPEND）。約 4 × n MiB の空き |
+| `GYOSHUKU_TAR_FULL_ENCODE_MIB=<n ≥ 4>`（任意で `…_REPEATS`、既定 3） | ✱ `CompressedTarScaleProbeTests.testFullEncodeWithoutReusableChunks` | 運べる chunk の無い tar.gz / tar.bz2 の一件の改名と、同じ片を一度だけ符号化した時間（TAR-FULL-ENCODE） |
+| `GYOSHUKU_SELF_CHECK_SHARE_PROBE=1`（任意で `…_REPEATS`、既定 3） | ✱ `SelfCheckShareProbeTests` | 追加した範囲の自己検査が、LHA と 7z LZMA2 の追加・commit に占める割合（SELF-CHECK-SHARE）。`…_MIB` は短い起動確認専用。`GYOSHUKU_MULTICORE_CORPUS` があれば入力に加える。`-c release` 必須 |
+| `GYOSHUKU_LHA_STORED_CRC_PROBE=1`（任意で `…_REPEATS`、既定 5） | ✱ `LHAStoredCRCShareProbeTests` | 無圧縮の LHA の書込みに CRC-16 が占める割合（LHA-STORED-CRC）。`…_MIB` は短い起動確認専用。`-c release` 必須 |
 | `GYOSHUKU_7Z_SCALE_DIR=<dir>`（任意で `GYOSHUKU_7Z_SCALE_CASE=<fixture>/<操作>`） | ✱ `SevenZipUpdaterScaleProbeTests` | `<dir>/{g_real,g_k100,z_k100,z_real_default}.7z` の編集（7Z-SCALE） |
 | `GYOSHUKU_LIVE_NAME_SCALE=1` | ✱ `LiveNameCheckTests.testShiftJISFirstScanWhenEnabled` | 500,000 個の Shift-JIS の名前の検査（LIVE-NAME-SCALE） |
 | `GYOSHUKU_SCALE_ASSERT=1` | ✱ すべて | 時間の閾値の超過を失敗にする。無ければ行（と `*-MISS` の行）を出すだけ |
@@ -120,16 +131,17 @@ ZIP の7zz一覧は `PPMd` のみのため parameter word を直接検査し、7
 
 - 方針は一つ: 参照ツールが無ければ失敗する（skip しない）。`ReferenceTool.run` と `ReferenceTool.require(候補)`、それを使う
   `TestSupport.run`・各 `*TestSupport` の `run` / `verify`・`SevenZipExternalOracles.check` は XCTFail して throw する。
-- skip するのは名前に `WhenAvailable` を含む試験（`ReferenceTool.optional(候補)`。現状は `ArchiveRewriterTests.testLHAOutputPassesLhasaWhenAvailable`）と、
+- skip するのは名前に `WhenAvailable` を含む試験（`ReferenceTool.optional(候補)`。現状は `ArchiveRewriterTests.testLHAOutputPassesLhasaWhenAvailable`、
+  `LHAEntryNameSplitTests` の `testLhasaListsTheSamePathsWhenAvailable` と `testLHaForUNIXListsTheSamePathsWhenAvailable`）と、
   ツールではなく環境の機能が無いとき（`ArchiveTestDisk` の hdiutil image、APFS clone、sparse file）だけ。
   `ReferenceToolPolicyTests` が両方の経路を固定する。
 - 7zz や GNU tar があるときだけ照合を足す: `LHAUpdaterLargeOffsetTests`・`SevenZipUpdaterLargeOffsetTests`・
   `TarUpdaterInteropTests`・`SevenZipUpdaterDifferentialTests`。`XZPackingLayoutTests` は xz が無ければ失敗する。
-- CI（`.github/workflows/ci.yml`）は必須ツールを `command -v` で確認し、不足時は hosted だけで `brew install sevenzip zstd xz lzip lz4 brotli lhasa gnu-tar autoconf automake` する。自前では不足を失敗にする。
-  固定commitの LHa for UNIX は毎回一時ビルドする。製品の依存には加えない。
+- CI は必須ツールの導入を `.github/actions/install-oracles` にまとめ、`command -v` で確認し、不足時は hosted だけで `brew install sevenzip zstd xz lzip lz4 brotli lhasa gnu-tar autoconf automake` する。自前では不足を失敗にする。
+  固定commitの LHa for UNIX は、hosted では job ごとに、自前では runner と commit ごとに一度ビルドして使い回す（`.github/ci/lha-unix.sh`）。製品の依存には加えない。
   `build-and-test` の2 shard は push・同一 repo の PR・定時・手動では自前の `[self-hosted, shunnag-arm64]`、fork PR では hosted の `xcode-27` を使う（[CI の運用](../Documentation/testing.md#toolchain-と-ci)）。
   build は Xcode 27 / Swift 6.4 のみ。macOS 27 では既定の debug suite と、release の
-  `GYOSHUKU_LARGE_ENCODER_TESTS=1` / `--filter FullSize` による大入力16件（BZip2追加後）を実行する。
+  `GYOSHUKU_LARGE_ENCODER_TESTS=1` / `--filter FullSize` による大入力の試験を実行する。
   macOS 26 向けの `build-for-macos-26` は全 event で hosted の `xcode-27` を使い、hosted の `macos-26-runtime` と絶対 checkout path を揃える。
   そこで build した test bundle・resource・依存 dylib と FullSize の識別子を macOS 26 に運び、
   コンパイルせず artifact に同梱した Xcode 27 の xctest runner と framework / dylib で同じ試験を行う。

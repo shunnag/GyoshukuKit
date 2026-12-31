@@ -44,12 +44,13 @@ enum CompressedTarSelfCheck {
         let pipeline = OrderedChunkPipeline<Input, UInt64, Void>(threads: writer.threads) { input in
             do {
                 let part = input.part
-                let expected = try TarLayout.bytes(image, at: part.image.lowerBound, count: Int(part.image.byteLength))
+                // image の不足は V1 の理由の文字列に入る。TarLayout の読取と同じ語にする。
+                let expected = try image.bytes(at: part.image.lowerBound, count: Int(part.image.byteLength)) { TarLayout.refuse("R8: short read") }
                 let decoded: Data
                 switch format {
                 case .tarGzip:
                     let window = min(UInt64(DeflateBlock.windowSize), part.image.lowerBound)
-                    let dictionary = try TarLayout.bytes(image, at: part.image.lowerBound - window, count: Int(window))
+                    let dictionary = try image.bytes(at: part.image.lowerBound - window, count: Int(window)) { TarLayout.refuse("R8: short read") }
                     decoded = try gzip(input.compressed, count: expected.count, dictionary: dictionary,
                                        final: part.image.upperBound == image.length)
                 case .tarBzip2: decoded = try bzip2(input.compressed, count: expected.count)

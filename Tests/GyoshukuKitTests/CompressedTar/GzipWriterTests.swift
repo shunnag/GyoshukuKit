@@ -6,13 +6,8 @@ import XCTest
 final class GzipWriterTests: XCTestCase {
     func testGzipHeaderTrailerLevelsAndExternalRoundTrip() throws {
         // 圧縮されにくい入力で複数の出力 chunk を通す。乱数 seed は固定して再現可能にする。
-        var value: UInt64 = 0x12345678
-        let payload = Data((0..<800_003).map { _ in
-            value ^= value << 13
-            value ^= value >> 7
-            value ^= value << 17
-            return UInt8(truncatingIfNeeded: value)
-        })
+        var random = TestCorpus.XorShift64(state: 0x12345678)
+        let payload = random.data(800_003)
         for level in [0, 1, 6, 9] {
             let directory = try TestSupport.directory("gzip-level-\(level)")
             let url = directory.appendingPathComponent("archive.tar.gz")

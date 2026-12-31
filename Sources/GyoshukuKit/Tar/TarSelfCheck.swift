@@ -93,9 +93,9 @@ enum TarSelfCheck {
         let length: UInt64
         func read(into buffer: UnsafeMutableRawBufferPointer, at offset: UInt64) throws -> Int {
             guard offset < length, !buffer.isEmpty else { return 0 }
-            let bytes = try SegmentedArchiveOutput.read(descriptor, at: offset, count: Int(min(UInt64(buffer.count), length - offset)))
-            bytes.withUnsafeBytes { buffer.baseAddress!.copyMemory(from: $0.baseAddress!, byteCount: bytes.count) }
-            return bytes.count
+            let count = Int(min(UInt64(buffer.count), length - offset))
+            try SegmentedArchiveOutput.read(descriptor, at: offset, into: UnsafeMutableRawBufferPointer(rebasing: buffer[..<count]))
+            return count
         }
     }
 }

@@ -68,6 +68,7 @@ public final class ArchiveUpdater: ArchiveEditing {
 
     // ZIP の open と自己検査（追加 record・再暗号化の出力）が共有する reader の設定。
     // AppleDouble を entry として見せ、呼び出し元の読取制限を引き継ぐ。
+    // test seam: 制限を渡さないこの形は試験だけが使う（design.md §2.1）。
     static var readerOptions: ReaderOptions { readerOptions(limits: nil) }
     static func readerOptions(limits: ReadLimits?, expansion: ArchiveExpansionLimit? = nil) -> ReaderOptions {
         EditingReaderOptions.make(limits: limits, expansion: expansion)
@@ -414,7 +415,7 @@ public final class ArchiveUpdater: ArchiveEditing {
                                   progress: ((CommitProgress) throws -> Void)?) throws {
         lastCommitStrategy = .appendOnly
         var size = layout.centralSize
-        for entry in appended.entries { size = try checkedAdd(size, UInt64(entry.central().count)) }
+        for entry in appended.entries { size = try checkedAdd(size, UInt64(entry.centralLength)) }
         let end = try ZipRecords.end(count: checkedAdd(layout.count, UInt64(appended.entries.count)),
             centralSize: size, centralOffset: appended.end, comment: layout.comment)
         let total = try checkedAdd(size, UInt64(end.count))
@@ -489,10 +490,11 @@ public final class ArchiveUpdater: ArchiveEditing {
             position = (try? ZipRebuild.predictedEnd(source: source, directory: directory, removed: removed, renamed: renamed)) ?? position
         }
         appendStart = position
-        let hook = EncryptionPrimitives.testingRandomBytes
+        // 後の commit が salt を引く時も、writer を作った時点の差替えを使う。
+        let seams = WorkerSeams()
         let writer = ArchiveWriter(output: outputHandle!, url: replacement!,
             format: .zip, options: options,
-            zipSalt: { try hook?(16) ?? EncryptionPrimitives.random(count: 16) })
+            zipSalt: { try seams.bind { try EncryptionPrimitives.testingRandomBytes?(16) ?? EncryptionPrimitives.random(count: 16) } })
         self.writer = writer
         if canScanNames {
             try writer.prepareAppend(at: position, existingPaths: [], recordBase: layout.centralOffset)

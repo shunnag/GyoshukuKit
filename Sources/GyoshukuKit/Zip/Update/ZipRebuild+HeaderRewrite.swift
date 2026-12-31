@@ -44,19 +44,6 @@ extension ZipRebuild {
         let name: Data
         let extra: Data
         let comment: Data
-        var byteCount: Int { ZipRecords.FixedLength.central + name.count + extra.count + comment.count }
-
-        init(source: ArchiveFileSource, at offset: UInt64, end: UInt64) throws {
-            let fixedLength = UInt64(ZipRecords.FixedLength.central)
-            guard offset <= end, end - offset >= fixedLength else { throw UpdaterError.invalidArchive("CD が途中で終わっています") }
-            fixed = try source.bytes(at: offset, count: Int(fixedLength))
-            guard fixed.le32(0) == ZipRecords.Signature.central else { throw UpdaterError.invalidArchive("CD signature がありません") }
-            let n = Int(fixed.le16(28)), e = Int(fixed.le16(30)), c = Int(fixed.le16(32))
-            guard UInt64(n + e + c) <= end - offset - fixedLength else { throw UpdaterError.invalidArchive("CD metadata が範囲外です") }
-            name = try source.bytes(at: offset + fixedLength, count: n)
-            extra = try source.bytes(at: offset + fixedLength + UInt64(n), count: e)
-            comment = try source.bytes(at: offset + fixedLength + UInt64(n + e), count: c)
-        }
 
         init(bytes: Data, range: Range<Int>? = nil) throws {
             let fixedLength = ZipRecords.FixedLength.central
@@ -110,17 +97,36 @@ extension ZipRebuild {
         }
     }
 
+    // range の先頭の field。見出し 4 byte か宣言した本体が range に収まらなければ nil で、走査はそこで終わる。
+    private static func extraField(in data: Data, _ range: Range<Int>) -> (id: UInt16, range: Range<Int>)? {
+        guard range.count >= 4 else { return nil }
+        let length = Int(data.le16(range.lowerBound + 2))
+        guard length <= range.count - 4 else { return nil }
+        return (data.le16(range.lowerBound), range.lowerBound..<(range.lowerBound + 4 + length))
+    }
+
     static func extraFields(_ data: Data) -> [(id: UInt16, range: Range<Int>)] {
-        var fields: [(UInt16, Range<Int>)] = []
-        var cursor = 0
-        while data.count - cursor >= 4 {
-            let length = Int(data.le16(cursor + 2))
-            guard length <= data.count - cursor - 4 else { break }
-            let end = cursor + 4 + length
-            fields.append((data.le16(cursor), cursor..<end))
-            cursor = end
+        var fields: [(id: UInt16, range: Range<Int>)] = []
+        var rest = 0..<data.count
+        while let field = extraField(in: data, rest) {
+            fields.append(field)
+            rest = field.range.upperBound..<data.count
         }
         return fields
+    }
+
+    // CD 全体の data の中で、range の extra だけを複製せずに走査する。返すのは最初に見つけた field の見出しからの範囲。
+    static func firstExtra(id: UInt16, in data: Data, range: Range<Int>) -> Range<Int>? {
+        var rest = range
+        while let field = extraField(in: data, rest) {
+            if field.id == id { return field.range }
+            rest = field.range.upperBound..<range.upperBound
+        }
+        return nil
+    }
+
+    static func containsExtra(id: UInt16, in data: Data, range: Range<Int>) -> Bool {
+        firstExtra(id: id, in: data, range: range) != nil
     }
 
     static func renamedExtra(_ extra: Data) throws -> Data {

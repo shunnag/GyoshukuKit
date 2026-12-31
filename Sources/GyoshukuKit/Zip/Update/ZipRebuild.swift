@@ -185,6 +185,7 @@ enum ZipRebuild {
         }
         for entry in appended {
             let offset = try checkedAdd(localEnd, entry.offset - layout.centralOffset)
+            // 新しい offset で直接 central() を書くと、4 GiB 以降から手前へ移った entry の抽出要求 version が 4.5 から下がり、byte が変わる。
             let bytes = try CentralHeader(bytes: entry.central()).rebuilt(offset: offset, size: entry.size,
                 compressedSize: entry.compressedSize, name: nil, preserveDescriptorMarker: false)
             central.append(.rebuilt(bytes))

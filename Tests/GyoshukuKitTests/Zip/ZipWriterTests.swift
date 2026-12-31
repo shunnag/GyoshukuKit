@@ -34,7 +34,7 @@ final class ZipWriterTests: XCTestCase {
             XCTAssertEqual(bytes.u16(bytes.central + 4), 0x033F)
             XCTAssertEqual(bytes.u32(bytes.central + 38), 0x81A40000)
             // payload の直後が central。descriptor は存在しない。
-            XCTAssertEqual(30 + Int(bytes.u16(26)) + Int(bytes.u16(28)) + Int(bytes.u32(18)), bytes.central)
+            XCTAssertEqual(bytes.payloadRange(at: 0).upperBound, bytes.central)
             try ZipTestSupport.verify(url, expected: [.init(name: "small.txt", data: payload)])
         }
     }
@@ -50,7 +50,7 @@ final class ZipWriterTests: XCTestCase {
         XCTAssertEqual(bytes.u32(14), 0)
         XCTAssertEqual(bytes.u32(18), 0)
         XCTAssertEqual(bytes.u32(22), 0)
-        XCTAssertEqual(30 + Int(bytes.u16(26)) + Int(bytes.u16(28)), bytes.central)
+        XCTAssertEqual(bytes.payloadRange(at: 0).lowerBound, bytes.central)
         try ZipTestSupport.verify(url, expected: [.init(name: "zero")])
     }
 
@@ -94,12 +94,10 @@ final class ZipWriterTests: XCTestCase {
                 XCTAssertEqual(multiple.u32(offset + 14), single.u32(14), context)
                 XCTAssertEqual(multiple.u32(offset + 18), single.u32(18), context)
                 XCTAssertEqual(multiple.u32(offset + 22), UInt32(member.data.count), context)
-                let start = offset + 30 + Int(multiple.u16(offset + 26)) + Int(multiple.u16(offset + 28))
-                let end = start + Int(multiple.u32(offset + 18))
-                let singleStart = 30 + Int(single.u16(26)) + Int(single.u16(28))
-                XCTAssertEqual(multiple.data.subdata(in: start..<end),
-                               single.data.subdata(in: singleStart..<single.central), context)
-                offset = end
+                let payload = multiple.payloadRange(at: offset)
+                XCTAssertEqual(multiple.data.subdata(in: payload),
+                               single.data.subdata(in: single.payloadRange(at: 0).lowerBound..<single.central), context)
+                offset = payload.upperBound
             }
             XCTAssertEqual(offset, multiple.central)
         }

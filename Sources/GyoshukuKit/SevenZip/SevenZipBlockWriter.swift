@@ -1,13 +1,13 @@
 import Foundation
 
-/// 新規 solid / filter の入力を folder ごとの unlink 済み spool に集める。
+/// 新規 solid / filter の入力を folder ごとに集める。上限まではメモリ、超える folder は unlink 済み spool に置く。
 /// folder のサイズ確定後に既存の有界 encoder を使い、巨大ファイルも全体をメモリに載せない。
 final class SevenZipBlockWriter {
     private let options: WriterOptions
     private let directory: URL
     private let chunkSize: Int?
     private var encryptors: SevenZipAESEncryptor.Factory
-    private var scratch: ScratchFile?
+    private var assembly: Assembly?
     private var indices: [Int] = []
     private var currentFilter: SevenZipWriteFilter = .none
     private var currentMethod: SevenZipCompressionMethod = .lzma2
@@ -25,9 +25,9 @@ final class SevenZipBlockWriter {
     private let cancellation = CompressionCancellation()
     private(set) var assignedThreads = 0
     private var earlyEntry: (index: Int, ticket: OrderedChunkPipeline<Job, EncodedBlock, BlockTag>.Early)?
-    // scratch と AES は worker に所有権を渡し、完了後は出力 spool だけを呼出側へ渡す。
+    // 入力と AES は worker に所有権を渡し、完了後は出力 spool だけを呼出側へ渡す。
     private struct Job: @unchecked Sendable {
-        enum Input: @unchecked Sendable { case scratch(ScratchFile), file(FileJob) }
+        enum Input: @unchecked Sendable { case data(Data), scratch(ScratchFile), file(FileJob) }
         let input: Input
         let size: UInt64
         let output: OrderedEntrySpool
@@ -37,6 +37,31 @@ final class SevenZipBlockWriter {
         let files: Int
         let threads: Int
         let name: String
+    }
+    /// 組立中の folder の入力。submit するまで呼出側だけが触る。
+    private struct Assembly {
+        private(set) var data = Data()
+        private(set) var scratch: ScratchFile?
+        var length: UInt64 { scratch?.length ?? UInt64(data.count) }
+        var input: Job.Input { scratch.map { .scratch($0) } ?? .data(data) }
+
+        /// 次の file を受け入れる。合計が limit を超えるなら、溜めた分を先に scratch へ移す。
+        /// 移すのは一度だけで、以後の byte は全て scratch に続ける。
+        mutating func prepare(for size: UInt64, limit: UInt64, directory: URL) throws {
+            guard scratch == nil else { return }
+            guard size > limit - min(limit, length) else {
+                if data.isEmpty { data.reserveCapacity(Int(size)) }
+                return
+            }
+            let scratch = try ScratchFile(directory: directory, tag: "7z-solid", pathExtension: "spool")
+            try scratch.append(data)
+            self.scratch = scratch
+            data = Data()
+        }
+
+        mutating func append(_ bytes: Data) throws {
+            if let scratch { try scratch.append(bytes) } else { data.append(bytes) }
+        }
     }
     private struct EncodedBlock: Sendable {
         let output: OrderedEntrySpool
@@ -60,40 +85,30 @@ final class SevenZipBlockWriter {
         folderThreads = threads
         codecThreads = configuration.codecThreads
         longPoleThreads = configuration.longPoleThreads
-        let cancellation = self.cancellation
-        let bzip2Encoder = ParallelBzip2StreamEncoder.testingEncoder
-        let workerRead = SevenZipWriter.testingWorkerRead
+        let worker = SevenZipFolderWorker(chunkSize: chunkSize, cancellation: cancellation, workerActivity: workerActivity)
 
         pipeline = threads > 1 || configuration.longPoleThreads > 0 ? OrderedChunkPipeline(threads: threads, failure: { tag, error in
             guard let attribution = tag.attribution else { return error }
             return additionFailure(error, index: attribution.index, addition: attribution.addition)
         }) { job in
             do {
-                var workerOptions = options
-                workerOptions.compressionThreads = job.threads
-                workerOptions.sevenZipMethod = job.method
+                var folderOptions = options
+                folderOptions.sevenZipMethod = job.method
                 var crc: UInt32 = 0
                 func encode(read: (Int) throws -> Data) throws -> SevenZipFolderEncoder {
-                    try ParallelBzip2StreamEncoder.$testingEncoder.withValue(bzip2Encoder) {
-                        try SevenZipFolderEncoder.encode(size: job.size, options: workerOptions, chunkSize: chunkSize, inlineSingleThread: true,
-                            aes: job.aes, filter: job.filter, workerActivity: workerActivity, cancellation: cancellation, read: { count in
-                                try cancellation.check()
-                                try workerRead?(job.name, job.size)
-                                let bytes = try read(count)
-                                if case .file = job.input { crc = updateCRC(crc, bytes) }
-                                return bytes
-                            }, write: { bytes in
-                                try cancellation.check()
-                                try job.output.append(bytes)
-                            })
+                    try worker.encode(name: job.name, size: job.size, options: folderOptions, threads: job.threads,
+                                      aes: job.aes, filter: job.filter, to: job.output) { count in
+                        let bytes = try read(count)
+                        if case .file = job.input { crc = updateCRC(crc, bytes) }
+                        return bytes
                     }
                 }
                 let encoder: SevenZipFolderEncoder
                 switch job.input {
+                case .data(let data): encoder = try encode(read: SevenZipBlockWriter.reader(data))
                 case .scratch(let input):
                     defer { input.close() }
-                    try input.handle.seek(toOffset: 0)
-                    encoder = try encode { try FileRead.readChunk(input.handle.fileDescriptor, upTo: $0) }
+                    encoder = try encode(read: SevenZipBlockWriter.reader(input))
                 case .file(let file): encoder = try file.withReader { try encode(read: $0) }
                 }
                 return EncodedBlock(output: job.output, folder: encoder.folder(size: job.size, substreamCount: job.files), crc: crc)
@@ -109,7 +124,18 @@ final class SevenZipBlockWriter {
     private var parallelLimit: UInt64 {
         options.sevenZipSolid == .off ? UInt64(EntryCompressionConfiguration.inputLimit) : options.resolvedSevenZipBlockSize
     }
-    var pendingInputBytes: UInt64 { min(scratch?.length ?? 0, parallelLimit) + (pipeline?.pendingInputBytes ?? 0) }
+    /// メモリに置く folder 入力の上限。pipeline のある非 solid の一 file は、枠の I/O 予約が数える入力と同じ量まで。
+    /// 後から育つ solid と、枠の予約を持たない pipeline なしの逐次経路は、出力 spool と同じ 1 MiB まで。
+    /// pendingInputBytes は一 folder を parallelLimit までしか数えないので、それも超えない。
+    private var memoryInputLimit: UInt64 {
+        options.sevenZipSolid == .off && pipeline != nil ? parallelLimit : min(parallelLimit, UInt64(OrderedEntrySpool.memoryLimit))
+    }
+    var pendingInputBytes: UInt64 { min(assembly?.length ?? 0, parallelLimit) + (pipeline?.pendingInputBytes ?? 0) }
+    /// SevenZipWriter が写す、受け取っている項目。
+    var additionAttribution: AdditionAttribution?
+    /// SevenZipWriter が写す、一括追加の項目数。窓を使わず呼出側で符号化する folder だけに渡す。
+    var batchCount = 1
+    // 組立中の folder の最初の項目。folder の失敗はここへ帰属する。
     private var attribution: AdditionAttribution?
 
     /// 本文と header の鍵導出を共有し、IV は folder ごとに作る。
@@ -147,7 +173,7 @@ final class SevenZipBlockWriter {
         SevenZipWriter.testingWillSubmit?(name, pipeline.pendingCount, true, longPoleThreads)
         try pipeline.submitEarly(earlyEntry.ticket, tag: BlockTag(files: [index],
             streams: [.init(folderIndex: 0, offset: 0, size: size, crc32: nil)], threads: 0,
-            attribution: SevenZipWriter.additionAttribution, verification: file), reserved: true) {
+            attribution: additionAttribution, verification: file), reserved: true) {
             tag, result in try self.emit(tag, result, position: position, write: write)
         }
         self.earlyEntry = nil
@@ -157,20 +183,14 @@ final class SevenZipBlockWriter {
              position: () -> UInt64, write: (Data) throws -> Void) throws {
         var record = SevenZipRecords.Entry(name: name, mode: mode, size: size, mtime: try SevenZipRecords.timestamp(date))
         guard size > 0 else {
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.expectEnd(label: name, read: read)
             records.append(record)
             return
         }
         // auto は magic header のみで判定する。PE の探索にも上限を置く。
         var prefix = Data()
         if options.sevenZipFilter == .auto {
-            let count = Int(min(size, 64 << 10))
-            while prefix.count < count {
-                try Task.checkCancellation()
-                let bytes = try read(count - prefix.count)
-                guard !bytes.isEmpty, bytes.count <= count - prefix.count else { throw WriterError.sourceChanged(name) }
-                prefix.append(bytes)
-            }
+            try SourceRead.collect(Int(min(size, 64 << 10)), into: &prefix, label: name, read: read)
         }
         let filter = SevenZipWriteFilter.select(options.sevenZipFilter, prefix: prefix)
         let method: SevenZipCompressionMethod = options.storesSevenZipContent(name: name, mode: mode, size: size)
@@ -179,35 +199,32 @@ final class SevenZipBlockWriter {
         let filesLimit: Int
         if case let .on(_, count) = options.sevenZipSolid { filesLimit = count ?? 1_000_000 }
         else { filesLimit = 1 }
-        if let scratch, currentFilter != filter || currentMethod != method || indices.count >= filesLimit || size > limit - min(limit, scratch.length) {
+        if let assembly, currentFilter != filter || currentMethod != method || indices.count >= filesLimit || size > limit - min(limit, assembly.length) {
             try submitBlock(position: position, write: write)
         }
-        if scratch == nil {
+        if assembly == nil {
             try pipeline?.waitForCapacity(reserved: size > parallelLimit && !SevenZipWriter.testingOldDrain) {
                 tag, result in try self.emit(tag, result, position: position, write: write)
             }
-            scratch = try ScratchFile(directory: directory, tag: "7z-solid", pathExtension: "spool")
+            var started = Assembly()
+            try started.prepare(for: size, limit: memoryInputLimit, directory: directory)
+            assembly = started
             currentFilter = filter
             currentMethod = method
-            attribution = SevenZipWriter.additionAttribution
+            attribution = additionAttribution
+        } else {
+            try assembly!.prepare(for: size, limit: memoryInputLimit, directory: directory)
         }
         func append(_ bytes: Data) throws {
             record.crc = updateCRC(record.crc, bytes)
-            try scratch!.append(bytes)
+            try assembly!.append(bytes)
         }
         try append(prefix)
-        var remaining = size - UInt64(prefix.count)
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let count = Int(min(UInt64(IOChunk.size), remaining))
-            let bytes = try read(count)
-            guard !bytes.isEmpty, bytes.count <= count else { throw WriterError.sourceChanged(name) }
-            try append(bytes); remaining -= UInt64(bytes.count)
-        }
-        guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+        try SourceRead.exactly(size - UInt64(prefix.count), label: name, read: read) { try append($0) }
+        try SourceRead.expectEnd(label: name, read: read)
         indices.append(records.count); records.append(record)
         // BZip2 solidは次の入力まで確定folderを保持する。単一folderならflushで全coreを使う。
-        if options.sevenZipSolid == .off || (currentMethod != .bzip2 && (scratch!.length >= limit || indices.count >= filesLimit)) {
+        if options.sevenZipSolid == .off || (currentMethod != .bzip2 && (assembly!.length >= limit || indices.count >= filesLimit)) {
             try submitBlock(position: position, write: write)
         }
     }
@@ -231,9 +248,9 @@ final class SevenZipBlockWriter {
 
     private func submitBlockWork(position: () -> UInt64, write: (Data) throws -> Void,
                                  didEmit: ((UInt64) throws -> Void)?, final: Bool) throws {
-        guard let scratch else { return }
+        guard let assembly else { return }
         try Task.checkCancellation()
-        let size = scratch.length
+        let size = assembly.length
         var streamOffset: UInt64 = 0
         let streams: [SevenZipEditModel.Substream] = indices.map { index in
             let record = records[index]
@@ -243,12 +260,11 @@ final class SevenZipBlockWriter {
         let oversized = size > parallelLimit
         if oversized, let earlyEntry { try pipeline!.joinEarly(earlyEntry.ticket) }
         if let pipeline, !(oversized && SevenZipWriter.testingOldDrain), !(final && pipeline.pendingCount == 0) {
-            let reservedCodec = oversized && longPoleThreads > 0
             try pipeline.waitForCapacity(reserved: oversized, didEmit: didEmit) {
                 tag, result in try self.emit(tag, result, position: position, write: write)
             }
-            let normalCodecs = codecThreads - longPoleThreads
-            let finderThreads = oversized && options.sevenZipMethod == .lzma ? min(2, normalCodecs) : 1
+            let share = SevenZipThreadShare(method: options.sevenZipMethod, isLongPole: oversized, requestedThreads: options.resolvedCompressionThreads,
+                codecThreads: codecThreads, longPoleThreads: longPoleThreads)
             // 単一 stream の codec は一枠、片並列は実際の片数まで予約する。
             let pieces: Int
             switch currentMethod {
@@ -260,47 +276,44 @@ final class SevenZipBlockWriter {
                 pieces = Int(min(UInt64(options.resolvedCompressionThreads), (size - 1) / UInt64(width) + 1))
             case .bzip2:
                 pieces = ParallelBzip2StreamEncoder.estimatedChunkCount(size: size, level: options.bzip2Level)
-            case .lzma: pieces = finderThreads
+            case .lzma: pieces = share.finderThreads
             case .ppmd, .copy: pieces = 1
             }
             // 大きいfolderにも最低限の片並列を確保し、満杯窓から一枠だけで始めない。
             // 専用枠がないLZMAも、同じcodec予算からparserとfinderの二枠を確保する。
-            let minimum = oversized ? max(finderThreads, min(pieces, max(1, (normalCodecs + 1) / 2))) : 1
-            while !reservedCodec && normalCodecs - assignedThreads < minimum {
+            let minimum = oversized ? max(share.finderThreads, min(pieces, max(1, (share.normalCodecs + 1) / 2))) : 1
+            while share.mustWait(assigned: assignedThreads, minimum: minimum) {
                 try pipeline.emitNext({ tag, result in try self.emit(tag, result, position: position, write: write) }, didEmit: didEmit)
             }
-            // 長いfolderは空いているcodec枠まで使い、通常folder向けの等分で逐次化しない。
-            let share = oversized ? normalCodecs : max(1, options.resolvedCompressionThreads / (pipeline.pendingCount + 1))
-            var innerThreads = reservedCodec ? longPoleThreads : min(pieces, normalCodecs - assignedThreads, share)
+            var innerThreads = share.threads(pieces: pieces, assigned: assignedThreads, pending: pipeline.pendingCount)
             if options.sevenZipMethod == .bzip2, options.sevenZipSolid != .off, currentFilter != .none, !final, !oversized {
                 // filterはfolder内で逐次。次folderがあるときは予約を分け、複数filterを同時に進める。
                 innerThreads = min(innerThreads, max(1, codecThreads / min(4, folderThreads)))
             }
             let output = try OrderedEntrySpool(directory: directory, tag: "7z-folder", diskBacked: oversized,
                 maximumLength: OrderedEntrySpool.sevenZipMaximumLength(size: size))
-            let job = Job(input: .scratch(scratch), size: size, output: output, aes: try makeEncryptor(), filter: currentFilter, method: currentMethod, files: indices.count,
+            let job = Job(input: assembly.input, size: size, output: output, aes: try makeEncryptor(), filter: currentFilter, method: currentMethod, files: indices.count,
                 threads: innerThreads, name: records[indices[0]].name)
             SevenZipWriter.testingWillSubmit?(job.name, pipeline.pendingCount, oversized, innerThreads)
-            // 専用codecは通常窓の予約に混ぜず、専用pipeline枠の返却で再利用する。
-            let normalThreads = reservedCodec ? 0 : innerThreads
+            let normalThreads = share.normalThreads(innerThreads)
             assignedThreads += normalThreads
             try pipeline.submit(job, tag: BlockTag(files: indices, streams: streams, threads: normalThreads, attribution: attribution), weight: min(size, parallelLimit), reserved: oversized,
                 didEmit: didEmit) { tag, result in try self.emit(tag, result, position: position, write: write) }
-            self.scratch = nil
+            self.assembly = nil
             indices.removeAll(keepingCapacity: true)
             return
         }
         // 一folderだけなら出力spoolを省き、従来のstream encoderで直接出力する。
         try pipeline?.drain(didEmit: didEmit) { tag, result in try self.emit(tag, result, position: position, write: write) }
         let start = position()
-        try scratch.handle.seek(toOffset: 0)
+        let read: (Int) throws -> Data = if let scratch = assembly.scratch { try Self.reader(scratch) } else { Self.reader(assembly.data) }
         var reported: UInt64 = 0
         var blockOptions = options
         blockOptions.sevenZipMethod = currentMethod
         let encoder = try SevenZipFolderEncoder.encode(size: size, options: blockOptions, chunkSize: chunkSize,
-            aes: makeEncryptor(), filter: currentFilter,
+            batchCount: batchCount, aes: makeEncryptor(), filter: currentFilter,
             read: { count in
-                let bytes = try FileRead.readChunk(scratch.handle.fileDescriptor, upTo: count)
+                let bytes = try read(count)
                 // 巨大folderの待ち入力は一窓分の予約として報告する。
                 let count = min(UInt64(bytes.count), parallelLimit - reported)
                 reported += count
@@ -310,7 +323,21 @@ final class SevenZipBlockWriter {
         let range = start..<position()
         blocks.append(.init(files: indices, replacement: .init(folder: encoder.folder(size: size, substreamCount: indices.count),
             packs: [.init(range: 0..<range.byteLength)], streams: streams), range: range))
-        scratch.close(); self.scratch = nil; indices.removeAll(keepingCapacity: true)
+        assembly.scratch?.close(); self.assembly = nil; indices.removeAll(keepingCapacity: true)
+    }
+
+    /// 溜めた入力を先頭から読む。残りが足りる限り count byte、終わりでは空を返すのは、どちらの置き場所も同じ。
+    private static func reader(_ data: Data) -> (Int) -> Data {
+        var offset = data.startIndex
+        return { count in
+            let end = min(offset + count, data.endIndex)
+            defer { offset = end }
+            return data[offset..<end]
+        }
+    }
+    private static func reader(_ scratch: ScratchFile) throws -> (Int) throws -> Data {
+        try scratch.handle.seek(toOffset: 0)
+        return { try FileRead.readChunk(scratch.handle.fileDescriptor, upTo: $0) }
     }
 
     private func emit(_ tag: BlockTag, _ result: EncodedBlock?, position: () -> UInt64,
@@ -370,7 +397,7 @@ final class SevenZipBlockWriter {
         cancellation.cancel()
         pipeline?.abandonAndWait()
         assignedThreads = 0
-        scratch?.close(); scratch = nil
+        assembly?.scratch?.close(); assembly = nil
     }
 
     func drainPending(position: () -> UInt64, write: (Data) throws -> Void) throws {

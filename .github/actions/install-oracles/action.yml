@@ -1,0 +1,25 @@
+name: Install differential-test oracles
+description: 差分試験で照合に使う外部ツールを揃え、LHa for UNIX を ~/.local/bin/lha-unix に置く。
+runs:
+  using: composite
+  steps:
+    - name: Install differential-test oracles
+      # gnu-tar は image にあっても明示する（無いと GNU tar との互換の検査が黙って 0 件になる）。
+      shell: bash
+      run: |
+        set -euo pipefail
+        missing=()
+        for tool in 7zz zstd xz lzip lz4 brotli lha gtar autoconf autoreconf autoheader automake aclocal; do
+          command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+        done
+        if [ "${#missing[@]}" -gt 0 ]; then
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            printf 'error: self-hosted runner に必要なツールがありません: %s\n' "${missing[*]}" >&2
+            exit 1
+          fi
+          brew install sevenzip zstd xz lzip lz4 brotli lhasa gnu-tar autoconf automake
+        fi
+    - name: Install LHa for UNIX oracle
+      # link は job の最後に `lha-unix.sh remove-link` で消す（composite action には後始末の step が無い）。
+      shell: bash
+      run: bash .github/ci/lha-unix.sh install

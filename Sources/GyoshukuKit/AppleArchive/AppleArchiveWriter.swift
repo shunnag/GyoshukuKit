@@ -84,6 +84,7 @@ final class AppleArchiveWriter {
             header.append(.string(key: Self.keyPAT, value: cleanName))
         } else if mode.isSymlinkMode {
             guard size <= UInt64(Self.maximumSymlinkTargetBytes) else { throw WriterError.invalidPath(name) }
+            // 全体を一度の read で受け、中身を調べてから続きの有無を見るので、SourceRead は使わない。
             let linkBytes = try read(Int(size))
             guard linkBytes.count == Int(size) else { throw WriterError.sourceChanged(name) }
             let target = try Self.decodeSymlinkTarget(linkBytes, name: name)
@@ -114,14 +115,8 @@ final class AppleArchiveWriter {
         }
 
         if mode.isRegularFileMode {
-            var remaining = size
-            while remaining > 0 {
-                try Task.checkCancellation()
-                let requested = Int(min(UInt64(IOChunk.size), remaining))
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, UInt64(chunk.count) <= remaining else {
-                    throw WriterError.sourceChanged(name)
-                }
+            // 項目の残りに収まる限り、要求より長い chunk も受け取る。
+            try SourceRead.exactly(size, label: name, bound: .remaining, read: read) { chunk in
                 do {
                     try chunk.withUnsafeBytes { bytes in
                         try encodeStream.writeBlob(key: Self.keyDAT, from: bytes)
@@ -130,9 +125,8 @@ final class AppleArchiveWriter {
                     if let underlying = sink.lastError { throw underlying }
                     throw WriterError.compression(-1)
                 }
-                remaining -= UInt64(chunk.count)
             }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.expectEnd(label: name, read: read)
         }
     }
 

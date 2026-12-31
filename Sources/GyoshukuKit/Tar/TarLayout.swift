@@ -171,16 +171,7 @@ struct TarLayout {
 
     static func bytes(_ source: any ByteSource, at offset: UInt64, count: Int) throws -> Data {
         guard count >= 0, offset <= source.length, UInt64(count) <= source.length - offset else { throw refuse("R8: read bounds") }
-        var data = Data(count: count)
-        try data.withUnsafeMutableBytes { buffer in
-            var done = 0
-            while done < count {
-                let size = try source.read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[done..<count]), at: offset + UInt64(done))
-                guard size > 0 else { throw refuse("R8: short read") }
-                done += size
-            }
-        }
-        return data
+        return try source.bytes(at: offset, count: count) { refuse("R8: short read") }
     }
 
     static func parsePAX(_ data: Data) throws -> [PaxRecord] {

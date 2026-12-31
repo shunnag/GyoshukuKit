@@ -1,6 +1,5 @@
-# 両 platform の shard 1 で実行する class（試験64件）。
-# 2026-10-14 の計測では最遅 shard は約4440秒（74分）。
-# 最後の shard は、この一覧以外の全 class を実行する。
+# 両 platform の shard 1 で実行する class。最後の shard は、この一覧以外の全 class を実行する。
+# 二つの shard の所要時間が近くなるように選ぶ。試験ごとの秒数は shard-report artifact の log にある。
 SevenZipUpdaterDifferentialTests
 LZMAMultithreadedFinderTests
 SevenZipLongPoleTests
@@ -12,3 +11,8 @@ LZMARawWindowSlackTests
 SevenZipCompressionUpdaterTests
 ReviewFixSourceLifetimeTests
 SevenZipUpdaterHeaderTests
+LZMAEncoderTests
+EncryptionTests
+SevenZipFolderMemoryInputTests
+LHAEntryDirectEncodeTests
+ParallelZIP64BoundaryTests

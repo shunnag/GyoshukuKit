@@ -3,7 +3,6 @@ private import Darwin
 
 // 名前の検証・衝突検査・ディスク探索は ArchiveWriter と共有し、ここでは tar だけを扱う。
 final class TarWriter {
-    @TaskLocal static var additionAttribution: AdditionAttribution?
     private typealias TypeFlag = TarRecords.TypeFlag
     private let output: FileHandle
     private let url: URL
@@ -20,6 +19,8 @@ final class TarWriter {
     private var finished = false
     private var aborted = false
     private var outputBuffer = Data()
+    /// 一括追加が受け取っている項目。溜めた出力の書込みの失敗を、最初に溜めた項目へ帰属させる。
+    var additionAttribution: AdditionAttribution?
     private var bufferedAttribution: AdditionAttribution?
     private var buffersOutput: Bool {
         compressor == nil && !recordsMemberLayout && !observesWrites && willWrite == nil
@@ -71,6 +72,7 @@ final class TarWriter {
             entry.size = 0
         } else if mode.isSymlinkMode {
             // link は payload ではない。readlink 由来の byte をそのまま linkname / pax に置く。
+            // 全体を一度の read で受け、分けて返す入力は断る。続きを読み足す SourceRead は使わない。
             guard size <= UInt64(PATH_MAX) else { throw WriterError.invalidPath(name) }
             entry.link = try read(Int(size))
             guard entry.link.count == Int(size), !entry.link.contains(0), try read(1).isEmpty else {
@@ -93,16 +95,8 @@ final class TarWriter {
         compressor?.beginMember(headerLength: UInt64(headers.count), bodyLength: bodyLength)
         try write(headers)
         if entry.type == TypeFlag.regular {
-            var remaining = size
-            while remaining > 0 {
-                try Task.checkCancellation()
-                let requested = Int(min(UInt64(IOChunk.size), remaining))
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
-                try write(chunk)
-                remaining -= UInt64(chunk.count)
-            }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.exactly(size, label: name, read: read) { try write($0) }
+            try SourceRead.expectEnd(label: name, read: read)
             try write(Data(count: TarRecords.padding(size)))
         }
         if recordsMemberLayout { memberLayouts.append((groupStart, dataStart, position)) }
@@ -154,12 +148,14 @@ final class TarWriter {
     private func emit(_ data: Data) throws {
         try Task.checkCancellation()
         if buffersOutput {
+            // 長さ 0 の padding を溜めた扱いにすると、次の項目の書込の失敗が書き終えた項目へ帰属する。
+            guard !data.isEmpty else { return }
             if data.count >= IOChunk.size {
                 try flushOutput()
                 try output.write(contentsOf: data)
             } else {
                 if outputBuffer.count + data.count > IOChunk.size { try flushOutput() }
-                if bufferedAttribution == nil { bufferedAttribution = Self.additionAttribution }
+                if bufferedAttribution == nil { bufferedAttribution = additionAttribution }
                 outputBuffer.append(data)
             }
             return

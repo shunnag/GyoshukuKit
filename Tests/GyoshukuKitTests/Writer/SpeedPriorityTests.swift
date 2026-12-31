@@ -69,14 +69,23 @@ final class SpeedPriorityTests: XCTestCase {
         }, operation: body)
     }
 
-    func testArchivesAcrossThreadsAndPowerPolicies() throws {
+    func testArchivesAcrossThreadsAndPowerPolicies() throws { try verifyArchives(full: false) }
+
+    func testArchivesAcrossThreadsAndPowerPoliciesFullSize() throws {
+        try OptInGate.flag("GYOSHUKU_LARGE_ENCODER_TESTS")
+        try verifyArchives(full: true)
+    }
+
+    // 既定は明示した1と4 threadだけを比べ、残りの並列数・電力方針・小さい予算はFullSizeで見る。
+    // 単独fileの試験（testSingleFiles…）は既定でも全条件を通す。入力は固定fixtureと同じなので小さくしない。
+    private func verifyArchives(full: Bool) throws {
         let directory = try TestSupport.directory("speed-priority-archives")
         let items = [ExpectedEntry(name: "medium", data: SpeedPriorityDefaultOutputTests.medium),
                      .init(name: "large", data: SpeedPriorityDefaultOutputTests.large),
                      .init(name: "last", data: SpeedPriorityDefaultOutputTests.medium)]
         for (name, format, base) in SpeedPriorityDefaultOutputTests.configurations {
             var baseline: Data?
-            for (index, options) in variants(base).enumerated() {
+            for (index, options) in variants(base).prefix(full ? .max : 2).enumerated() {
                 let url = directory.appendingPathComponent("\(index)-\(name)")
                 try withTopology {
                     let writer = try ArchiveWriter.create(url: url, format: format, options: options)
@@ -109,9 +118,7 @@ final class SpeedPriorityTests: XCTestCase {
     }
 
     private func verifyZipPayload(_ url: URL, method: CompressionMethod, size: Int, directory: URL) throws {
-        let zip = ZipBytes(data: try Data(contentsOf: url))
-        let start = 30 + Int(zip.u16(26)) + Int(zip.u16(28))
-        let payload = zip.data.subdata(in: start..<(start + Int(zip.u32(18))))
+        let payload = ZipBytes(data: try Data(contentsOf: url)).firstPayload
         let stream = directory.appendingPathComponent(url.lastPathComponent + (method == .zstd ? ".zst" : ".xz"))
         try payload.write(to: stream)
         try ReferenceTool.run(method == .zstd ? ReferenceTool.zstd : ReferenceTool.xz, ["-t", stream.path], in: directory, log: stream.lastPathComponent + "-test")
@@ -211,8 +218,7 @@ final class SpeedPriorityTests: XCTestCase {
                             try TestSupport.assertKaitoKitRoundTrip(url, expected: [.init(name: "large", data: input)], password: options.password)
                             try ReferenceTool.run(ReferenceTool.sevenZip, ["t", url.path] + (options.password.map { ["-p\($0)"] } ?? []), in: directory, log: url.lastPathComponent + "-test")
                             if encryption == nil, method == .zstd {
-                                let zip = ZipBytes(data: bytes), start = 30 + Int(ZipBytes(data: bytes).u16(26)) + Int(ZipBytes(data: bytes).u16(28))
-                                let frames = try ZstdWriterTestSupport.frames(bytes.subdata(in: start..<(start + Int(zip.u32(18)))))
+                                let frames = try ZstdWriterTestSupport.frames(ZipBytes(data: bytes).firstPayload)
                                 XCTAssertEqual(frames.map(\.contentSize), frameSizes(input.count))
                             }
                         }
@@ -273,7 +279,7 @@ final class SpeedPriorityTests: XCTestCase {
             }
         }
         defer { for _ in 0..<5 { release.signal() } }
-        for _ in 0..<4 { try await LZMA2ChunkPipelineTests.wait(started) }
+        for _ in 0..<4 { try await TestSupport.wait(started) }
         for _ in 0..<5 { release.signal() }
         try await task.value
     }

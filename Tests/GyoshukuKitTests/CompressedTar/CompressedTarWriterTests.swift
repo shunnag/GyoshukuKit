@@ -216,7 +216,7 @@ final class CompressedTarWriterTests: XCTestCase {
                 read += UInt64(count)
             }
             XCTAssertEqual(read, length)
-            XCTAssertEqual(hash.finalize().map { String(format: "%02x", $0) }.joined(), referenceHash)
+            XCTAssertEqual(hash.finalize().hex, referenceHash)
             XCTAssertEqual(try reader.read(reader.entries[1]), Data("after large entry".utf8))
         }
     }

@@ -34,9 +34,7 @@ final class ConcurrentWriterStarvationTests: XCTestCase {
         let count = max(12, 2 * ProcessInfo.processInfo.activeProcessorCount)
         let root = try TestSupport.directory("concurrent-writer-starvation-\(format)")
         let seed = TestCorpus.random(16 << 10) + Data(repeating: 65, count: 48 << 10)
-        var input = Data()
-        while input.count < (4 << 20) + 137 { input.append(seed) }
-        let payload = Data(input.prefix((4 << 20) + 137))
+        let payload = TestCorpus.repeating(pattern: seed, size: (4 << 20) + 137)
         let gate = StartGate(count)
         // swift testが出力を保留しても、hang中のxctestをsampleできるようPIDを残す。
         try String(ProcessInfo.processInfo.processIdentifier).write(to: root.appendingPathComponent("xctest.pid"),

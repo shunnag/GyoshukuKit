@@ -5,7 +5,6 @@ final class SevenZipWriter {
     @TaskLocal static var testingOldDrain = false
     @TaskLocal static var testingWillSubmit: (@Sendable (String, Int, Bool, Int) -> Void)?
     @TaskLocal static var testingWorkerRead: (@Sendable (String, UInt64) throws -> Void)?
-    @TaskLocal static var additionAttribution: AdditionAttribution?
     private let output: FileHandle
     private let url: URL
     private let options: WriterOptions
@@ -26,6 +25,10 @@ final class SevenZipWriter {
     private let blocks: SevenZipBlockWriter?
     private let entryPipeline: OrderedChunkPipeline<EntryJob, EncodedEntry, EntryTag>?
     private let entryConfiguration: EntryCompressionConfiguration
+    /// 一括追加が受け取っている項目。後で起きる圧縮と書込みの失敗を、投入時のこの項目へ帰属させる。
+    var additionAttribution: AdditionAttribution? { didSet { blocks?.additionAttribution = additionAttribution } }
+    /// 一括追加の項目数。項目別の追加では 1。
+    var batchCount = 1 { didSet { blocks?.batchCount = batchCount } }
     private var assignedEntryThreads = 0
     private var waitingBzip2: (job: EntryJob, tag: EntryTag)?
     private let entryCancellation = CompressionCancellation()
@@ -64,13 +67,7 @@ final class SevenZipWriter {
 
         init(record: SevenZipRecords.Entry, aes: SevenZipAESEncryptor?, options: WriterOptions) throws {
             self.record = record
-            encoder = SevenZipFolderEncoder(aes: aes, method: options.sevenZipMethod,
-                deflateLevel: options.deflateLevel, bzip2Level: options.bzip2Level,
-                lzma: options.sevenZipMethod == .lzma || options.sevenZipMethod == .lzma2
-                    ? try LZMAWriterConfiguration(options: options, raw: options.sevenZipMethod == .lzma, parallelFinder: true, size: record.size) : nil,
-                ppmd: options.sevenZipMethod == .ppmd ? try options.ppmd7Properties() : nil,
-                bzip2Threads: options.sevenZipMethod == .bzip2
-                    ? ParallelBzip2StreamEncoder.resolvedThreads(options: options) : 1, size: record.size)
+            encoder = try SevenZipFolderEncoder(size: record.size, options: options, aes: aes)
             self.record.method = options.sevenZipMethod
             self.record.lzmaProperties = encoder.lzmaProperties
             self.record.ppmdProperties = encoder.ppmdProperties
@@ -99,32 +96,21 @@ final class SevenZipWriter {
         let configuration = EntryCompressionConfiguration(options: options, method: options.sevenZipMethod)
         entryConfiguration = configuration
         let threads = configuration.threads
-        let cancellation = entryCancellation
-        let workerRead = Self.testingWorkerRead
-        let bzip2Encoder = ParallelBzip2StreamEncoder.testingEncoder
+        let worker = SevenZipFolderWorker(chunkSize: chunkSize, cancellation: entryCancellation)
         entryPipeline = blocks == nil && (threads > 1 || configuration.longPoleThreads > 0) && options.sevenZipMethod != .lzma2 && options.sevenZipMethod != .deflate
             && options.sevenZipMethod != .copy ? OrderedChunkPipeline(threads: threads, failure: { tag, error in
                 guard let attribution = tag.attribution else { return error }
                 return additionFailure(error, index: attribution.index, addition: attribution.addition)
             }) { job in
                 do {
-                    var workerOptions = options
-                    workerOptions.compressionThreads = job.threads
                     var offset = 0
                     var crc: UInt32 = 0
                     func encode(read: (Int) throws -> Data) throws -> SevenZipFolderEncoder {
-                        try ParallelBzip2StreamEncoder.$testingEncoder.withValue(bzip2Encoder) {
-                            try SevenZipFolderEncoder.encode(size: job.size, options: workerOptions,
-                            chunkSize: chunkSize, inlineSingleThread: true, aes: job.aes, cancellation: cancellation, read: { count in
-                                try cancellation.check()
-                                try workerRead?(job.name, job.size)
-                                let bytes = try read(count)
-                                crc = updateCRC(crc, bytes)
-                                return bytes
-                            }, write: { bytes in
-                                try cancellation.check()
-                                try job.spool.append(bytes)
-                            })
+                        try worker.encode(name: job.name, size: job.size, options: options, threads: job.threads,
+                                          aes: job.aes, to: job.spool) { count in
+                            let bytes = try read(count)
+                            crc = updateCRC(crc, bytes)
+                            return bytes
                         }
                     }
                     let encoder: SevenZipFolderEncoder
@@ -186,19 +172,13 @@ final class SevenZipWriter {
             try entryPipeline.waitForCapacity(reserved: streamed, emit: emitEntry)
             var input = Data()
             let scratch = streamed ? try ScratchFile(directory: url.deletingLastPathComponent(), tag: "7z-input", pathExtension: "spool") : nil
-            var remaining = size
             if !streamed { input.reserveCapacity(Int(size)) }
-            while remaining > 0 {
-                try Task.checkCancellation()
-                let requested = Int(min(UInt64(IOChunk.size), remaining))
-                let bytes = try read(requested)
-                guard !bytes.isEmpty, bytes.count <= requested else { throw WriterError.sourceChanged(name) }
+            try SourceRead.exactly(size, label: name, read: read) { bytes in
                 record.crc = updateCRC(record.crc, bytes)
                 if let scratch { try scratch.append(bytes) }
                 else { input.append(bytes) }
-                remaining -= UInt64(bytes.count)
             }
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
+            try SourceRead.expectEnd(label: name, read: read)
             record.method = options.sevenZipMethod
             try submitEntry(record, input: scratch.map { .scratch($0) } ?? .data(input), streamed: streamed)
             return
@@ -213,24 +193,18 @@ final class SevenZipWriter {
             var input = Data()
             input.reserveCapacity(inputSize)
             // 短い read でも圧縮境界を変えず、I/O だけを 256 KiB に保つ。
-            while input.count < inputSize {
-                try Task.checkCancellation()
-                let requested = min(IOChunk.size, inputSize - input.count)
-                let chunk = try read(requested)
-                guard !chunk.isEmpty, chunk.count <= requested else { throw WriterError.sourceChanged(name) }
+            try SourceRead.exactly(UInt64(inputSize), label: name, read: read) { chunk in
                 entry.record.crc = updateCRC(entry.record.crc, chunk)
                 remaining -= UInt64(chunk.count)
                 input.append(chunk)
             }
-            if remaining == 0 {
-                guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
-            }
+            if remaining == 0 { try SourceRead.expectEnd(label: name, read: read) }
             try pipeline.submit(input, tag: ChunkTag(entry: entry, isLast: remaining == 0), isLast: remaining == 0,
-                                weight: UInt64(input.count), entrySize: size, emit: emit)
+                                weight: UInt64(input.count), entrySize: size, batchCount: batchCount, emit: emit)
         }
         if size == 0 {
-            guard try read(1).isEmpty else { throw WriterError.sourceChanged(name) }
-            try pipeline.submit(nil, tag: ChunkTag(entry: entry, isLast: true), isLast: true, emit: emit)
+            try SourceRead.expectEnd(label: name, read: read)
+            try pipeline.submit(nil, tag: ChunkTag(entry: entry, isLast: true), isLast: true, batchCount: batchCount, emit: emit)
         }
         try Task.checkCancellation()
     }
@@ -248,16 +222,11 @@ final class SevenZipWriter {
         storedOptions.sevenZipMethod = .copy
         let entry = try PendingEntry(record: record, aes: try encryptors.make(), options: storedOptions)
         var remaining = record.size
-        while remaining > 0 {
-            try Task.checkCancellation()
-            let count = Int(min(UInt64(IOChunk.size), remaining))
-            let bytes = try read(count)
-            guard !bytes.isEmpty, bytes.count <= count else { throw WriterError.sourceChanged(record.name) }
+        try SourceRead.exactly(record.size, label: record.name, read: read) { bytes in
             entry.record.crc = updateCRC(entry.record.crc, bytes)
             remaining -= UInt64(bytes.count)
-            if remaining == 0 {
-                guard try read(1).isEmpty else { throw WriterError.sourceChanged(record.name) }
-            }
+            // 最後の chunk は、入力の終わりを確かめてから書く。
+            if remaining == 0 { try SourceRead.expectEnd(label: record.name, read: read) }
             try emit(ChunkTag(entry: entry, isLast: remaining == 0), .input(bytes))
         }
     }
@@ -321,7 +290,7 @@ final class SevenZipWriter {
         if let earlyEntry, earlyEntry.index == file.index {
             Self.testingWillSubmit?(name, entryPipeline!.pendingCount, true, earlyEntry.encoderThreads)
             try entryPipeline!.submitEarly(earlyEntry.ticket, tag: EntryTag(record: record, threads: earlyEntry.threads,
-                attribution: Self.additionAttribution, verification: file), reserved: true, emit: emitEntry)
+                attribution: additionAttribution, verification: file), reserved: true, emit: emitEntry)
             self.earlyEntry = nil
             return
         }
@@ -337,26 +306,23 @@ final class SevenZipWriter {
             self.earlyEntry?.threads = 0
         }
         try entryPipeline.waitForCapacity(reserved: streamed, emit: emitEntry)
-        let reservedCodec = streamed && entryConfiguration.longPoleThreads > 0
-        let normalCodecs = entryConfiguration.codecThreads - entryConfiguration.longPoleThreads
-        let finderThreads = streamed && options.sevenZipMethod == .lzma ? min(2, normalCodecs) : 1
+        let share = SevenZipThreadShare(method: options.sevenZipMethod, isLongPole: streamed, requestedThreads: options.resolvedCompressionThreads,
+            codecThreads: entryConfiguration.codecThreads, longPoleThreads: entryConfiguration.longPoleThreads)
         let pieces = streamed && options.sevenZipMethod == .bzip2
-            ? ParallelBzip2StreamEncoder.estimatedChunkCount(size: record.size, level: options.bzip2Level) : finderThreads
+            ? ParallelBzip2StreamEncoder.estimatedChunkCount(size: record.size, level: options.bzip2Level) : share.finderThreads
         // LZMAの追加finderも、BZip2の片と同じcodec予算の内側から借りる。
-        let minimum = streamed ? max(finderThreads, entryConfiguration.minimumLongPoleCodecs(pieces: pieces)) : 1
-        while !reservedCodec && normalCodecs - assignedEntryThreads < minimum { try entryPipeline.emitNext(emitEntry) }
-        let share = streamed ? normalCodecs : max(1, options.resolvedCompressionThreads / (entryPipeline.pendingCount + 1))
-        let threads = reservedCodec ? entryConfiguration.longPoleThreads : min(pieces, normalCodecs - assignedEntryThreads, share)
-        let attribution = Self.additionAttribution
+        let minimum = streamed ? max(share.finderThreads, entryConfiguration.minimumLongPoleCodecs(pieces: pieces)) : 1
+        while share.mustWait(assigned: assignedEntryThreads, minimum: minimum) { try entryPipeline.emitNext(emitEntry) }
+        let threads = share.threads(pieces: pieces, assigned: assignedEntryThreads, pending: entryPipeline.pendingCount)
+        let attribution = additionAttribution
         let spool = record.size == 0 ? nil : try OrderedEntrySpool(directory: url.deletingLastPathComponent(), tag: "7z-entry",
             diskBacked: streamed, maximumLength: OrderedEntrySpool.sevenZipMaximumLength(size: record.size))
         let job = try spool.map { EntryJob(input: input, size: record.size, name: record.name, threads: threads,
             aes: try encryptors.make(), spool: $0) }
-        let normalThreads = reservedCodec ? 0 : threads
         let verification: FileJob?
         if case .file(let file) = input { verification = file } else { verification = nil }
-        let tag = EntryTag(record: record, threads: normalThreads, attribution: attribution, verification: verification)
-        if !streamed, options.sevenZipMethod == .bzip2, normalCodecs > 1, entries.isEmpty, appendedEntries.isEmpty,
+        let tag = EntryTag(record: record, threads: share.normalThreads(threads), attribution: attribution, verification: verification)
+        if !streamed, options.sevenZipMethod == .bzip2, share.normalCodecs > 1, entries.isEmpty, appendedEntries.isEmpty,
            earlyEntry == nil, entryPipeline.pendingCount == 0, case .data(let data) = input, let job,
            ParallelBzip2StreamEncoder.prefersSplice(data, level: options.bzip2Level) {
             waitingBzip2 = (job, tag)
@@ -418,7 +384,7 @@ final class SevenZipWriter {
         try reserveSignature()
         let entry = try PendingEntry(record: record, aes: data.isEmpty ? nil : try encryptors.make(), options: options)
         try pipeline.submit(data.isEmpty ? nil : data, tag: ChunkTag(entry: entry, isLast: true),
-                            isLast: true, weight: UInt64(data.count), emit: emit)
+                            isLast: true, weight: UInt64(data.count), batchCount: batchCount, emit: emit)
         try Task.checkCancellation()
     }
 
@@ -434,16 +400,7 @@ final class SevenZipWriter {
         if options.encryptsSevenZipHeaders {
             let encryptor = try blocks != nil ? blocks!.makeEncryptor() : encryptors.make()
             guard let aes = encryptor else { throw WriterError.invalidOption("encryptsSevenZipHeaders") }
-            let plainSize = UInt64(header.count)
-            let crc = SevenZipRecords.checksum(header)
-            let start = position
-            for offset in stride(from: 0, to: header.count, by: IOChunk.size) {
-                try Task.checkCancellation()
-                try write(aes.encrypt(header[offset..<min(offset + IOChunk.size, header.count)]))
-            }
-            try write(aes.finish())
-            header = SevenZipRecords.encodedHeader(packOffset: packedSize, packedSize: position - start,
-                                                   unpackedSize: plainSize, crc: crc, properties: aes.properties)
+            header = try SevenZipHeaderEncryption.wrap(header, aes: aes, packOffset: packedSize, write: write)
             packedSize = position - 32
         }
         try write(header)

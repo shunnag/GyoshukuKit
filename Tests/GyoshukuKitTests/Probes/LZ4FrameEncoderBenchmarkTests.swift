@@ -5,25 +5,18 @@ import XCTest
 final class LZ4FrameEncoderBenchmarkTests: XCTestCase {
     func testSingleThreadBenchmark() throws {
         try OptInGate.flag("GYOSHUKU_LZ4_BENCHMARK")
-        #if DEBUG
-        XCTFail("Run LZ4FrameEncoderBenchmarkTests with -c release")
-        #else
+        guard CodecBenchmark.requireRelease() else { return }
         let directory = try TestSupport.directory("lz4-encoder-benchmark")
-        let environment = ProcessInfo.processInfo.environment
-        let repeats = max(1, Int(environment["GYOSHUKU_LZ4_BENCHMARK_REPEATS"] ?? "5") ?? 5)
-        let corpora = Set((environment["GYOSHUKU_LZ4_BENCHMARK_CORPORA"] ?? "text,random")
-            .split(separator: ",").map(String.init))
+        let repeats = CodecBenchmark.repeats("GYOSHUKU_LZ4_BENCHMARK_REPEATS", default: 5)
+        let corpora = CodecBenchmark.corpora("GYOSHUKU_LZ4_BENCHMARK_CORPORA", default: ["text", "random"])
         let inputs = [("text", LZMAEncoderCorpus.text(size: 16 << 20)), ("random", TestCorpus.random(16 << 20))]
         TestSupport.report("LZ4-BENCH\tcorpus\tbytes\tbest_s\tbest_MBps\tmedian_s\tmedian_MBps")
         for (name, input) in inputs where corpora.contains(name) {
             var reference: Data?
-            var durations: [Double] = []
-            for iteration in 0..<repeats {
+            let result = try CodecBenchmark.measure(repeats: repeats) { _ in
                 let encoder = try LZ4FrameEncoder(contentSize: UInt64(input.count), blockChecksums: true, threads: 1)
                 var encoded = Data()
-                let start = ProcessInfo.processInfo.systemUptime
-                try encoder.write(input, finish: true) { encoded.append($0) }
-                durations.append(ProcessInfo.processInfo.systemUptime - start)
+                let seconds = try CodecBenchmark.timed { try encoder.write(input, finish: true) { encoded.append($0) } }.seconds
                 if let reference { XCTAssertEqual(encoded, reference) }
                 else {
                     reference = encoded
@@ -31,13 +24,10 @@ final class LZ4FrameEncoderBenchmarkTests: XCTestCase {
                     try encoded.write(to: url)
                     try StreamEncoderTestSupport.assertKaito(url, equals: input)
                 }
+                return seconds
             }
-            let sorted = durations.sorted()
-            let best = sorted[0], median = sorted[sorted.count / 2]
-            TestSupport.report(String(format: "LZ4-BENCH\t%@\t%d\t%.6f\t%.3f\t%.6f\t%.3f",
-                name, reference?.count ?? 0, best, Double(input.count) / 1_000_000 / best,
-                median, Double(input.count) / 1_000_000 / median))
+            CodecBenchmark.row(tag: "LZ4-BENCH", columns: [name, "\(reference?.count ?? 0)"], bytes: input.count,
+                               best: result.best, median: result.median)
         }
-        #endif
     }
 }
