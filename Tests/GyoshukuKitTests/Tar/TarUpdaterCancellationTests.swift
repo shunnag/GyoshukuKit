@@ -63,6 +63,29 @@ final class TarUpdaterCancellationTests: XCTestCase {
         }
     }
 
+    // 項目を書いている間の取消しは、完了を通知する前に、その追加の呼出しで返す。
+    func testCancellationDuringAppendIsReportedBeforeCompletion() async throws {
+        for format in [GyoshukuKit.ArchiveFormat.tar, .tarGzip] {
+            for batch in [false, true] {
+                let context = "\(format), batch: \(batch)"
+                let root = try TestSupport.directory("tar-append-cancel-completion-\(format)-\(batch)")
+                let source = format == .tar ? try TarEditTestSupport.fixture(root)
+                    : try CompressedTarTestSupport.fixture(root, format, large: false)
+                let work = try TestSupport.work(in: root), items = try BatchAdditionTestSupport.small(root, count: 1, size: 1_024)
+                let task = Task {
+                    let editor = try AdditionProgressTestSupport.editor(source, output: work.appendingPathComponent("out"), format: format)
+                    try ZipCopyEngine.$writeObserver.withValue({ _, _ in withUnsafeCurrentTask { $0?.cancel() } }) {
+                        if batch { try editor.add(items) { if case .didFinish = $0 { XCTFail("\(context): finished") } } }
+                        else { try BatchAdditionTestSupport.singles(editor, items) }
+                    }
+                }
+                do { try await task.value; XCTFail("\(context): expected cancellation") }
+                catch { XCTAssertTrue(error is CancellationError, "\(context): \(error)") }
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [], context)
+            }
+        }
+    }
+
     func testProgressThrowsAndAllReentrantOperationsInvalidateCommit() throws {
         for action in 0..<6 {
             let root = try TestSupport.directory("p2-progress-\(action)")

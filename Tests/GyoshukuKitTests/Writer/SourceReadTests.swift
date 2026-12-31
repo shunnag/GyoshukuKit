@@ -7,8 +7,9 @@ import XCTest
 
 /// 各 writer が入力の closure を読む loop の契約。要求する長さの並び、短い・長い・多く返す入力の error、取消しを見る位置と、
 /// read のたび・終わった後の出力を形式ごとの表で固定する。
-/// digest は、loop を writer ごとに手で書いていた f5087c9 の記録から採った。7z folder の二つだけは、system の zlib に依らない
-/// 方式に替えて採り直した。
+/// digest は、loop を writer ごとに手で書いていた f5087c9 の記録から採った。7z folder の二つは、system の zlib に依らない
+/// 方式に替えて採り直した。「tar append」は、末尾追加が 256 KiB の buffer を使うようになった時に採り直した。この時、51 件の
+/// どれも要求・error・最後の SHA-256・書いた byte の合計は同じで、変わったのは read のたびの出力の大きさと書込みの区切りだけだった。
 final class SourceReadTests: XCTestCase {
     private static let chunk = 256 << 10
     private static let corpus = TestCorpus.random(1_200_000, alphabetMask: 15)
@@ -336,7 +337,7 @@ final class SourceReadTests: XCTestCase {
         "zip streamed": "ae76c0d1589cd61bda1133cc5a56d7d1cab931bac33558e2c0669fa762762893",
         "zip crypto": "de228ce0c6053db3a90430131e122af5ed0c545e251d8e3db2d5388ae34d96a9",
         "tar": "f882769ba0bfba0ebbe8e1cc9b7ba0273bd204d753943562c15d548b3cc40353",
-        "tar append": "b5e293eddd8815e3e62dab6611de8e140c120fcf804fb734063753352a98f4a5",
+        "tar append": "049bdf4ed7f9baf417435a4c95209c36425fc01785a3586b0c93beb1f884f509",
         "apple archive": "194cd0571e7a0d2a79ba9c1f55835937d12c6d391899adf69a46acdcd460b4a5",
         "lha window": "156294cd9ba10a477d4c2a632f5396f822c4a4118ca208fe976132defc8dd200",
         "lha member": "b966600270835539a64949fb9ee57d427722c72804df36fc5977656f5ac06f9f",
